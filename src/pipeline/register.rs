@@ -39,7 +39,7 @@ use crate::pipeline::measure::fan_out;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::weights::{keep_named_reference, subset_measure, weigh};
 use crate::pipeline::measure::athf_in;
-use crate::pipeline::{common_cards, config_hash, frame_stem, finish, source_facts, warn_user, Ctx, Manifest, Stage, SLM_CFG, SLM_PLV, SLM_VER};
+use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage, SLM_CFG, SLM_PLV, SLM_VER};
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
@@ -134,11 +134,6 @@ fn pick_auto(finished: &MeasureReport) -> Result<usize> {
     let star_counts: Vec<usize> = finished.frames.iter().map(|f| f.measurement.as_ref().map_or(0, |m| m.min_stars())).collect();
     best_by_weight(&weights, &included, &star_counts)
         .ok_or_else(|| anyhow!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE"))
-}
-
-/// Whether two paths name one file: equal as given, or as the file system resolves them.
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// A single-plane frame's own Measure fits, for detection to reuse (`resolve_register_fits`): `None` when the file is
@@ -572,7 +567,7 @@ fn register_one(
     fits_root: &Path,
     ref_stars: &ReferenceStars,
     ref_scale: Option<f64>,
-    sources: &std::collections::BTreeMap<PathBuf, FrameFacts>,
+    sources: &FrameMap<FrameFacts>,
     frame: &MeasureFrame,
     is_reference: bool,
     reuse_fits: bool,

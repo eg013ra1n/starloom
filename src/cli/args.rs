@@ -437,8 +437,9 @@ pub struct StackArgs {
     /// Also drizzle (`--set drizzle.enabled=true`).
     #[arg(long)]
     pub drizzle: bool,
-    /// The rejection: a method name (`auto`, `none`) or a JSON object (`{"method":"sigmaClip","sigmaLow":3,"sigmaHigh":3}`),
-    /// as `--set integration.rejection=...`.
+    /// The rejection: a method name with its default parameters (`auto`, `none`, `percentileClip` 0.2/0.1,
+    /// `sigmaClip` 4/3, `winsorizedSigma` 4/3, `linearFitClip` 5/3.5, `minMax` 1/1, `esd` 0.3/0.05/1.5, `rcr` 0.5) or a
+    /// JSON object (`{"method":"sigmaClip","sigmaLow":3,"sigmaHigh":3}`), as `--set integration.rejection=...`.
     #[arg(long, value_name = "JSON|METHOD")]
     pub rejection: Option<String>,
     /// The weight mode, re-weighing from the stored measurements: `psfSignalWeight`, `psfSnr`, `noise`, `formula`,
@@ -461,7 +462,15 @@ impl StackArgs {
             sets.push(("drizzle.enabled".to_string(), "true".to_string()));
         }
         if let Some(r) = &self.rejection {
-            let value = if r.trim_start().starts_with('{') { r.clone() } else { serde_json::json!({ "method": r }).to_string() };
+            // A method name takes that method's default parameters; an unknown name goes through as is, so the config
+            // reader refuses it with the list of methods.
+            let value = if r.trim_start().starts_with('{') {
+                r.clone()
+            } else if let Some(choice) = crate::stacking::integrate::RejectionChoice::seeded(r.trim()) {
+                serde_json::to_string(&choice).expect("a rejection choice serializes")
+            } else {
+                serde_json::json!({ "method": r }).to_string()
+            };
             sets.push(("integration.rejection".to_string(), value));
         }
         if let Some(w) = &self.weights {
@@ -611,5 +620,28 @@ mod tests {
         };
         assert_eq!(args("auto").sugar()[0].1, r#"{"method":"auto"}"#);
         assert_eq!(args(r#"{"method":"none"}"#).sugar()[0].1, r#"{"method":"none"}"#);
+        assert_eq!(args("linearFitClip").sugar()[0].1, r#"{"method":"linearFitClip","sigmaLow":5.0,"sigmaHigh":3.5}"#);
+        assert_eq!(
+            args("esd").sugar()[0].1,
+            r#"{"method":"esd","outliersFraction":0.3,"alpha":0.05,"lowRelaxation":1.5}"#
+        );
+        assert_eq!(args("minMax").sugar()[0].1, r#"{"method":"minMax","low":1,"high":1}"#);
+        // An unknown name is passed through for the config reader to refuse.
+        assert_eq!(args("linearFit").sugar()[0].1, r#"{"method":"linearFit"}"#);
+    }
+
+    #[test]
+    fn every_method_name_seeds_a_choice_that_reads_back() {
+        use crate::stacking::integrate::RejectionChoice;
+        for name in
+            ["auto", "none", "percentileClip", "sigmaClip", "winsorizedSigma", "linearFitClip", "minMax", "esd", "rcr"]
+        {
+            let choice = RejectionChoice::seeded(name).unwrap_or_else(|| panic!("{name} has no seed"));
+            let wire = serde_json::to_value(&choice).unwrap();
+            assert_eq!(wire["method"], name, "{wire}");
+            let back: RejectionChoice = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, choice);
+        }
+        assert!(RejectionChoice::seeded("linearFit").is_none());
     }
 }

@@ -39,7 +39,6 @@
 //! it was given, which stands for the catalog id Athenaeum breaks ties on (P2-R10). Everything that decodes a pixel,
 //! warps or integrates runs on the context's pool (SL-9).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -63,8 +62,8 @@ use crate::pipeline::normalize::Ranking;
 use crate::pipeline::register::{header_cards, is_wcs, RegisterReport, SLM_REF};
 use crate::pipeline::weights::{current_weights, subset_measure};
 use crate::pipeline::{
-    athln_path, common_cards, config_hash, frame_stem, ln_dir, ln_runs, parse_date_obs, source_facts, warn_user, Ctx,
-    Manifest, Progress, Stage,
+    athln_path, common_cards, config_hash, frame_stem, ln_dir, ln_runs, parse_date_obs, same_frame, source_facts, warn_user, Ctx,
+    FrameMap, Manifest, Progress, Stage,
 };
 use crate::orientation::row_order_is_bottom_up;
 use crate::stacking::config::AlgorithmConfig;
@@ -297,14 +296,14 @@ fn run(
 
     // The members: included, measured, registered (`GroupMember`s of Athenaeum's output stage), in frame order.
     let manifest = Manifest::load(ctx.work_dir)?;
-    let sources: BTreeMap<PathBuf, FrameFacts> = source_facts(&manifest, &files)?;
-    let rows: BTreeMap<&Path, &TransformFrame> = register.transforms.frames.iter().map(|t| (t.file.as_path(), t)).collect();
+    let sources: FrameMap<FrameFacts> = source_facts(&manifest, &files)?;
+    let rows: FrameMap<&TransformFrame> = register.transforms.frames.iter().map(|t| (t.file.clone(), t)).collect();
     let mut members: Vec<StackFrame> = Vec::with_capacity(included_count);
     for (index, w) in weights.frames.iter().enumerate() {
         if !w.included {
             continue;
         }
-        let (Some(measurement), Some(map)) = (w.measurement.as_ref(), rows.get(w.file.as_path()).and_then(|t| t.map.as_ref())) else {
+        let (Some(measurement), Some(map)) = (w.measurement.as_ref(), rows.get(&w.file).and_then(|t| t.map.as_ref())) else {
             continue;
         };
         let facts = sources.get(&w.file);
@@ -331,7 +330,7 @@ fn run(
     if !ln.dropped.is_empty() {
         // Athenaeum persists the exclusion on the frame's row: `weights.json` says the frame was not stacked.
         for (k, reason) in &ln.dropped {
-            if let Some(row) = weights.frames.iter_mut().find(|f| f.file == members[*k].path) {
+            if let Some(row) = weights.frames.iter_mut().find(|f| same_frame(&f.file, &members[*k].path)) {
                 row.included = false;
                 row.reason = Some(reason.clone());
             }
@@ -667,12 +666,12 @@ fn ln_grids(
             return Ok(LnPlan::default());
         }
     }
-    let rows: BTreeMap<&Path, &NormalizeFrame> = report.frames.iter().map(|f| (f.file.as_path(), f)).collect();
+    let rows: FrameMap<&NormalizeFrame> = report.frames.iter().map(|f| (f.file.clone(), f)).collect();
     let mut grids: Vec<Option<LnFrameGrids>> = Vec::with_capacity(members.len());
     let mut dropped: Vec<(usize, String)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for (k, member) in members.iter().enumerate() {
-        let row = rows.get(member.path.as_path()).copied();
+        let row = rows.get(&member.path).copied();
         match row.map(|r| r.status) {
             Some(FrameStatus::Excluded) => {
                 let reason = row.and_then(|r| r.reason.as_deref()).unwrap_or("its local normalization failed");

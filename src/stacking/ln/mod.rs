@@ -91,9 +91,11 @@ pub use scale::{
 /// moves the `ln`, `ln_reference` and `ln_calibration` hashes together.
 /// 1 = the cell model (implicit, never written); 2 = the background model
 /// at the scale; 3 = the star selection (spec §3); 4 = the reference-frames
-/// saturation map (spec §3 step 1, L-23); bump it again whenever an
-/// existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 4;
+/// saturation map (spec §3 step 1, L-23); 5 = the exact linear-fit line (the
+/// LN reference is integrated through `LinearFitClip`, so its pixels moved
+/// with the least-absolute-deviation line of `INTEGRATE_VERSION` 2); bump it
+/// again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 5;
 
 /// What [`normalize_frame`] is given to seed the relative-scale step with
 /// (perf tier C Task 2 fix round 4, ruling C-14 item 3).

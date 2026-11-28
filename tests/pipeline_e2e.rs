@@ -1629,7 +1629,7 @@ fn a_moffat_4_measure_runs_one_pass_at_beta_4() {
 }
 
 /// A measured group of 4 frames and its sources.
-fn measured_four(tmp: &Path, env: &Env, c: &AlgorithmConfig) -> (MeasureReport, std::collections::BTreeMap<PathBuf, astroimage::header::FrameFacts>) {
+fn measured_four(tmp: &Path, env: &Env, c: &AlgorithmConfig) -> (MeasureReport, starloom::pipeline::FrameMap<astroimage::header::FrameFacts>) {
     let work = tmp.join("work");
     let frames = star_frames(&tmp.join("cal"), 4, &[]);
     let report = measure(&env.ctx(&work), c, &frames, None, false).unwrap();

@@ -2,8 +2,9 @@
 //! calibration plan file.
 //!
 //! The command expands globs itself, because Windows shells do not. Every path that leaves this module is absolute
-//! (`std::path::absolute`: no symlink is resolved and no case is changed) and is compared as a [`Path`], never as
-//! text.
+//! (`std::path::absolute`: no symlink is resolved and no case is changed). Two frame paths are compared by
+//! [`crate::pipeline::frame_key`]: as a [`Path`] on Linux and macOS, and on Windows without regard to letter case or to
+//! `/` against `\`; never as text.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -13,6 +14,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use astroimage::header::FrameFacts;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
+
+use crate::pipeline::frame_key::{same_frame, FrameSet};
 
 /// The files a command may be given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +133,7 @@ fn expand_one(arg: &OsStr, kind: InputKind) -> Result<Vec<PathBuf>> {
 
 /// Refuses a file given twice.
 fn check_given_once(files: &[PathBuf]) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = FrameSet::new();
     for f in files {
         if !seen.insert(f) {
             bail!("{} is given twice", f.display());
@@ -149,7 +152,7 @@ fn check_unique_stems(files: &[PathBuf]) -> Result<()> {
         }
         let stem = frame_stem(f).to_lowercase();
         if let Some(first) = seen.insert(stem, f) {
-            if first == f {
+            if same_frame(first, f) {
                 bail!("{} is given twice", f.display());
             }
             bail!(
@@ -430,7 +433,7 @@ mod tests {
     #[test]
     fn inputs_expand_globs_and_folders_in_file_name_order() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("my frames");
+        let dir = tmp.path().join("my_frames");
         std::fs::create_dir(&dir).unwrap();
         for n in ["b.FITS", "a.fit", "c.xisf", "d.fits.gz", "e.fz", "notes.txt"] {
             touch(&dir, n);
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     fn inputs_refuse_a_file_stem_given_twice() {
         let tmp = tempfile::tempdir().unwrap();
-        let (n1, n2) = (tmp.path().join("night 1"), tmp.path().join("night 2"));
+        let (n1, n2) = (tmp.path().join("night_1"), tmp.path().join("night_2"));
         std::fs::create_dir(&n1).unwrap();
         std::fs::create_dir(&n2).unwrap();
         let a = touch(&n1, "Light_0001.fit");
@@ -511,7 +514,7 @@ mod tests {
     #[test]
     fn calibration_frames_may_share_a_stem() {
         let tmp = tempfile::tempdir().unwrap();
-        let (s1, s2) = (tmp.path().join("session 1"), tmp.path().join("session 2"));
+        let (s1, s2) = (tmp.path().join("session_1"), tmp.path().join("session_2"));
         std::fs::create_dir(&s1).unwrap();
         std::fs::create_dir(&s2).unwrap();
         let a = touch(&s1, "Dark_0001.fit");
@@ -528,21 +531,21 @@ mod tests {
     #[test]
     fn a_plan_s_relative_paths_resolve_against_its_own_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("my [target]");
-        for d in ["lights", "darks 1", "darks 2"] {
+        let root = tmp.path().join("my_[target]");
+        for d in ["lights", "darks_1", "darks_2"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let l1 = touch(&root.join("lights"), "L1.fit");
         touch(&root.join("lights"), "L2.fit");
-        touch(&root.join("darks 1"), "Dark_0001.fit");
-        touch(&root.join("darks 2"), "Dark_0001.fit");
-        let flat = touch(&root, "master flat.fits");
-        let precal = touch(&root, "dark flat.fits");
+        touch(&root.join("darks_1"), "Dark_0001.fit");
+        touch(&root.join("darks_2"), "Dark_0001.fit");
+        let flat = touch(&root, "master_flat.fits");
+        let precal = touch(&root, "dark_flat.fits");
         let plan = root.join("plan.toml");
         std::fs::write(
             &plan,
-            "[[group]]\nlights = \"lights/*.fit\"\ndark = [\"darks 1\", \"darks 2\"]\nflat = \"master flat.fits\"\n\
-             flat_precal = \"dark flat.fits\"\n",
+            "[[group]]\nlights = \"lights/*.fit\"\ndark = [\"darks_1\", \"darks_2\"]\nflat = \"master_flat.fits\"\n\
+             flat_precal = \"dark_flat.fits\"\n",
         )
         .unwrap();
         let groups = read_plan(&plan).unwrap();
@@ -615,10 +618,10 @@ mod tests {
         touch(&lights, "L2.fit");
         touch(&darks, "D1.fit");
         touch(&darks, "D2.fit");
-        let flat = touch(root, "master flat.fits");
-        let precal = touch(root, "dark flat.fits");
+        let flat = touch(root, "master_flat.fits");
+        let precal = touch(root, "dark_flat.fits");
         let lit = |p: &Path| p.display().to_string().replace('\\', "/");
-        let other_lights = root.join("more lights");
+        let other_lights = root.join("more_lights");
         std::fs::create_dir(&other_lights).unwrap();
         touch(&other_lights, "L1.fit");
         let plan = format!(
@@ -645,7 +648,7 @@ mod tests {
             CalSource::Raw(frames) => assert_eq!(names(frames), ["D1.fit", "D2.fit"]),
             other => panic!("a folder is raw frames: {other:?}"),
         }
-        assert!(matches!(groups[0].flat.as_ref().unwrap(), CalSource::Master(p) if p.file_name().unwrap() == "master flat.fits"));
+        assert!(matches!(groups[0].flat.as_ref().unwrap(), CalSource::Master(p) if p.file_name().unwrap() == "master_flat.fits"));
         assert!(matches!(groups[0].flat_precal.as_ref().unwrap(), FlatPrecalSource::Master(_)));
         assert_eq!(groups[1].flat_precal, Some(FlatPrecalSource::SyntheticBias(500.0)));
         assert!(groups[1].dark.is_none() && groups[1].bias.is_none());

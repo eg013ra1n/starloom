@@ -20,11 +20,16 @@
 
 use super::student_t;
 use serde::{Deserialize, Serialize};
+use lad::lad_line;
+#[cfg(test)]
 use simd::Kernel;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+mod lad;
 mod simd;
+#[cfg(test)]
+mod test_stacks;
 
 /// A stack element the rejection routines can order and read: the plain
 /// sample for master builds, a `(value, frame index)` pair for the
@@ -882,669 +887,38 @@ pub const LINEAR_FIT_SIGMA_SCALE: f64 = 1.0;
 
 thread_local! {
     // `reject_linear_fit`'s per-outer-iteration f64 copy of the current
-    // survivor values, and `medfit_line`'s own residual scratch (used to
-    // take the median of `y − b·x` at each trial slope during
-    // bracketing/bisection). Both cleared and reused per call — this
-    // rejection runs inside the per-pixel band loop, so a fresh `Vec` per
-    // pixel is not acceptable.
+    // survivor values, cleared and reused per call — this rejection runs
+    // inside the per-pixel band loop, so a fresh `Vec` per pixel is not
+    // acceptable (the line's own buffers live in `lad`).
     static LINEAR_FIT_VALUE_SCRATCH: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-    // Task 13c 4d: beside the residuals, the windowed residual median's
-    // window values and its members' ranks `i` — see
-    // `residual_median_in_window`. Fast-measurement S1: and the vector
-    // kernel's selection buffers.
-    static MEDFIT_RESIDUAL_SCRATCH: RefCell<(Vec<f64>, Vec<f64>, Vec<u32>, simd::SelectScratch)> =
-        RefCell::new((Vec::new(), Vec::new(), Vec::new(), simd::SelectScratch::default()));
-}
-
-/// Test-only branch counters of the windowed residual median (13c 4d r1):
-/// index `kind * 2 + (m is even)`, per thread. Compiled out of non-test builds.
-#[cfg(test)]
-pub(crate) mod window_branches {
-    use std::cell::Cell;
-    pub(crate) const FULL: usize = 0; // full selection (no previous eval, non-finite input, fall-back reached it)
-    pub(crate) const MISS: usize = 1; // the median's ranks are not inside the window
-    pub(crate) const IN_PLACE: usize = 2; // window over half the stack: in-place selection
-    pub(crate) const IN_PLACE_ZERO: usize = 3; // in-place selection landed on a zero
-    pub(crate) const FILTER: usize = 4; // members filtered from the previous members
-    pub(crate) const COMPACT: usize = 5; // members compacted from the residuals
-    pub(crate) const MEMBERS_ZERO: usize = 6; // window selection landed on a zero
-    pub(crate) const NAMES: [&str; 7] =
-        ["full_selection", "window_miss", "in_place", "in_place_zero", "filter", "compact", "members_zero"];
-    thread_local! {
-        static COUNTS: Cell<[u64; 14]> = const { Cell::new([0; 14]) };
-    }
-    pub(crate) fn bump(kind: usize, m: usize) {
-        COUNTS.with(|c| {
-            let mut a = c.get();
-            a[kind * 2 + (m % 2 == 0) as usize] += 1;
-            c.set(a);
-        });
-    }
-    pub(crate) fn reset() {
-        COUNTS.with(|c| c.set([0; 14]));
-    }
-    pub(crate) fn read() -> [u64; 14] {
-        COUNTS.with(Cell::get)
-    }
 }
 
 thread_local! {
     // Perf tier A Task 0 (audit §3.3, item I11): this thread's own count of
-    // `reject_linear_fit`'s outer convergence-loop passes and
-    // `medfit_line`'s `rofunc` bracket/bisection evaluations since the last
-    // [`take_rejection_counters`] call. Both are read-and-reset once per
-    // PIXEL STACK (never per evaluation) by the engine, right after the
-    // `combine_pixel`/`combine_pixel_weighted` call that may have driven
-    // them — two relaxed atomic adds per pixel, not per evaluation — so a
+    // `reject_linear_fit`'s outer convergence-loop passes and of the pencil
+    // steps of [`lad_line`] since the last [`take_rejection_counters`] call.
+    // Both are read-and-reset once per PIXEL STACK (never per step) by the
+    // engine, right after the `combine_pixel`/`combine_pixel_weighted` call
+    // that may have driven them — two relaxed atomic adds per pixel — so a
     // rayon worker's running total never has to be untangled from another
     // worker's on the same thread (there is none: a `Cell` is only ever
     // touched by the thread that owns it) or leaked across plane calls.
     static LINEAR_FIT_ITERS: Cell<u64> = const { Cell::new(0) };
-    static MEDFIT_EVALS: Cell<u64> = const { Cell::new(0) };
+    static LAD_STEPS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Read-and-reset [`LINEAR_FIT_ITERS`]/[`MEDFIT_EVALS`] for the CALLING
-/// thread: this thread's own iteration/evaluation counts accumulated since
-/// the previous call (or since the thread started, on the first). The
-/// caller folds the pair into a shared total once per pixel stack — see the
+/// Read-and-reset [`LINEAR_FIT_ITERS`]/[`LAD_STEPS`] for the CALLING
+/// thread: this thread's own pass/step counts accumulated since the
+/// previous call (or since the thread started, on the first). The caller
+/// folds the pair into a shared total once per pixel stack — see the
 /// `thread_local!` block's own doc for why the reset happens here rather
 /// than being left to the next call to re-derive by subtraction.
 pub(crate) fn take_rejection_counters() -> (u64, u64) {
     let iters = LINEAR_FIT_ITERS.with(Cell::take);
-    let evals = MEDFIT_EVALS.with(Cell::take);
-    (iters, evals)
+    let steps = LAD_STEPS.with(Cell::take);
+    (iters, steps)
 }
 
-#[inline]
-fn robust_sign(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0
-    } else {
-        -1.0
-    }
-}
-
-/// The window [`residual_median_in_window`] reads the median from, and what
-/// the residual build counted against it: `below` residuals `< lo`, `le`
-/// residuals `<= hi`.
-#[derive(Clone, Copy)]
-struct ResidualWindow {
-    lo: f64,
-    hi: f64,
-    below: usize,
-    le: usize,
-}
-
-/// [`medfit_line`]'s residual median at slope `b`, read from the residuals
-/// inside a window only (perf tier 13c, item 4d). `residuals` is the full
-/// selection's own scratch — built by its own expression, in rank order —
-/// and `window` says how many of them fall below and inside the window. The
-/// selection runs on the window's members alone; on the bisection's late
-/// steps that is a handful of the stack. A window holding more than half of
-/// the stack is selected in place instead (compacting it costs more than it
-/// saves), and `residuals` is rebuilt in rank order whenever that path
-/// returns `None`.
-///
-/// The members are found by compaction, or — cheaper — by filtering the
-/// previous evaluation's members (`members`, ranks, valid when
-/// `members_valid`): the filter is used only when it finds exactly the
-/// `le − below` members the count saw, so it can never miss one (the
-/// previous members are distinct ranks).
-///
-/// Returns `Some((a, lo, hi))` — the median and the two order statistics it
-/// was read from, `lo == hi` for odd `m` — or `None` when the full selection
-/// must run instead, on `residuals` exactly as built. The caller guarantees
-/// a NaN-free residual set.
-///
-/// Why the value is the full selection's, bit for bit. On NaN-free input the
-/// full selection's comparator is a total preorder, so it returns the
-/// `m/2`-th order statistic (odd `m`) or the mean of the `(m/2 − 1)`-th —
-/// the max of its lower partition — and the `m/2`-th (even `m`). Every
-/// residual below the window precedes every residual inside it in any sorted
-/// order, so when the count puts the needed ranks inside the window, the
-/// window's own order statistics at the shifted ranks are those values —
-/// whatever the bounds were. `f64::total_cmp` orders the selections here: on
-/// NaN-free input it refines that preorder, splitting only `−0.0` from
-/// `+0.0`. A nonzero value is one bit pattern, and the mean is the same
-/// `0.5 * (lo + hi)`. Zero is the exception: `+0.0` and `−0.0` compare
-/// equal, so which one a selection lands on depends on the algorithm, and
-/// the median's zero sign is the one bit this function cannot promise; a
-/// zero order statistic returns `None` and the full selection reproduces it.
-///
-/// Fast-measurement S1: on [`Kernel::Vector`] both selections are
-/// [`simd::select_order_stats`] — out of place, so `residuals` keep their
-/// rank order on every path — under the same argument (one value per order
-/// statistic on NaN-free input, a zero handed back).
-#[allow(clippy::too_many_arguments)]
-fn residual_median_in_window(
-    values: &[f64],
-    b: f64,
-    window: ResidualWindow,
-    residuals: &mut Vec<f64>,
-    window_values: &mut Vec<f64>,
-    members: &mut Vec<u32>,
-    members_valid: &mut bool,
-    kernel: Kernel,
-    sel: &mut simd::SelectScratch,
-) -> WindowMedian {
-    let m = residuals.len();
-    let k = m / 2;
-    let odd = m % 2 == 1;
-    let ResidualWindow { lo: lo_bound, hi: hi_bound, below, le } = window;
-    if below > if odd { k } else { k - 1 } || k >= le {
-        #[cfg(test)]
-        window_branches::bump(window_branches::MISS, m);
-        return WindowMedian::Miss; // the median's ranks are not inside the window
-    }
-    let inside = le - below;
-    let in_window = |r: f64| r >= lo_bound && r <= hi_bound;
-    let (lo, hi) = if inside > m / 2 {
-        #[cfg(test)]
-        window_branches::bump(window_branches::IN_PLACE, m);
-        *members_valid = false;
-        if let Kernel::Vector(_) = kernel {
-            let Some((lo, hi)) = simd::select_order_stats(residuals, k, !odd, sel) else {
-                return WindowMedian::Undecided; // round cap: the scalar selection decides
-            };
-            if lo == 0.0 || hi == 0.0 {
-                // `residuals` untouched (out of place): still in rank order.
-                #[cfg(test)]
-                window_branches::bump(window_branches::IN_PLACE_ZERO, m);
-                return WindowMedian::Undecided;
-            }
-            return WindowMedian::Found(if odd { hi } else { 0.5 * (lo + hi) }, lo, hi);
-        }
-        let (left, hi, _) = residuals.select_nth_unstable_by(k, f64::total_cmp);
-        let hi = *hi;
-        let lo = if odd { hi } else { left.iter().cloned().fold(f64::NEG_INFINITY, f64::max) };
-        if lo == 0.0 || hi == 0.0 {
-            // The selection reordered `residuals`: rebuild them in rank
-            // order for the full selection.
-            #[cfg(test)]
-            window_branches::bump(window_branches::IN_PLACE_ZERO, m);
-            residuals.clear();
-            residuals.extend(values.iter().enumerate().map(|(i, &y)| y - b * i as f64));
-            return WindowMedian::Miss;
-        }
-        (lo, hi)
-    } else {
-        let mut found = false;
-        if *members_valid {
-            // In-place filter (`w <= p`), branch-free.
-            let mut w = 0usize;
-            for p in 0..members.len() {
-                let i = members[p];
-                members[w] = i;
-                w += in_window(residuals[i as usize]) as usize;
-            }
-            found = w == inside;
-            #[cfg(test)]
-            if found {
-                window_branches::bump(window_branches::FILTER, m);
-            }
-            members.truncate(w);
-        }
-        if !found {
-            #[cfg(test)]
-            window_branches::bump(window_branches::COMPACT, m);
-            // Compact the members' ranks, eight residuals at a time: a
-            // chunk without a member is skipped after one vectorizable
-            // count (the members of a sorted stack's window sit in a few
-            // runs of ranks), a chunk with one stores branch-free — always
-            // store, advance only when inside.
-            members.clear();
-            members.resize(m, 0);
-            let mut w = 0usize;
-            let mut chunks = residuals.chunks_exact(8);
-            let mut base = 0u32;
-            for chunk in &mut chunks {
-                let n_in: usize = chunk.iter().map(|&r| in_window(r) as usize).sum();
-                if n_in > 0 {
-                    for (o, &r) in chunk.iter().enumerate() {
-                        members[w] = base + o as u32;
-                        w += in_window(r) as usize;
-                    }
-                }
-                base += 8;
-            }
-            for (o, &r) in chunks.remainder().iter().enumerate() {
-                members[w] = base + o as u32;
-                w += in_window(r) as usize;
-            }
-            members.truncate(w);
-        }
-        *members_valid = true;
-        window_values.clear();
-        window_values.extend(members.iter().map(|&i| residuals[i as usize]));
-        let (lo, hi) = if let Kernel::Vector(_) = kernel {
-            match simd::select_order_stats(window_values, k - below, !odd, sel) {
-                Some(r) => r,
-                None => return WindowMedian::Undecided, // round cap; `residuals` untouched
-            }
-        } else {
-            let (left, hi, _) = window_values.select_nth_unstable_by(k - below, f64::total_cmp);
-            let hi = *hi;
-            (if odd { hi } else { left.iter().cloned().fold(f64::NEG_INFINITY, f64::max) }, hi)
-        };
-        if lo == 0.0 || hi == 0.0 {
-            #[cfg(test)]
-            window_branches::bump(window_branches::MEMBERS_ZERO, m);
-            // `residuals` untouched. On the vector kernel the selection that
-            // just ran already met the zero: the full one would meet it again.
-            return if let Kernel::Vector(_) = kernel { WindowMedian::Undecided } else { WindowMedian::Miss };
-        }
-        (lo, hi)
-    };
-    WindowMedian::Found(if odd { hi } else { 0.5 * (lo + hi) }, lo, hi)
-}
-
-/// What [`residual_median_in_window`] settled.
-enum WindowMedian {
-    /// The median `a` and its two order statistics `(a, lo, hi)`.
-    Found(f64, f64, f64),
-    /// Not decided here (ranks outside the window, or a scalar-kernel zero):
-    /// the full selection runs.
-    Miss,
-    /// A vector-kernel selection already ran and hit an exact zero or its
-    /// round cap: the partitioned full selection would repeat it, so the
-    /// scalar selection runs next.
-    Undecided,
-}
-
-/// Minimum-absolute-deviation line `y = a + b·i` over `values[i]` (math
-/// reference §3.4): the classic median/bisection method. Seeds the search
-/// from `warm_start_b` when given (the caller's previous iteration's
-/// converged slope — fix round 1, ruling R-M4a-16: after the first
-/// iteration the bracket collapses to a handful of evaluations instead of
-/// walking out from the least-squares slope every time) or the
-/// least-squares slope otherwise; the bracket half-width always uses the
-/// least-squares slope standard error `σ_b` of the CURRENT survivors,
-/// regardless of which slope seeded `b1`. Walks the slope that zeroes the
-/// residual-sign functional `f(b) = Σ x_i · sgn(y_i − median(y − b·x) −
-/// b·x_i)` by bracketing a sign change and bisecting to it; the intercept is
-/// the median of the residuals at the converged slope. A single extreme
-/// sample drags a least-squares line toward itself, shrinking its own
-/// residual and starving the whole stack's rejection — the median-based
-/// line does not move for it.
-///
-/// Two fast paths (ruling R-M4a-16, finding 3): `f` is an integer-valued
-/// step function, so an exact root `f(b) == 0.0` is common (measured 2.8 %
-/// of n = 20 stacks) — the widening/bisection would otherwise walk AWAY
-/// from it (its `fb * f1 >= 0.0` tie-break shrinks toward the wrong side of
-/// an exact zero), returning a worse line than the seed. Both the seed and
-/// every bisection evaluation check for this and return immediately when
-/// found. The final answer is the last evaluated bisection point — no
-/// extra `f` evaluation at the converged midpoint.
-///
-/// Never panics on degenerate input: fewer than 2 samples, a zero-dispersion
-/// (perfect-line) fit, or a sign functional that cannot be bracketed within
-/// 32 widenings all fall back to the least-squares line.
-///
-/// # The warm bracket: BUILT, MEASURED and REVERTED (perf tier C, C4/I8)
-///
-/// A warm call re-derives the whole `3·σ_b` bracket around the previous
-/// rejection iteration's converged slope and bisects all the way back down
-/// to `1e-3·σ_b`; C4 proposed opening it narrower. It was implemented
-/// (`3·σ_b/8` plus three extra widenings, which walk the bracket back up to
-/// the cold one exactly), pinned and measured on real data, then reverted
-/// under ruling C-26: a ≈ 3 % combine gain does not buy a numeric change to
-/// the rejection kernel, and C4's own bar — `medfit_evals_mean` ≤ 0.5× — was
-/// missed rather than met. Recorded here, beside tier A Task 9's own
-/// reverted items below, so the same shape is not re-proposed:
-///
-/// - It DOES work, just not enough. `medfit_evals_mean` 0.946× and
-///   `combine_cpu_ms` 0.966× on 60 real mono frames (`integrate_probe
-///   --limit 60 --rejection linearFit`, interleaved B/A x5, A below B on 4
-///   of 5 pairs), ≈ 9 s per run.
-/// - ≤ 0.5× is unreachable by ANY change confined to the warm bracket. The
-///   outer loop runs ~1.6 iterations per pixel stack on a real plane, so the
-///   COLD first call — which must not move, it is the only one with no prior
-///   slope — is about half of all evaluations: free warm calls would still
-///   land near 0.63×.
-/// - C4's premise ("≈ 4 halvings instead of 12 on a warm start") is false.
-///   The slope MOVES between iterations as the extreme samples leave the
-///   survivor set: `|Δb|` p50 = 216 tolerances, p90 = 929 (4 000 seeded
-///   stacks, n ∈ {8, 20, 50, 100, 200}). A bracket narrow enough for 4
-///   halvings misses the root almost always and pays two evaluations per
-///   widening to find it again.
-/// - A half-width CARRIED from the previous call (the item's drafted shape)
-///   is worth exactly nothing — simulated at 1.00×. `σ_b` collapses between
-///   iterations, so a width in absolute slope units is stale when it is
-///   used; only a multiple of the CURRENT call's `σ_b` is scale-free.
-/// - Any narrower bracket re-rolls a dice that is not free: 40 of 1 000 warm
-///   calls converge to a genuinely DIFFERENT root. That is inherent to the
-///   estimator, not to the change — `f` is an integer-valued step function
-///   whose zero set is a plateau, so the minimum-absolute-deviation line is
-///   not unique and both roots are equally valid (the warm line's own
-///   objective was on average 2.5e-6 BELOW the cold line's, never 0.151 %
-///   above it) — but it moves ~2 000 of 26 M rejection decisions per plane,
-///   which is a numeric change to every master built at n ≥ 20.
-/// - And the width would have to be a power-of-two fraction of `3·σ_b`: the
-///   bisection's FINAL width is `h₀ / 2^⌈log₂(h₀/tol)⌉`, so the nominal
-///   optimum `0.25·σ_b` (0.902×) ends on a 0.98·tol bracket against the cold
-///   path's 0.73·tol and returns the coarser of the two lines on 61 % of
-///   calls instead of 14 %.
-///
-/// The tolerance itself is not the lever either: loosening it was C4's I9,
-/// dropped on purpose because the R-M4a-17 dispersion calibration rests on
-/// it (measured in perf tier C, Task 6).
-///
-/// # The residual median: windowed, bit-identical (perf tier 13c, item 4d)
-///
-/// Every evaluation after a call's first reads the residual median inside a
-/// window bounded by the previous evaluation's order statistics — each
-/// residual moves by `−Δb·i`, so each order statistic moves by at most
-/// `|Δb|·(m − 1)`, in one direction — counted while the residuals are built,
-/// instead of running a full selection over the stack; see
-/// [`residual_median_in_window`] for why the value is the same, bit for bit.
-/// The count decides exactness, whatever the bounds; a finite stack whose
-/// `chisq` overflowed (`values_finite` false; NaN / inf input returns before
-/// `rofunc`), a non-finite slope, a missed window and a median that is an
-/// exact zero all take the full selection, unchanged. Not a numeric change: the bracket,
-/// the bisection, the sign sum and every returned bit are as before
-/// (`medfit_line_windowed_median_matches_the_full_selection_bit_for_bit`).
-/// Measured by a release-build benchmark (M4 Max, since removed): new/old per call
-/// 0.74–0.85 cold and 0.61–0.73 warm over `m` = 20–208 (`m` = 105: 0.75–0.76
-/// cold, 0.65 warm). Measured on the same benchmark and NOT kept — do not
-/// re-propose:
-///
-/// - Keeping the rank permutation sorted by the previous evaluation's
-///   residuals and repairing it by insertion: exact, but the early bracket
-///   steps reorder most of the stack — 1.27–4.57× cold, 0.88–2.0× warm.
-/// - The full selection under `f64::total_cmp` (an integer compare) alone:
-///   0.95–0.99×; it only pays inside the window.
-/// - A two-sided bound from the bisection bracket's endpoints (a computed
-///   residual `y − b·i` is monotone non-increasing in `b`, exactly, so every
-///   order statistic is): no narrower than the one-sided bound on average,
-///   no gain; nor a guessed window an eighth that wide around the endpoints'
-///   interpolated median, retried wide on a miss.
-/// - Bounds from the previous median's partition (the max of the new
-///   residuals of the samples at or below it, the min of those at or above):
-///   exact and narrower, but its serial min/max reductions cost 1.04–1.18×
-///   the full selection.
-/// - A separate count pass that sends a window over half the stack straight
-///   to the full selection: slower than selecting it in place under
-///   `f64::total_cmp`, as this code does.
-///
-/// # Vector kernels, bit-identical (fast-measurement S1)
-///
-/// On [`Kernel::Vector`] (NEON on aarch64, AVX2 on x86_64 when detected;
-/// [`simd::active`], forced scalar by [`simd::FORCE_SCALAR_ENV`]) the
-/// residual build and its window counts, the residual median's selection
-/// (a branch-free three-way partition, [`simd::select_order_stats`]) and the
-/// residual-sign sum (exact integer sums) run vectorized; everything else —
-/// the least-squares seed, the bracket, the bisection, the 4d window — is
-/// the one code above. Every value is the scalar path's, bit for bit: the
-/// [`simd`] module doc gives the argument, and the 4d oracle tests run on
-/// both kernels (`medfit_line_*` / `reject_linear_fit_*` tests,
-/// `medfit_line_vector_kernel_matches_scalar_on_a_randomized_stress`). A
-/// full selection reached with a finite slope on a NaN-free stack takes the
-/// partition; a zero median, a non-finite slope or a non-finite stack take
-/// the scalar selection below, unchanged.
-pub(crate) fn medfit_line(values: &[f64], warm_start_b: Option<f64>) -> (f64, f64) {
-    medfit_line_with(values, warm_start_b, simd::active())
-}
-
-/// [`medfit_line`] on an explicit [`Kernel`].
-fn medfit_line_with(values: &[f64], warm_start_b: Option<f64>, kernel: Kernel) -> (f64, f64) {
-    let n = values.len();
-    if n == 0 {
-        return (0.0, 0.0);
-    }
-    if n == 1 {
-        return (values[0], 0.0);
-    }
-    let nf = n as f64;
-    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-    for (i, &y) in values.iter().enumerate() {
-        let x = i as f64;
-        sx += x;
-        sy += y;
-        sxx += x * x;
-        sxy += x * y;
-    }
-    // del = n·Σ(x − x̄)², strictly positive for n >= 2 distinct ranks.
-    let del = nf * sxx - sx * sx;
-    if del.abs() <= f64::EPSILON {
-        return (sy / nf, 0.0); // unreachable for distinct ranks; guard only
-    }
-    let b_ls = (nf * sxy - sx * sy) / del;
-    let a_ls = (sy - b_ls * sx) / nf;
-    let mut chisq = 0.0;
-    for (i, &y) in values.iter().enumerate() {
-        let resid = y - (a_ls + b_ls * i as f64);
-        chisq += resid * resid;
-    }
-    let sigma_b = (chisq / del).sqrt();
-    if !(sigma_b > 0.0) {
-        // Zero residual dispersion (an exact line): the LS line already IS
-        // the robust line, and the bracket below would be degenerate.
-        return (a_ls, b_ls);
-    }
-
-    // Task 13c 4d: the windowed residual median is eligible only on a
-    // NaN-free residual set (the gate excludes only finite stacks whose
-    // `chisq` overflowed: a NaN / inf input has `sigma_b` NaN and returned
-    // above, before `rofunc`), and `y − b·i` is NaN-free whenever every `y`
-    // and `b` are finite: a finite product is finite or ±inf, never NaN, and
-    // a finite `y` minus a finite-or-±inf product is never NaN either. A
-    // finite `sigma_b` proves every `y` finite: `chisq` is a sum of squares,
-    // so it is finite only if every `resid = y − (a_ls + b_ls·i)` is, and a
-    // non-finite `y` (or `a_ls`/`b_ls`) makes its `resid` ±inf or NaN.
-    let values_finite = sigma_b.is_finite();
-
-    MEDFIT_RESIDUAL_SCRATCH.with(|cell| {
-        let (scratch, window_values, members, sel) = &mut *cell.borrow_mut();
-        // O(n) selection instead of an O(n log n) sort per bracket
-        // evaluation (ruling R-M4a-16, finding 1) — this is the DEFAULT
-        // rejection path for every n >= 20 stack (`RejectionChoice::Auto`),
-        // ~26 M calls per plane. A single cold `medfit_line` call (no warm
-        // start) evaluates this up to ~14-90 times (widening + bisection);
-        // the warm start (b) below only shrinks evaluation count ACROSS
-        // `reject_linear_fit`'s outer iterations, not within one call.
-        //
-        // Perf tier A Task 9 (audit §3.3, I1/I2): both were BUILT and
-        // MEASURED — `t_i = b·i` cached once per element into a second
-        // scratch buffer and reused at the sign-test site (I1), and the
-        // sign sum split across four `i64` accumulators (I2) — and both
-        // were reverted. `t_i = b * i as f64` is a register-to-register
-        // multiply once `i` (the loop counter) and `b` (already in a
-        // register for the whole closure) are both in registers, so
-        // caching it in a `Vec` trades a near-free multiply for a store on
-        // the write side and a load on the read side; on this machine that
-        // is NOT a win. Isolated microbenchmarks
-        // (`diag_medfit_new_vs_oracle_cost` in this module's history, run
-        // at `n` = 20 and 208 with 50 000 iterations each): I1 alone 1.42–
-        // 1.55× the pre-Task-9 cost, I2 alone 1.05–1.09× (both SLOWER, not
-        // faster), combined 1.57–1.72×; an `integrate_probe` end-to-end
-        // measurement showed the same direction on the real 60-frame set. Kept here as the reasoning a future attempt at
-        // this item should read before re-trying the same shape.
-        //
-        // Task 13c 4d: the previous evaluation's slope and the two order
-        // statistics its median was read from (`lo == hi` for odd `m`) —
-        // what the next evaluation's window is bounded by — and whether
-        // `members` holds this call's previous window members.
-        let mut prev: Option<(f64, f64, f64)> = None;
-        let mut members_valid = false;
-        let mut rofunc = |b: f64| -> (f64, f64) {
-            // Perf tier A Task 0: one evaluation, thread-local, flushed by
-            // `take_rejection_counters` — see that function's doc.
-            MEDFIT_EVALS.with(|c| c.set(c.get() + 1));
-            let m = values.len();
-            // Task 13c 4d: every residual moves by `−(b − pb)·i`, `i ∈ [0,
-            // m−1]`, so each order statistic moves by at most that much and
-            // only in that direction. The margin covers the rounding of both
-            // evaluations' residuals near the window (`|y| <= |r| + |b|·i`);
-            // it buys hit rate only — the count decides exactness on its
-            // own, whatever the bounds.
-            let bounds = match prev {
-                Some((pb, plo, phi)) if values_finite && b.is_finite() => {
-                    let db = b - pb;
-                    let span = (m - 1) as f64;
-                    let margin =
-                        16.0 * f64::EPSILON * (plo.abs() + phi.abs() + (b.abs() + pb.abs() + db.abs()) * span);
-                    let lo = plo - db.max(0.0) * span - margin;
-                    let hi = phi + (-db).max(0.0) * span + margin;
-                    if lo <= hi { Some((lo, hi)) } else { None } // NaN: no window
-                }
-                _ => None,
-            };
-            scratch.clear();
-            // Task 13c 4d: the residual median read inside that window
-            // instead of a full selection — see `residual_median_in_window`
-            // for why it is the same value, bit for bit. The residuals are
-            // the full selection's own (same expression, same buffer, rank
-            // order), counted against the window as they are built. `None`
-            // (no previous evaluation, a non-finite input, a window that
-            // missed, or a median that is an exact zero) runs the full
-            // selection below on them.
-            let windowed: WindowMedian = match bounds {
-                Some((lo, hi)) => {
-                    let (below, le) = if let Kernel::Vector(t) = kernel {
-                        simd::residuals_counted(t, values, b, lo, hi, scratch)
-                    } else {
-                        let (mut below, mut le) = (0usize, 0usize);
-                        scratch.extend(values.iter().enumerate().map(|(i, &y)| {
-                            let r = y - b * i as f64;
-                            below += (r < lo) as usize;
-                            le += (r <= hi) as usize;
-                            r
-                        }));
-                        (below, le)
-                    };
-                    let window = ResidualWindow { lo, hi, below, le };
-                    residual_median_in_window(
-                        values,
-                        b,
-                        window,
-                        scratch,
-                        window_values,
-                        members,
-                        &mut members_valid,
-                        kernel,
-                        sel,
-                    )
-                }
-                None => {
-                    if let Kernel::Vector(t) = kernel {
-                        simd::residuals(t, values, b, scratch);
-                    } else {
-                        scratch.extend(values.iter().enumerate().map(|(i, &y)| y - b * i as f64));
-                    }
-                    WindowMedian::Miss
-                }
-            };
-            // S1: the full selection by the partition — only on a NaN-free
-            // residual set (finite stack, finite slope: see `values_finite`)
-            // and only when no order statistic it read is a zero; `scratch`
-            // keeps its rank order for the scalar selection otherwise.
-            let partitioned = match (&windowed, kernel) {
-                (WindowMedian::Miss, Kernel::Vector(_)) if values_finite && b.is_finite() => {
-                    match simd::select_order_stats(scratch, m / 2, m % 2 == 0, sel) {
-                        Some((lo, hi)) if lo != 0.0 && hi != 0.0 => {
-                            Some((if m % 2 == 1 { hi } else { 0.5 * (lo + hi) }, lo, hi))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let a = if let WindowMedian::Found(a, lo, hi) = windowed {
-                prev = Some((b, lo, hi));
-                a
-            } else if let Some((a, lo, hi)) = partitioned {
-                #[cfg(test)]
-                window_branches::bump(window_branches::FULL, m);
-                prev = Some((b, lo, hi));
-                a
-            } else {
-                #[cfg(test)]
-                window_branches::bump(window_branches::FULL, m);
-                let cmp = |p: &f64, q: &f64| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal);
-                if m % 2 == 1 {
-                    let a = *scratch.select_nth_unstable_by(m / 2, cmp).1;
-                    prev = Some((b, a, a));
-                    a
-                } else {
-                    // I3 (perf tier A Task 9): the max of the lower partition
-                    // `select_nth_unstable_by` already produced IS the lower
-                    // median element — there is no cheaper way to learn it than
-                    // scanning `lo` (an unsorted partition of unknown internal
-                    // order; a second `select_nth_unstable_by` call to find its
-                    // max would cost MORE than this linear fold, not less), so
-                    // this was already the minimal shape before Task 9 and
-                    // keeps its arithmetic (13c 4d only names the two terms).
-                    let (lo, hi, _) = scratch.select_nth_unstable_by(m / 2, cmp);
-                    let lo_max = lo.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    let hi = *hi;
-                    prev = Some((b, lo_max, hi));
-                    0.5 * (lo_max + hi)
-                }
-            };
-            let sum = if let Kernel::Vector(t) = kernel {
-                simd::sign_sum(t, values, a, b)
-            } else {
-                simd::sign_sum_scalar(values, a, b)
-            };
-            (sum, a)
-        };
-
-        let mut b1 = warm_start_b.unwrap_or(b_ls);
-        let (mut f1, a1) = rofunc(b1);
-        if f1 == 0.0 {
-            // Exact root at the seed (finding 3): return immediately — any
-            // further widening/bisection would only walk away from it.
-            return (a1, b1);
-        }
-        let mut b2 = b1 + 3.0 * sigma_b * robust_sign(f1);
-        let (mut f2, _) = rofunc(b2);
-
-        let mut widenings = 0u32;
-        while f1 * f2 > 0.0 && widenings < 32 {
-            b2 = b1 + 2.0 * (b2 - b1);
-            f2 = rofunc(b2).0;
-            widenings += 1;
-        }
-        if f1 * f2 > 0.0 {
-            // Could not bracket a sign change of f — degenerate residual
-            // landscape; the least-squares line is the least-bad fallback.
-            return (a_ls, b_ls);
-        }
-
-        let tol = 1e-3 * sigma_b;
-        let mut iters = 0u32;
-        // Last evaluated bisection point — returned as-is at the end
-        // instead of paying for one more `rofunc` at the converged midpoint
-        // (finding 1c). Seeded from the seed evaluation so a bracket that
-        // exits the loop on its very first `bb == b1 || bb == b2` guard
-        // (no floating-point room left) still returns a real evaluated
-        // point rather than a fabricated one.
-        let mut last_a = a1;
-        let mut last_b = b1;
-        while (b2 - b1).abs() >= tol && iters < 60 {
-            let bb = 0.5 * (b1 + b2);
-            if bb == b1 || bb == b2 {
-                break; // no floating-point progress left
-            }
-            let (fb, ab) = rofunc(bb);
-            if fb == 0.0 {
-                // Exact root found mid-bisection (finding 3): stop here —
-                // continuing would shrink the interval away from it.
-                return (ab, bb);
-            }
-            last_a = ab;
-            last_b = bb;
-            if fb * f1 >= 0.0 {
-                b1 = bb;
-                f1 = fb;
-            } else {
-                b2 = bb;
-            }
-            iters += 1;
-        }
-        (last_a, last_b)
-    })
-}
 
 fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f64) -> (usize, bool) {
     let n = values.len();
@@ -1554,12 +928,11 @@ fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
     sort_asc(values);
     let mut kept = n;
     // Warm start (ruling R-M4a-16, finding 1b): after iteration 1 the
-    // survivor set has barely moved, so its converged slope is a much
-    // better bracket seed for the NEXT iteration than walking out from the
-    // least-squares slope again every time — the bracket collapses to a
-    // handful of evaluations instead of a fresh widening/bisection search.
-    // `None` on the first iteration seeds from the least-squares slope, as
-    // before.
+    // survivor set has barely moved, so its converged slope is where the
+    // next line's search should start (the pencil looks for its weighted
+    // median around it) instead of at the least-squares slope again.
+    // `None` on the first iteration starts from the least-squares slope.
+    // Speed only: the line is the same bits from any start.
     let mut warm_start_b: Option<f64> = None;
     LINEAR_FIT_VALUE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -1583,7 +956,7 @@ fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
             let kf = k as f64;
             scratch.clear();
             scratch.extend(values[..k].iter().map(|s| s.value() as f64));
-            let (a, b) = medfit_line(&scratch, warm_start_b);
+            let (a, b) = lad_line(&scratch, warm_start_b);
             warm_start_b = Some(b);
 
             let mut abs_sum = 0.0;
@@ -2228,8 +1601,9 @@ mod tests {
         // spike 100_000) had a value/rank slope no real stack can produce; it is
         // retired, not re-thresholded.
         //
-        // Medfit line (M4a Task 3, ruling R-M4a-4): measured z ≈ 9.759
-        // (a=0.197581, b=0.00037280, adev=0.0152855) on the first-iteration
+        // Robust line (M4a Task 3, ruling R-M4a-4; the exact least-absolute-
+        // deviation line since starloom 0.3.0): measured z ≈ 9.759
+        // (a=0.197582, b=0.00037273, adev=0.0152855) on the first-iteration
         // fit — well clear of sigma_high 3.5, more decisively than the LS
         // line's 3.647.
         let mut ramp: Vec<f32> = (0..20)
@@ -2259,38 +1633,35 @@ mod tests {
 
     #[test]
     fn linear_fit_all_rejected_uses_intact_stack_not_corruption() {
-        // Same symmetric reproduction stack as the sigma-clip regression. The
-        // least-squares line over this ramp-like stack used to leave every
-        // residual outside the tight rejection band, so iteration 1 rejected
-        // ALL 12 at once (w=0) BEFORE any in-place compaction — the array is
-        // never corrupted here. With the w==0 guard, kept stays at the
-        // initial 12 and the survivors (== the intact stack) average to 5.0.
+        // A band so tight that iteration 1 rejects ALL samples at once (w=0)
+        // BEFORE any in-place compaction — the array is never corrupted
+        // here. With the w==0 guard, kept stays at the initial n and the
+        // survivors (== the intact stack) are combined.
         //
-        // Medfit line (M4a Task 3, ruling R-M4a-4): the robust line for this
-        // exact symmetric stack is a ≈ 0.0001431, b ≈ 0.9090649 — a fit that
-        // (unlike least squares) runs almost exactly THROUGH the two extreme
-        // ranks (measured residual ≈ 1.431e-4 at ranks 0 and 11, versus
-        // ≈ 0.3636–1.8183 at every other rank), because the L1 line for this
-        // perfectly symmetric data hinges on those two points. adev is
-        // unchanged by the new fit (≈ 0.81823, s = 2·adev ≈ 1.63645) but the
-        // old ±0.15σ band (well above the old ≈0.2807 boundary) now excludes
-        // only 10 of 12 samples — the near-zero-residual extremes survive
-        // (kept=2, {0.0, 10.0}, which still average to 5.0 by symmetry: the
-        // guard is not what makes this one pass any more). To reproduce the
-        // FIRST-iteration all-reject case this test exists for, the band
-        // must be tighter than the ≈1.431e-4 extreme-rank residual: measured
-        // boundary sigma ≈ 8.744e-5; 1e-5 keeps a comfortable margin below
-        // it and rejects all 12 on iteration 1, same as before the fit
-        // changed. This 1e-5 σ is an artefact of the L1 line hinging on the
-        // two extreme ranks of this particular symmetric fixture, not a
-        // general property of the routine (fix round 1 review, ruling
-        // R-M4a-16).
-        let mut stack = vec![0.0, 0.0, 0.0, 4.0, 4.0, 4.0, 6.0, 6.0, 6.0, 10.0, 10.0, 10.0];
+        // The fixture needs a fitted line through NO sample: the exact
+        // least-absolute-deviation line passes through two samples whenever
+        // its minimiser is a single vertex, and those two always survive. On
+        // [0, 0, 0, 1] the minimiser is a set, and its canonical point (the
+        // midpoint, method doc of `lad`) is a = −1/8, b = 1/4: residuals
+        // ±1/8, −3/8, +3/8, adev = 1/4, s = 2·adev = 1/2, so any σ below 1/4
+        // rejects all four (premise checked below). σ = 0.1 keeps a margin.
+        // (The earlier fixture, a symmetric 12-sample stack, now gets its
+        // exact line through ranks 0 and 11, which survive any band.)
+        let mut stack = vec![0.0f32, 0.0, 0.0, 1.0];
+        let values: Vec<f64> = stack.iter().map(|&x| f64::from(x)).collect();
+        let (a, b) = lad_line(&values, None);
+        assert_eq!((a, b), (-0.125, 0.25), "premise: the canonical line");
+        let adev = values.iter().enumerate().map(|(i, y)| (y - (a + b * i as f64)).abs()).sum::<f64>() / 4.0;
+        let band = 0.1 * LINEAR_FIT_SIGMA_SCALE * 2.0 * adev;
+        assert!(
+            values.iter().enumerate().all(|(i, y)| (y - (a + b * i as f64)).abs() > band),
+            "premise: every residual lies outside the band"
+        );
         let (v, rej) = combine_pixel(
             &mut stack,
-            IntegrationRecipe::average(Rejection::LinearFitClip { sigma_low: 1e-5, sigma_high: 1e-5 }),
+            IntegrationRecipe::average(Rejection::LinearFitClip { sigma_low: 0.1, sigma_high: 0.1 }),
         );
-        assert_eq!(v, 5.0, "intact-stack combine, no corruption possible");
+        assert_eq!(v, 0.25, "intact-stack combine, no corruption possible");
         assert_eq!(rej, 0, "guard keeps the full stack when iter 1 rejects everything");
     }
 
@@ -2311,12 +1682,11 @@ mod tests {
         // LS-line era, where the measured z was ≈4.605 / ≈2.302 for case A
         // old/new and ≈7.277 / ≈3.638 for case B old/new dispersion).
         //
-        // Medfit line (M4a Task 3, ruling R-M4a-4): the robust fit changes
-        // both the line AND adev on this fixture (its slope is no longer
-        // pinned to the LS value, unlike the near-degenerate stack above) —
-        // measured z ≈ 2.679 for case A (a=0.496476, b=0.010947,
-        // adev=0.0055106) and z ≈ 8.683 for case B (a=0.496908,
-        // b=0.010899, adev=0.0305202). Both land on the SAME side of the
+        // Robust line (M4a Task 3, ruling R-M4a-4; exact since 0.3.0): the
+        // robust fit changes both the line AND adev on this fixture (its
+        // slope is no longer pinned to the LS value) — measured z ≈ 2.580 for
+        // case A (a=0.495437, b=0.01106250, adev=0.0055000) and z ≈ 8.662
+        // for case B (the same line, adev=0.0305000). Both land on the SAME side of the
         // 3.0 threshold as the least-squares line did (A survives, B is
         // rejected), so the assertions are unchanged, but the z values that
         // make them true are not — a coincidence of this fixture's fitted
@@ -2332,9 +1702,9 @@ mod tests {
             &mut a,
             IntegrationRecipe::average(Rejection::LinearFitClip { sigma_low: 3.0, sigma_high: 3.0 }),
         );
-        assert_eq!(rejected, 0, "a ~2.68-dispersion deviation survives at 3.0 under the robust line");
+        assert_eq!(rejected, 0, "a ~2.58-dispersion deviation survives at 3.0 under the robust line");
         let mut b = ramp.clone();
-        b[10] += 0.5; // ~8.68x the robust-line dispersion — still rejected
+        b[10] += 0.5; // ~8.66x the robust-line dispersion — still rejected
         let (_, rejected) = combine_pixel(
             &mut b,
             IntegrationRecipe::average(Rejection::LinearFitClip { sigma_low: 3.0, sigma_high: 3.0 }),
@@ -2350,8 +1720,8 @@ mod tests {
         // was rejected; with s = 2·adev the ray goes at 5.0/3.5 (measured z
         // ≈ 3.658, over sigma_high 3.5).
         //
-        // Medfit line (M4a Task 3, ruling R-M4a-4): measured z ≈ 9.659
-        // (a=494.971, b=0.908741, adev=19.9226) on the first-iteration fit —
+        // Robust line (M4a Task 3, ruling R-M4a-4; exact since 0.3.0): measured
+        // z ≈ 9.659 (a=494.975, b=0.908333, adev=19.9225) on the first-iteration fit —
         // well clear of sigma_high 3.5, more decisively than the LS line's
         // 3.658.
         let mut col: Vec<f32> = (0..20)
@@ -2366,7 +1736,7 @@ mod tests {
         assert!(v < 510.0, "{v}");
     }
 
-    // ── medfit_line (M4a Task 3, ruling R-M4a-4) ────────────────────────────
+    // ── The robust line (M4a Task 3, ruling R-M4a-4) ────────────────────────
 
     /// Tiny deterministic PRNG for the contaminated-stack fixture below
     /// (mirrors `geometry::ransac::SplitMix64`; no `rand` crate dependency).
@@ -2404,61 +1774,13 @@ mod tests {
     }
 
     #[test]
-    fn medfit_line_ignores_a_single_extreme_outlier_that_drags_least_squares() {
+    fn lad_line_ignores_a_single_extreme_outlier_that_drags_least_squares() {
         // a clean ramp 10 + 0.5·i for i in 0..40, plus values[39] = 1000
         let mut v: Vec<f64> = (0..40).map(|i| 10.0 + 0.5 * i as f64).collect();
         v[39] = 1000.0;
-        let (a, b) = medfit_line(&v, None);
-        assert!((a - 10.0).abs() < 0.05 && (b - 0.5).abs() < 0.01, "medfit ({a}, {b}) must recover the ramp");
+        let (a, b) = lad_line(&v, None);
+        assert_eq!((a, b), (10.0, 0.5), "the exact line ({a}, {b}) must recover the ramp");
         // least squares on the same data does not: its slope is > 1.0 — the point of the test
-    }
-
-    #[test]
-    fn medfit_line_returns_the_seed_when_the_seed_is_an_exact_root() {
-        // A palindrome (values[i] == values[19-i]) makes the least-squares
-        // slope exactly 0 by symmetry, and with equally many pairs above and
-        // below the median, f(b_ls) == 0 exactly too — `f` is an
-        // integer-valued step function, so this is common (fix round 1
-        // review, ruling R-M4a-16, finding 3: measured 2.8 % of n = 20
-        // stacks). Without the fix, the bisection's `fb * f1 >= 0.0`
-        // tie-break at an exact zero shrinks the bracket toward the WRONG
-        // side of the root, returning a worse line than the seed.
-        let half = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        let values: Vec<f64> = half.iter().chain(half.iter().rev()).copied().collect();
-
-        // Verify the premise directly (reproduce medfit_line's own f(b_ls)):
-        // the seed IS an exact root on this fixture.
-        let n = values.len() as f64;
-        let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-        for (i, &y) in values.iter().enumerate() {
-            let x = i as f64;
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
-        }
-        let del = n * sxx - sx * sx;
-        let b_ls = (n * sxy - sx * sy) / del;
-        let a_ls = (sy - b_ls * sx) / n;
-        let mut resid: Vec<f64> =
-            values.iter().enumerate().map(|(i, &y)| y - b_ls * i as f64).collect();
-        resid.sort_by(|p, q| p.partial_cmp(q).unwrap());
-        let m = resid.len();
-        let med = if m % 2 == 1 { resid[m / 2] } else { 0.5 * (resid[m / 2 - 1] + resid[m / 2]) };
-        let mut f = 0.0;
-        for (i, &y) in values.iter().enumerate() {
-            let r = y - (med + b_ls * i as f64);
-            if r > 0.0 {
-                f += i as f64;
-            } else if r < 0.0 {
-                f -= i as f64;
-            }
-        }
-        assert_eq!(f, 0.0, "premise: f(b_ls) must be an exact root on this fixture");
-        assert_eq!(med, a_ls, "sanity: median residual equals the LS intercept on this symmetric fixture");
-
-        let (a, b) = medfit_line(&values, None);
-        assert_eq!((a, b), (a_ls, b_ls), "an exact root at the seed must be returned as-is, not walked away from");
     }
 
     /// Copied verbatim (module-level helpers substituted, generic `T: Sample`
@@ -2549,7 +1871,7 @@ mod tests {
             "red-state pin: the least-squares routine must NOT discriminate this tail"
         );
 
-        // Green: measured kept == 189 for the new medfit-based routine on
+        // Green: measured kept == 189 for the robust-line routine on
         // this exact fixture (versus the LS routine's 195 above) — a real
         // discrimination, not a coincidence of the threshold.
         let mut vals = tail;
@@ -2557,276 +1879,12 @@ mod tests {
         assert!(kept <= 194, "all six outliers rejected at 5.0/3.5, kept {kept}");
     }
 
-    // ── Perf tier A Task 9 (I1-I5): exact-rewrite pins ──────────────────────
-    //
-    // Oracles below are the pre-Task-9 `medfit_line`/`reject_linear_fit`
-    // bodies, copied verbatim (their own thread-locals swapped for a plain
-    // local `Vec` — irrelevant to the numbers, only to where the scratch
-    // lives) — used ONLY here, to prove I1 (`t_i = b·i` fused) and I2 (four
-    // integer sign-sum accumulators) moved zero bits.
-
-    thread_local! {
-        // 13c 4d: the oracle's residual scratch, reused across calls like
-        // the production function's own.
-        static ORACLE_RESIDUAL_SCRATCH: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-    }
-
-    /// Verbatim pre-Task-9 `medfit_line` (I1/I2's oracle): `rofunc`
-    /// recomputes `b * i as f64` at both the residual-build and sign-test
-    /// sites, and accumulates the sign sum into one running f64 total. Since
-    /// 13c 4d it is also the oracle of the windowed residual median: its
-    /// `rofunc` is the full selection on every evaluation.
-    fn medfit_line_oracle(values: &[f64], warm_start_b: Option<f64>) -> (f64, f64) {
-        ORACLE_RESIDUAL_SCRATCH.with(|cell| medfit_line_oracle_with(values, warm_start_b, &mut cell.borrow_mut()))
-    }
-
-    /// [`medfit_line_oracle`]'s body, verbatim except that the residual
-    /// scratch is passed in instead of a fresh local `Vec`.
-    fn medfit_line_oracle_with(values: &[f64], warm_start_b: Option<f64>, scratch: &mut Vec<f64>) -> (f64, f64) {
-        let n = values.len();
-        if n == 0 {
-            return (0.0, 0.0);
-        }
-        if n == 1 {
-            return (values[0], 0.0);
-        }
-        let nf = n as f64;
-        let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-        for (i, &y) in values.iter().enumerate() {
-            let x = i as f64;
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
-        }
-        let del = nf * sxx - sx * sx;
-        if del.abs() <= f64::EPSILON {
-            return (sy / nf, 0.0);
-        }
-        let b_ls = (nf * sxy - sx * sy) / del;
-        let a_ls = (sy - b_ls * sx) / nf;
-        let mut chisq = 0.0;
-        for (i, &y) in values.iter().enumerate() {
-            let resid = y - (a_ls + b_ls * i as f64);
-            chisq += resid * resid;
-        }
-        let sigma_b = (chisq / del).sqrt();
-        if !(sigma_b > 0.0) {
-            return (a_ls, b_ls);
-        }
-
-        let mut rofunc = |b: f64| -> (f64, f64) {
-            scratch.clear();
-            scratch.extend(values.iter().enumerate().map(|(i, &y)| y - b * i as f64));
-            let m = scratch.len();
-            let cmp = |p: &f64, q: &f64| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal);
-            let a = if m % 2 == 1 {
-                *scratch.select_nth_unstable_by(m / 2, cmp).1
-            } else {
-                let (lo, hi, _) = scratch.select_nth_unstable_by(m / 2, cmp);
-                0.5 * (lo.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + *hi)
-            };
-            let mut sum = 0.0;
-            for (i, &y) in values.iter().enumerate() {
-                let resid = y - (a + b * i as f64);
-                if resid > 0.0 {
-                    sum += i as f64;
-                } else if resid < 0.0 {
-                    sum -= i as f64;
-                }
-            }
-            (sum, a)
-        };
-
-        let mut b1 = warm_start_b.unwrap_or(b_ls);
-        let (mut f1, a1) = rofunc(b1);
-        if f1 == 0.0 {
-            return (a1, b1);
-        }
-        let mut b2 = b1 + 3.0 * sigma_b * robust_sign(f1);
-        let (mut f2, _) = rofunc(b2);
-
-        let mut widenings = 0u32;
-        while f1 * f2 > 0.0 && widenings < 32 {
-            b2 = b1 + 2.0 * (b2 - b1);
-            f2 = rofunc(b2).0;
-            widenings += 1;
-        }
-        if f1 * f2 > 0.0 {
-            return (a_ls, b_ls);
-        }
-
-        let tol = 1e-3 * sigma_b;
-        let mut iters = 0u32;
-        let mut last_a = a1;
-        let mut last_b = b1;
-        while (b2 - b1).abs() >= tol && iters < 60 {
-            let bb = 0.5 * (b1 + b2);
-            if bb == b1 || bb == b2 {
-                break;
-            }
-            let (fb, ab) = rofunc(bb);
-            if fb == 0.0 {
-                return (ab, bb);
-            }
-            last_a = ab;
-            last_b = bb;
-            if fb * f1 >= 0.0 {
-                b1 = bb;
-                f1 = fb;
-            } else {
-                b2 = bb;
-            }
-            iters += 1;
-        }
-        (last_a, last_b)
-    }
-
-    /// Verbatim pre-Task-9 `reject_linear_fit`, calling [`medfit_line_oracle`]
-    /// instead of the production `medfit_line` — every other line (the outer
-    /// convergence loop, the dispersion/threshold math) is untouched by
-    /// I1/I2, so this exists only to carry the oracle call through the exact
-    /// same survivor-compaction loop the production routine runs.
-    fn reject_linear_fit_oracle<T: Sample>(
-        values: &mut [T],
-        sigma_low: f64,
-        sigma_high: f64,
-    ) -> (usize, bool) {
-        let n = values.len();
-        if n < 3 {
-            return (n, false);
-        }
-        sort_asc(values);
-        let mut kept = n;
-        let mut warm_start_b: Option<f64> = None;
-        let mut scratch: Vec<f64> = Vec::new();
-        for _ in 0..MAX_REJECTION_ITERS {
-            let k = kept;
-            if k < 2 {
-                break;
-            }
-            let kf = k as f64;
-            scratch.clear();
-            scratch.extend(values[..k].iter().map(|s| s.value() as f64));
-            let (a, b) = medfit_line_oracle(&scratch, warm_start_b);
-            warm_start_b = Some(b);
-
-            let mut abs_sum = 0.0;
-            let mut sabs_y = 0.0;
-            for (i, &y) in scratch.iter().enumerate() {
-                let resid = y - (a + b * i as f64);
-                abs_sum += resid.abs();
-                sabs_y += y.abs();
-            }
-            let adev = abs_sum / kf;
-            let s = LINEAR_FIT_SIGMA_SCALE * 2.0 * adev;
-            let scale = (sabs_y / kf).max(1.0);
-            if adev <= 1e-9 * scale {
-                break;
-            }
-            let lo = -sigma_low * s;
-            let hi = sigma_high * s;
-            let mut w = 0usize;
-            for i in 0..k {
-                let resid = values[i].value() as f64 - (a + b * i as f64);
-                if resid >= lo && resid <= hi {
-                    values[w] = values[i];
-                    w += 1;
-                }
-            }
-            if w == kept {
-                break;
-            }
-            if w == 0 {
-                break;
-            }
-            kept = w;
-        }
-        (kept, true)
-    }
-
-    /// I1/I2: `medfit_line` bit-identical to [`medfit_line_oracle`] over
-    /// 1 000 seeded random stacks, sizes 8..207 (the audit's own n range),
-    /// including duplicated/tied values (every third stack is built with
-    /// heavy quantization so ties are common) and a warm-started second
-    /// call (mirrors `reject_linear_fit`'s own usage).
-    #[test]
-    fn medfit_line_matches_the_pre_task_9_oracle_bit_for_bit() {
-        for kernel in kernels() {
-            for seed in 0..1000u64 {
-                let mut rng = SplitMix64(0xD1B5_4A32_D192_ED03 ^ seed);
-                let n = 8 + (rng.next_u64() % 200) as usize; // 8..=207
-                let quantize = seed % 3 == 0;
-                let values: Vec<f64> = (0..n)
-                    .map(|_| {
-                        let raw = 100.0 + 5.0 * next_gaussian(&mut rng);
-                        if quantize {
-                            (raw / 2.0).round() * 2.0 // coarse quantization: frequent ties
-                        } else {
-                            raw
-                        }
-                    })
-                    .collect();
-
-                let cold = medfit_line_with(&values, None, kernel);
-                let cold_oracle = medfit_line_oracle(&values, None);
-                assert_eq!(
-                    (cold.0.to_bits(), cold.1.to_bits()),
-                    (cold_oracle.0.to_bits(), cold_oracle.1.to_bits()),
-                    "{kernel:?} seed {seed} n {n} (cold): {cold:?} vs oracle {cold_oracle:?}"
-                );
-
-                // A warm-started second call, exactly as `reject_linear_fit`
-                // chains iterations — the seed comes from the cold call's own
-                // converged slope, so it must be identical too for this to be a
-                // meaningful second check rather than a repeat of the first.
-                let warm = medfit_line_with(&values, Some(cold.1), kernel);
-                let warm_oracle = medfit_line_oracle(&values, Some(cold_oracle.1));
-                assert_eq!(
-                    (warm.0.to_bits(), warm.1.to_bits()),
-                    (warm_oracle.0.to_bits(), warm_oracle.1.to_bits()),
-                    "{kernel:?} seed {seed} n {n} (warm): {warm:?} vs oracle {warm_oracle:?}"
-                );
-            }
-        }
-    }
-
-    /// I1/I2 on NaN-carrying input: `values` containing a NaN makes `chisq`
-    /// (and therefore `sigma_b`) NaN in BOTH the production function and the
-    /// oracle, so `!(sigma_b > 0.0)` is true and both return `(a_ls, b_ls)`
-    /// WITHOUT ever calling `rofunc` — I1/I2 touch nothing on this path, and
-    /// the pin proves it stays that way (a future change to the pre-`rofunc`
-    /// guard would be caught here).
-    #[test]
-    fn medfit_line_matches_the_oracle_on_nan_carrying_input() {
-        let cases: [&[f64]; 3] = [
-            &[1.0, 2.0, f64::NAN, 4.0, 5.0],
-            &[f64::NAN, f64::NAN, f64::NAN],
-            &[1.0, 2.0, 3.0, 4.0, f64::NAN, 6.0, 7.0, 8.0],
-        ];
-        for kernel in kernels() {
-            for values in cases {
-                let a = medfit_line_with(values, None, kernel);
-                let b = medfit_line_oracle(values, None);
-                assert_eq!(
-                    (a.0.to_bits(), a.1.to_bits()),
-                    (b.0.to_bits(), b.1.to_bits()),
-                    "{kernel:?} {values:?}: {a:?} vs oracle {b:?}"
-                );
-            }
-        }
-    }
-
-    /// One randomized stack for the 13c 4d bit-identity test: `shape` picks
-    /// the population — the production shape (sorted ascending, Gaussian),
-    /// unsorted, a noisy ramp, coarsely quantized (ties), a contaminated tail, a stack
-    /// dominated by exact zeros of both signs, a constant stack, a ±inf or a
-    /// NaN sample, and large / small magnitudes. Shapes 7 (constant:
-    /// `sigma_b` 0) and 8 (±inf / NaN: `sigma_b` NaN) and the single 1e300
-    /// case of shape 9 (`chisq` overflows to +inf, so the `values_finite`
-    /// gate sends it to the full selection) test the guards before `rofunc`,
-    /// not the window; 1e±150 keeps `chisq` finite and nonzero and does reach
-    /// it.
+    /// One randomized stack for the selection bit-identity tests below:
+    /// `shape` picks the population — the production shape (sorted
+    /// ascending, Gaussian), unsorted, a noisy ramp, coarsely quantized
+    /// (ties), a contaminated tail, a stack dominated by exact zeros of both
+    /// signs, a constant stack, a ±inf or a NaN sample, and large / small
+    /// magnitudes (1e300 and 1e±150).
     fn bit_identity_stack(rng: &mut SplitMix64, m: usize, shape: u64) -> Vec<f64> {
         let gauss = |rng: &mut SplitMix64| 100.0 + 5.0 * next_gaussian(rng);
         let sort = |v: &mut Vec<f64>| v.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
@@ -2871,156 +1929,11 @@ mod tests {
                 (0..m).map(|_| scale * next_gaussian(rng)).collect()
             }
         };
-        // Sorted ascending is what `reject_linear_fit` hands `medfit_line`.
+        // Sorted ascending is what `reject_linear_fit` hands the line fit.
         if matches!(shape, 1 | 3 | 5 | 6 | 9) {
             sort(&mut v);
         }
         v
-    }
-
-    /// `medfit_line`'s own `sigma_b` (same expressions), for the warm seeds
-    /// below that steer its bracket onto an exact zero slope.
-    fn medfit_sigma_b(values: &[f64]) -> f64 {
-        let nf = values.len() as f64;
-        let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
-        for (i, &y) in values.iter().enumerate() {
-            let x = i as f64;
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
-        }
-        let del = nf * sxx - sx * sx;
-        let b_ls = (nf * sxy - sx * sy) / del;
-        let a_ls = (sy - b_ls * sx) / nf;
-        let mut chisq = 0.0;
-        for (i, &y) in values.iter().enumerate() {
-            let resid = y - (a_ls + b_ls * i as f64);
-            chisq += resid * resid;
-        }
-        (chisq / del).sqrt()
-    }
-
-    /// 13c 4d: `medfit_line` (the windowed residual median) bit-identical to
-    /// [`medfit_line_oracle`] (the full selection on every evaluation) over
-    /// 120 000 seeded stacks: 12 000 per `m ∈ {2, 3, 20, 21, 30, 74, 105, 164,
-    /// 208, 260}` across the ten [`bit_identity_stack`] shapes, each run cold
-    /// and then warm. The warm seed rotates through the cold call's own slope
-    /// (`reject_linear_fit`'s chaining), a perturbed slope, `+0.0` and `−0.0`
-    /// (a zero slope makes zero-valued `y` residuals of both signs, so the
-    /// median itself can be a signed zero — the case the window hands back to
-    /// the full selection), `∓1.5·σ_b` (which puts the first bisection
-    /// midpoint on exactly `+0.0`, so that case also reaches both window
-    /// paths, not only the first evaluation's full selection), and a
-    /// non-finite seed. Both zero fall-backs were checked to be load-bearing:
-    /// with either one disabled this test fails on a `−0.0` vs `+0.0` median.
-    #[test]
-    fn medfit_line_windowed_median_matches_the_full_selection_bit_for_bit() {
-        for kernel in kernels() {
-            windowed_median_matches_the_full_selection(kernel);
-        }
-    }
-
-    /// [`medfit_line_windowed_median_matches_the_full_selection_bit_for_bit`]
-    /// on one [`Kernel`] (fast-measurement S1: run on each).
-    fn windowed_median_matches_the_full_selection(kernel: Kernel) {
-        const MS: [usize; 10] = [2, 3, 20, 21, 30, 74, 105, 164, 208, 260];
-        window_branches::reset();
-        for seed in 0..120_000u64 {
-            let mut rng = SplitMix64(0x4D3D_13C4_0000_0000 ^ seed);
-            let m = MS[(seed % 10) as usize];
-            let shape = (seed / 10) % 10;
-            let values = bit_identity_stack(&mut rng, m, shape);
-
-            let cold = medfit_line_with(&values, None, kernel);
-            let cold_oracle = medfit_line_oracle(&values, None);
-            assert_eq!(
-                (cold.0.to_bits(), cold.1.to_bits()),
-                (cold_oracle.0.to_bits(), cold_oracle.1.to_bits()),
-                "{kernel:?} seed {seed} m {m} shape {shape} (cold): {cold:?} vs oracle {cold_oracle:?}"
-            );
-
-            let warm_seed = match (seed / 100) % 8 {
-                0 | 1 => cold.1,
-                2 => cold.1 + (rng.next_f64() - 0.5) * 1e-2 * (1.0 + cold.1.abs()),
-                3 => 0.0,
-                4 => -0.0,
-                // `b2 = b1 ± 3·σ_b` lands exactly on `−b1`, so the first
-                // bisection midpoint is exactly `+0.0`: a zero slope AFTER an
-                // evaluation, i.e. inside the window path.
-                5 => -1.5 * medfit_sigma_b(&values),
-                6 => 1.5 * medfit_sigma_b(&values),
-                // 1e307 on finite y: `b·i` overflows to ±inf INSIDE the window path.
-                _ => [f64::INFINITY, f64::NAN, 1e300, 1e307, -1e307][(rng.next_u64() % 5) as usize],
-            };
-            let warm = medfit_line_with(&values, Some(warm_seed), kernel);
-            let warm_oracle = medfit_line_oracle(&values, Some(warm_seed));
-            assert_eq!(
-                (warm.0.to_bits(), warm.1.to_bits()),
-                (warm_oracle.0.to_bits(), warm_oracle.1.to_bits()),
-                "{kernel:?} seed {seed} m {m} shape {shape} (warm {warm_seed:?}): {warm:?} vs oracle {warm_oracle:?}"
-            );
-        }
-        let counts = window_branches::read();
-        for (kind, name) in window_branches::NAMES.iter().enumerate() {
-            eprintln!(
-                "{kernel:?} window branch {name}: odd m {} even m {}",
-                counts[kind * 2],
-                counts[kind * 2 + 1]
-            );
-        }
-        // `window_miss` is unreachable by construction: the bound plus its
-        // rounding margin always holds both median ranks (the guard is a
-        // defence the count keeps for exactness), so it is printed, not asserted.
-        for (kind, name) in window_branches::NAMES.iter().enumerate() {
-            if kind == window_branches::MISS {
-                continue;
-            }
-            for (parity, label) in ["odd", "even"].iter().enumerate() {
-                assert!(
-                    counts[kind * 2 + parity] > 0,
-                    "{kernel:?}: window branch {name} never ran for {label} m: {counts:?}"
-                );
-            }
-        }
-    }
-
-    /// I1/I2 transitively, through `reject_linear_fit`: bit-identical
-    /// survivor count AND the exact same VALUES surviving, over 500 seeded
-    /// random `f32` stacks with a planted contaminated tail (so the
-    /// rejection loop actually iterates and calls `medfit_line` more than
-    /// once, exercising the warm start too).
-    #[test]
-    fn reject_linear_fit_matches_the_pre_task_9_oracle() {
-        for kernel in kernels() {
-            let _forced = ForceKernel::new(kernel);
-            for seed in 0..500u64 {
-                let mut rng = SplitMix64(0xA5A5_1234_5678_9ABC ^ seed);
-                let n = 20 + (rng.next_u64() % 188) as usize; // 20..=207
-                let mut values: Vec<f32> = (0..n)
-                    .map(|_| (100.0 + 5.0 * next_gaussian(&mut rng)) as f32)
-                    .collect();
-                // A handful of high outliers, same shape as the discrimination
-                // fixture above.
-                let n_out = 1 + (rng.next_u64() % 5) as usize;
-                for k in 0..n_out.min(n) {
-                    values[k] = 300.0 + 10.0 * k as f32;
-                }
-
-                let mut a = values.clone();
-                let mut b = values;
-                let (kept_a, sorted_a) = reject_linear_fit(&mut a, 5.0, 3.5);
-                let (kept_b, sorted_b) = reject_linear_fit_oracle(&mut b, 5.0, 3.5);
-                assert_eq!(kept_a, kept_b, "seed {seed} n {n}: survivor count");
-                assert_eq!(sorted_a, sorted_b, "seed {seed} n {n}: sorted flag");
-                let bits_a: Vec<u32> = a[..kept_a].iter().map(|v| v.to_bits()).collect();
-                let bits_b: Vec<u32> = b[..kept_b].iter().map(|v| v.to_bits()).collect();
-                assert_eq!(
-                    bits_a, bits_b,
-                    "{kernel:?} seed {seed} n {n}: survivor values (bit-for-bit)"
-                );
-            }
-        }
     }
 
     // ── Fast-measurement S1: the vector kernels, bit for bit ───────────────
@@ -3044,7 +1957,7 @@ mod tests {
         std::env::var("STARLOOM_REQUIRE_VECTOR_KERNEL").is_ok_and(|v| !v.is_empty() && v != "0")
     }
 
-    /// Forces the calling thread's `medfit_line` kernel until dropped.
+    /// Forces the calling thread's selection kernel until dropped.
     struct ForceKernel;
     impl ForceKernel {
         fn new(kernel: Kernel) -> Self {
@@ -3055,162 +1968,6 @@ mod tests {
     impl Drop for ForceKernel {
         fn drop(&mut self) {
             simd::force(None);
-        }
-    }
-
-    fn line_bits(l: (f64, f64)) -> (u64, u64) {
-        (l.0.to_bits(), l.1.to_bits())
-    }
-
-    /// S1: the vector kernel against the scalar kernel, `to_bits`, over
-    /// 143 200 seeded stacks — 400 of every size `m` in 3..=360, the ten
-    /// [`bit_identity_stack`] shapes 40 each — cold, then warm on the 4d
-    /// test's seed rotation (the cold slope, a perturbed slope, ±0, `∓1.5·σ_b`
-    /// and non-finite seeds); and `reject_linear_fit` on every 4th stack's
-    /// NaN-free f32 copy (survivor count and survivor bits).
-    #[test]
-    fn medfit_line_vector_kernel_matches_scalar_on_a_randomized_stress() {
-        let ks = kernels();
-        if ks.len() < 2 {
-            eprintln!("no vector kernel on this CPU: nothing to compare");
-            return;
-        }
-        let (scalar, vector) = (ks[0], ks[1]);
-        let (mut stacks, mut rejections) = (0u64, 0u64);
-        for seed in 0..143_200u64 {
-            let mut rng = SplitMix64(0x5151_FA57_0000_0000 ^ seed);
-            let m = 3 + (seed % 358) as usize;
-            let shape = (seed / 358) % 10;
-            let values = bit_identity_stack(&mut rng, m, shape);
-            let cold = medfit_line_with(&values, None, scalar);
-            let cold_v = medfit_line_with(&values, None, vector);
-            assert_eq!(
-                line_bits(cold_v),
-                line_bits(cold),
-                "seed {seed} m {m} shape {shape} (cold): vector {cold_v:?} vs scalar {cold:?}"
-            );
-            let warm_seed = match (seed / 3580) % 8 {
-                0 | 1 => cold.1,
-                2 => cold.1 + (rng.next_f64() - 0.5) * 1e-2 * (1.0 + cold.1.abs()),
-                3 => 0.0,
-                4 => -0.0,
-                5 => -1.5 * medfit_sigma_b(&values),
-                6 => 1.5 * medfit_sigma_b(&values),
-                _ => [f64::INFINITY, f64::NAN, 1e300, 1e307, -1e307][(rng.next_u64() % 5) as usize],
-            };
-            let warm = medfit_line_with(&values, Some(warm_seed), scalar);
-            let warm_v = medfit_line_with(&values, Some(warm_seed), vector);
-            assert_eq!(
-                line_bits(warm_v),
-                line_bits(warm),
-                "seed {seed} m {m} shape {shape} (warm {warm_seed:?}): vector {warm_v:?} vs scalar {warm:?}"
-            );
-            stacks += 1;
-            if seed % 4 == 0 && shape != 8 {
-                let f32s: Vec<f32> = values.iter().map(|&v| v as f32).collect();
-                let (mut a, mut b) = (f32s.clone(), f32s);
-                let ka = {
-                    let _f = ForceKernel::new(scalar);
-                    reject_linear_fit(&mut a, 5.0, 3.5)
-                };
-                let kb = {
-                    let _f = ForceKernel::new(vector);
-                    reject_linear_fit(&mut b, 5.0, 3.5)
-                };
-                assert_eq!(kb, ka, "seed {seed} m {m} shape {shape}: survivor count");
-                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-                assert_eq!(
-                    bits(&b[..kb.0]),
-                    bits(&a[..ka.0]),
-                    "seed {seed} m {m} shape {shape}: survivors"
-                );
-                rejections += 1;
-            }
-        }
-        eprintln!("S1 stress: {stacks} stacks cold + warm, {rejections} reject_linear_fit stacks, vector == scalar");
-    }
-
-    /// S1 primitives against the scalar expressions they replace, `to_bits`:
-    /// every length 0..=67 (all vector tails), slopes incl. ±0, overflow,
-    /// ±inf and NaN, intercepts incl. ±0 and NaN.
-    #[test]
-    fn simd_primitives_match_the_scalar_expressions_bit_for_bit() {
-        let t = match simd::VectorToken::detect() {
-            Some(t) => t,
-            None => {
-                assert!(
-                    !cfg!(target_arch = "aarch64") && !require_vector_kernel(),
-                    "no vector kernel on this CPU (aarch64, or STARLOOM_REQUIRE_VECTOR_KERNEL is set)"
-                );
-                eprintln!("no vector kernel on this CPU: nothing to compare");
-                return;
-            }
-        };
-        let mut rng = SplitMix64(0x5151_0001);
-        let slopes = [
-            0.0,
-            -0.0,
-            0.37,
-            -1.25e-3,
-            1e-310,
-            3.0e5,
-            1e307,
-            -1e307,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NAN,
-        ];
-        let mut out = Vec::new();
-        for m in 0..=67usize {
-            for (si, &b) in slopes.iter().enumerate() {
-                let values: Vec<f64> = (0..m)
-                    .map(|i| {
-                        if si % 3 == 0 {
-                            (i % 3) as f64 // exact zero residuals and cancellations at b = 0
-                        } else {
-                            100.0 + 5.0 * next_gaussian(&mut rng)
-                        }
-                    })
-                    .collect();
-                let want: Vec<f64> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &y)| y - b * i as f64)
-                    .collect();
-                let want_bits: Vec<u64> = want.iter().map(|r| r.to_bits()).collect();
-                simd::residuals(t, &values, b, &mut out);
-                assert_eq!(
-                    out.iter().map(|r| r.to_bits()).collect::<Vec<_>>(),
-                    want_bits,
-                    "residuals m {m} b {b}"
-                );
-                for (lo, hi) in [(97.5, 102.5), (-1e300, 1e300), (1.0, 1.0), (f64::NAN, 0.0)] {
-                    out.push(123.0); // `out` is cleared, whatever it held
-                    let (below, le) = simd::residuals_counted(t, &values, b, lo, hi, &mut out);
-                    assert_eq!(
-                        out.iter().map(|r| r.to_bits()).collect::<Vec<_>>(),
-                        want_bits,
-                        "counted m {m} b {b}"
-                    );
-                    assert_eq!(
-                        below,
-                        want.iter().filter(|&&r| r < lo).count(),
-                        "below m {m} b {b} lo {lo}"
-                    );
-                    assert_eq!(
-                        le,
-                        want.iter().filter(|&&r| r <= hi).count(),
-                        "le m {m} b {b} hi {hi}"
-                    );
-                }
-                for a in [0.0, -0.0, 1.0, 100.0, -3.5, 1e308, f64::NAN] {
-                    assert_eq!(
-                        simd::sign_sum(t, &values, a, b).to_bits(),
-                        simd::sign_sum_scalar(&values, a, b).to_bits(),
-                        "sign sum m {m} a {a} b {b}"
-                    );
-                }
-            }
         }
     }
 
@@ -3311,7 +2068,7 @@ mod tests {
 
     /// Perf tier C, C4/I7: the rejection loop stops on the FIRST iteration
     /// that rejects nothing. That iteration IS the confirming pass — it runs
-    /// a full `medfit_line` and a full filter sweep to learn that the
+    /// a full line fit and a full filter sweep to learn that the
     /// survivor set has stopped moving — and the loop never runs a second
     /// one. Observed through `LINEAR_FIT_ITERS` (read by
     /// [`take_rejection_counters`]), which ticks once per outer pass.

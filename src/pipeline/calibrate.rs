@@ -22,7 +22,7 @@
 //! runs it first, so a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that
 //! decodes a pixel runs on the context's pool (SL-9).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,7 +59,7 @@ use crate::pipeline::master::{
     build_master, cfa_of, frame_facts, planes_refusal, scratch_dir, size_of, too_few_frames, MasterKind, MasterReport,
     MIN_MASTER_FRAMES,
 };
-use crate::pipeline::{warn_user, Ctx, Stage};
+use crate::pipeline::{warn_user, Ctx, FrameKey, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
 
 /// What one calibrated frame came from and what was done to it.
@@ -102,7 +102,7 @@ pub struct CalibrateReport {
 /// The facts of every file preflight read, and its warnings.
 struct Checked {
     warnings: Vec<String>,
-    facts: BTreeMap<PathBuf, FrameFacts>,
+    facts: FrameMap<FrameFacts>,
     /// Per group: why its lights are excluded from the run (`None`: they are calibrated).
     excluded: Vec<Option<&'static str>>,
 }
@@ -112,8 +112,8 @@ const NO_MASTERS: &str = "no calibration masters available (dark/flat/bias unbui
 /// The reason a light with a bias but no dark is excluded when the bias fallback is off (Athenaeum's `check_applicable`).
 const NO_DARK_MASTER: &str = "no dark master (bias fallback disabled)";
 
-fn facts_of<'a>(cache: &'a mut BTreeMap<PathBuf, FrameFacts>, path: &Path) -> Result<&'a FrameFacts> {
-    if !cache.contains_key(path) {
+fn facts_of<'a>(cache: &'a mut FrameMap<FrameFacts>, path: &Path) -> Result<&'a FrameFacts> {
+    if !cache.contains(path) {
         cache.insert(path.to_path_buf(), frame_facts(path)?);
     }
     Ok(&cache[path])
@@ -172,7 +172,7 @@ fn calibration_frame_kind(imagetyp: &str) -> Option<&'static str> {
 }
 
 fn check(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Result<Checked> {
-    let mut cache: BTreeMap<PathBuf, FrameFacts> = BTreeMap::new();
+    let mut cache: FrameMap<FrameFacts> = FrameMap::new();
     let mut warnings = Vec::new();
     let mut excluded: Vec<Option<&'static str>> = Vec::with_capacity(groups.len());
     if groups.is_empty() {
@@ -587,10 +587,10 @@ struct Done {
 /// The key a flat-normalization divisor is memoized under: the flat and the light's mosaic phase folded as
 /// [`CfaGeometry::same_phase`] folds it (pattern, offsets modulo 2), the only part of the geometry the divisor depends
 /// on (Athenaeum's `DivisorKey`).
-type DivisorKey = (PathBuf, Option<(&'static str, i64, i64)>);
+type DivisorKey = (FrameKey, Option<(&'static str, i64, i64)>);
 
 fn divisor_key(flat: &Path, cfa: Option<CfaGeometry>) -> DivisorKey {
-    (flat.to_path_buf(), cfa.map(|g| (g.pattern.as_str(), g.xoff.rem_euclid(2), g.yoff.rem_euclid(2))))
+    (FrameKey::new(flat), cfa.map(|g| (g.pattern.as_str(), g.xoff.rem_euclid(2), g.yoff.rem_euclid(2))))
 }
 
 /// A calibration source as one master file: a master is used as it is, raw frames are built into `masters_dir`.
@@ -628,7 +628,7 @@ fn calibrate_one(
     format: OutputFormat,
     scratch: &Path,
     preloaded: &PreloadedMasters,
-    hot_maps: &HashMap<PathBuf, Arc<HotPixelMapOutcome>>,
+    hot_maps: &HashMap<FrameKey, Arc<HotPixelMapOutcome>>,
 ) -> Result<Done> {
     let name = |e: &dyn std::fmt::Display| anyhow!("{}: {e}", job.light.display());
     let scale_divisor = scale_divisor_of(job.light, job.facts);
@@ -661,7 +661,7 @@ fn calibrate_one(
     // The cosmetic pass: only a master dark can say which pixels are defective.
     let mut hot_pixels_replaced = None;
     if let (true, Some(dark)) = (opts.hot_pixel_correction, &masters.dark) {
-        if let Some(outcome) = hot_maps.get(dark) {
+        if let Some(outcome) = hot_maps.get(&FrameKey::new(dark)) {
             if let HotPixelMapOutcome::Map(map) = &**outcome {
                 hot_pixels_replaced = Some(apply_hot_pixel_correction(&mut frame.data, frame.width, frame.height, map, job.cfa));
             }
@@ -847,7 +847,7 @@ pub fn calibrate(
     let mut finished: Vec<(usize, Done)> = Vec::with_capacity(total);
     // Per run, as Athenaeum caches them: a hot-pixel map per master dark (a dark shared by two groups is measured and
     // warned about once) and a flat-normalization divisor per (flat, mosaic phase).
-    let mut hot_maps: HashMap<PathBuf, Arc<HotPixelMapOutcome>> = HashMap::new();
+    let mut hot_maps: HashMap<FrameKey, Arc<HotPixelMapOutcome>> = HashMap::new();
     let mut divisors: HashMap<DivisorKey, FlatNormDivisor> = HashMap::new();
     let mut run = |finished: &mut Vec<(usize, Done)>, report: &mut CalibrateReport| -> Result<()> {
         let mut index = 0usize;
@@ -873,7 +873,7 @@ pub fn calibrate(
             // The master dark's hot pixels, measured once per dark for the run; only the dark can say which pixels are
             // defective.
             if let (true, Some(dark)) = (opts.hot_pixel_correction, &masters.dark) {
-                if !hot_maps.contains_key(dark) {
+                if !hot_maps.contains_key(&FrameKey::new(dark)) {
                     let measured = hot_pixel_map_from_dark(dark, &scratch).unwrap_or_else(|e| {
                         tracing::warn!(path = %dark.display(), error = %format!("{e:#}"), "measuring the master dark failed; hot-pixel correction refused");
                         HotPixelMapOutcome::Refused(format!("measuring it failed: {e:#}"))
@@ -883,7 +883,7 @@ pub fn calibrate(
                         warn_user(ctx, &message);
                         report.warnings.push(message);
                     }
-                    hot_maps.insert(dark.clone(), Arc::new(measured));
+                    hot_maps.insert(FrameKey::new(dark), Arc::new(measured));
                 }
             }
 

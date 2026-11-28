@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// calibration masters and master lights alike. A signal version: it enters no hash, and no cache keys this stage. Bump
 /// it when a change moves the output numbers; the `stage_goldens` test fails until it does, and Athenaeum's tripwire
 /// pins it so the bump is accepted on purpose (spec SL-19).
-pub const ENGINE_VERSION: u32 = 1;
+pub const ENGINE_VERSION: u32 = 2;
 
 /// One integrated plane and the accounting of the run that made it. Samples are in the units of the input frames (DN
 /// for raw calibration frames, normalized for calibrated lights).
@@ -90,11 +90,12 @@ pub struct IntegrationOutput {
     /// per-plane mean the "plane integrated" log line reports
     /// (`rejection_iters_mean`).
     pub rejection_iters_total: u64,
-    /// `medfit_line`'s own `rofunc` bracket/bisection evaluation count,
-    /// same sum-over-every-pixel-stack contract as
-    /// [`Self::rejection_iters_total`] (`medfit_evals_mean` on the same log
-    /// line).
-    pub medfit_evals_total: u64,
+    /// The pencil steps of the least-absolute-deviation line the linear-fit
+    /// rejection clips against (each a line through one sample, its best
+    /// slope and the exact optimality test), same sum-over-every-pixel-stack
+    /// contract as [`Self::rejection_iters_total`] (`lad_steps_mean` on the
+    /// same log line).
+    pub lad_steps_total: u64,
 }
 
 /// The progress callbacks of an integration run; both must be callable from any worker thread.
@@ -557,7 +558,7 @@ fn run_banded<S: FrameSource + ?Sized>(
     // timer on this simpler (`for_each`, no `RowState`) path, so
     // `combine_cpu_duration` stays `Duration::ZERO` below.
     let rejection_iters_total = AtomicU64::new(0);
-    let medfit_evals_total = AtomicU64::new(0);
+    let lad_steps_total = AtomicU64::new(0);
 
     let stats = band_loop(src, pool, cancel, progress, io, &mut out, &|job, tick| {
         let BandJob { planes, out_band, y0, width, .. } = job;
@@ -603,12 +604,12 @@ fn run_banded<S: FrameSource + ?Sized>(
                         if rej > 0 { rejected.fetch_add(rej, Ordering::Relaxed); }
                         // Perf tier A Task 0: same per-pixel-stack flush as
                         // `integrate_stack`'s weighted path.
-                        let (iters, evals) = combine::take_rejection_counters();
+                        let (iters, steps) = combine::take_rejection_counters();
                         if iters > 0 {
                             rejection_iters_total.fetch_add(iters, Ordering::Relaxed);
                         }
-                        if evals > 0 {
-                            medfit_evals_total.fetch_add(evals, Ordering::Relaxed);
+                        if steps > 0 {
+                            lad_steps_total.fetch_add(steps, Ordering::Relaxed);
                         }
                     }
                 }
@@ -643,7 +644,7 @@ fn run_banded<S: FrameSource + ?Sized>(
         bytes_read: stats.bytes_read,
         combine_cpu_duration: std::time::Duration::ZERO,
         rejection_iters_total: rejection_iters_total.load(Ordering::Relaxed),
-        medfit_evals_total: medfit_evals_total.load(Ordering::Relaxed),
+        lad_steps_total: lad_steps_total.load(Ordering::Relaxed),
     })
 }
 
@@ -1092,7 +1093,7 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
     // in this scope — `band_loop` itself never needs to know these exist.
     let combine_cpu = AtomicU64::new(0);
     let rejection_iters_total = AtomicU64::new(0);
-    let medfit_evals_total = AtomicU64::new(0);
+    let lad_steps_total = AtomicU64::new(0);
     let maps = params.rejection_maps;
     // Rejection-map row storage, banded via a per-band lock (not per pixel —
     // see the loop below): full-image sized when maps are requested, or a
@@ -1471,12 +1472,12 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
                         // zero for every rejection algorithm but
                         // `LinearFitClip`, since only that one touches the
                         // counters `take_rejection_counters` reads.
-                        let (iters, evals) = combine::take_rejection_counters();
+                        let (iters, steps) = combine::take_rejection_counters();
                         if iters > 0 {
                             rejection_iters_total.fetch_add(iters, Ordering::Relaxed);
                         }
-                        if evals > 0 {
-                            medfit_evals_total.fetch_add(evals, Ordering::Relaxed);
+                        if steps > 0 {
+                            lad_steps_total.fetch_add(steps, Ordering::Relaxed);
                         }
                         *out_px = val;
                         // M4c Task 3: `|| forced_any` — a pixel whose only
@@ -1713,7 +1714,7 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
                 combine_cpu.load(Ordering::Relaxed),
             ),
             rejection_iters_total: rejection_iters_total.load(Ordering::Relaxed),
-            medfit_evals_total: medfit_evals_total.load(Ordering::Relaxed),
+            lad_steps_total: lad_steps_total.load(Ordering::Relaxed),
         },
         rejection_low: maps.then_some(map_low),
         rejection_high: maps.then_some(map_high),
@@ -3237,7 +3238,7 @@ mod tests {
 
     /// Perf tier A Task 0 (audit §3.3, item I11): `LinearFitClip` over 24
     /// frames with genuine per-frame scatter (so the outer convergence loop
-    /// and `medfit_line`'s bisection actually run more than the n<2
+    /// and the line fit's pencil steps actually run more than the n<2
     /// early-out) must record real CPU time and real iteration/evaluation
     /// counts — instrumentation only, no output number this test cares
     /// about moves.
@@ -3300,8 +3301,8 @@ mod tests {
             "reject_linear_fit's outer-loop pass count not recorded"
         );
         assert!(
-            out.base.medfit_evals_total > 0,
-            "medfit_line's rofunc evaluation count not recorded"
+            out.base.lad_steps_total > 0,
+            "the line fit's pencil step count not recorded"
         );
     }
 

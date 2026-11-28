@@ -48,15 +48,26 @@ jobs:
           cargo install --path . --features cli --locked --root "$RUNNER_TEMP/sl"
           "$RUNNER_TEMP/sl/bin/starloom" --version
 
-  # The default layers and the cli layer (with the pipeline) on the other two platforms. A platform without golden rows
-  # checks determinism only (tests/stage_goldens.rs), and the second step prints the rows it would record.
+  # The cli layer (with the pipeline) on the other two platforms. A platform without golden rows checks determinism only
+  # (tests/stage_goldens.rs), and the second step prints the rows it would record.
+  #
+  # Windows builds and tests as the release binary is built (release.yml), so this CI tests the binary starloom ships:
+  # the "hybrid" C runtime, the Visual C++ runtime linked in (`+crt-static`) and the Universal CRT (part of Windows 10
+  # and newer) still taken from the system (`/NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib`). The math functions
+  # (exp, pow, log) live in the Universal CRT, so the binary rounds as a plain dynamic build does: a fully static CRT
+  # moved the measure, pass-1 and SNR-gain rows on this platform (run 46185787088). Athenaeum's own Windows runner tests
+  # the dynamic runtime against the same rows.
   platforms:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - { os: macos-latest, rustflags: "" }
+          - { os: windows-latest, rustflags: "-C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib" }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v5
       - name: Resolve the pinned Rust toolchain
@@ -69,9 +80,8 @@ jobs:
       - name: Stage golden rows of this platform
         run: cargo test --locked --features cli --test stage_goldens -- --nocapture
 
-  # crates.io refuses a git dependency, so this fails until solvemyastro is published there (see README). The job
-  # passes on exactly that failure and says so when publishing starts to work. The error goes to RUNNER_TEMP: a file in
-  # the checkout would make the tree dirty and cargo would refuse for that instead.
+  # The package must publish: every dependency resolves from crates.io, so a dry run fails on any error (a missing file in
+  # the package, a manifest crates.io would refuse, a build of the packaged crate that breaks).
   publish-dry-run:
     runs-on: ubuntu-latest
     steps:
@@ -80,13 +90,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc --version
+      - uses: Swatinem/rust-cache@v2
       - name: cargo publish --dry-run
-        run: |
-          if cargo publish --dry-run --locked 2> "$RUNNER_TEMP/publish.err"; then
-            echo "::notice::cargo publish --dry-run passes now: crates.io publication is possible"
-          elif grep -q 'dependency `solvemyastro` does not specify a version' "$RUNNER_TEMP/publish.err"; then
-            echo "expected: solvemyastro is a git dependency"
-          else
-            cat "$RUNNER_TEMP/publish.err"
-            exit 1
-          fi
+        run: cargo publish --dry-run --locked

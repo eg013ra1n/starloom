@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{read_versioned, write_json_atomic};
 use crate::pipeline::config::{config_hash, stage_hash};
+use crate::pipeline::frame_key::FrameMap;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::Stage;
 use crate::stacking::config::AlgorithmConfig;
@@ -93,7 +94,7 @@ pub struct HistoryRow {
     pub starloom_version: String,
     /// The hash of the whole effective config ([`config_hash`]).
     pub config_hash: String,
-    /// The command's log file.
+    /// The command's log file; empty when the file could not be opened.
     pub log_file: PathBuf,
     /// The summary line the command printed.
     pub summary: String,
@@ -242,16 +243,18 @@ pub fn frames_or_upstream(manifest: &Manifest, stage: Stage, given: Vec<PathBuf>
     Ok(if up == Stage::Calibrate { entry.products.clone() } else { entry.inputs.clone() })
 }
 
-/// The raw-light facts of each frame, keyed by the frame's absolute path: the facts the `calibrate` entry recorded for
+/// The raw-light facts of each frame, keyed by the frame's absolute path (a [`FrameMap`]: on Windows any case or
+/// separator spelling of it finds the same entry): the facts the `calibrate` entry recorded for
 /// it when the manifest has them, else the frame's own header facts (a frame calibrated elsewhere, or given from
 /// another folder). `measure` takes exposure and date from here (P2-R3), and `finish` takes the map as its `sources`.
-pub fn source_facts(manifest: &Manifest, frames: &[PathBuf]) -> Result<BTreeMap<PathBuf, FrameFacts>> {
-    let recorded = manifest.entry(Stage::Calibrate).map(|e| &e.sources);
-    let mut out = BTreeMap::new();
+pub fn source_facts(manifest: &Manifest, frames: &[PathBuf]) -> Result<FrameMap<FrameFacts>> {
+    let recorded: Option<FrameMap<&FrameFacts>> =
+        manifest.entry(Stage::Calibrate).map(|e| e.sources.iter().map(|(p, f)| (p.clone(), f)).collect());
+    let mut out = FrameMap::new();
     for frame in frames {
         let abs = std::path::absolute(frame).with_context(|| format!("cannot make {} absolute", frame.display()))?;
-        let facts = match recorded.and_then(|s| s.get(&abs)) {
-            Some(facts) => facts.clone(),
+        let facts = match recorded.as_ref().and_then(|s| s.get(&abs)) {
+            Some(facts) => (*facts).clone(),
             None => astroimage::header::read_frame_facts(&abs)
                 .with_context(|| format!("cannot read the header facts of {}", abs.display()))?,
         };
@@ -340,7 +343,7 @@ mod tests {
     fn source_facts_come_from_the_calibrate_entry_else_from_the_frame_itself() {
         let dir = tempfile::tempdir().unwrap();
         let ours = dir.path().join("ours.fits");
-        let elsewhere = dir.path().join("calibrated elsewhere.fits");
+        let elsewhere = dir.path().join("calibrated_elsewhere.fits");
         tiny_fits(&ours, 1.0, "2024-01-01T00:00:00");
         tiny_fits(&elsewhere, 120.0, "2024-01-02T03:04:05");
         let mut raw = FrameFacts::default();
@@ -382,9 +385,9 @@ mod tests {
         let mut old = Manifest::load(work).unwrap();
         old.entries.push(Entry::new(Stage::Measure, &cfg(), Vec::new(), vec![built.clone()]));
         old.save().unwrap();
-        let never = dest.with_file_name("never built.json.part");
+        let never = dest.with_file_name("never_built.json.part");
         let err = commit_stage(work, &[(never, dest.clone())], e.clone()).unwrap_err();
-        assert!(format!("{err:#}").contains("never built.json"), "{err:#}");
+        assert!(format!("{err:#}").contains("never_built.json"), "{err:#}");
         assert!(Manifest::load(work).unwrap().entry(Stage::Measure).is_none(), "an old entry must not outlive a failed rewrite");
 
         // A commit whose entry names a product that was never made writes no entry either.
@@ -417,7 +420,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         let tmp = begin_writing(&work).unwrap();
-        let dest = out.join("master light.fits");
+        let dest = out.join("master_light.fits");
         let staged = part_path(&dest);
         assert_eq!(staged.parent(), dest.parent());
         std::fs::write(&staged, b"pixels").unwrap();
@@ -426,7 +429,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"pixels");
         assert!(!staged.exists());
 
-        let in_tmp = frame(&tmp, "master light.fits", b"pixels");
+        let in_tmp = frame(&tmp, "master_light.fits", b"pixels");
         let err = commit_stage(&work, &[(in_tmp, dest.clone())], e).unwrap_err().to_string();
         assert!(err.contains("must be built beside its destination"), "{err}");
         assert!(Manifest::load(&work).unwrap().entry(Stage::Stack).is_some(), "a refused commit touches nothing");
@@ -451,7 +454,7 @@ mod tests {
     #[test]
     fn history_rows_append_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().join("fresh work");
+        let work = dir.path().join("fresh_work");
         let t0 = DateTime::parse_from_rfc3339("2026-11-24T20:00:00Z").unwrap().with_timezone(&Utc);
         for (i, command) in ["calibrate", "measure", "stack"].into_iter().enumerate() {
             let row = HistoryRow {
@@ -486,8 +489,8 @@ mod tests {
     /// A drive-letter path with spaces is stored as the text it is and read back as the same path, on every platform.
     #[test]
     fn windows_style_paths_round_trip_through_the_manifest_text() {
-        let mut e = Entry::new(Stage::Measure, &cfg(), vec![PathBuf::from(r"C:\Users\me\My Frames\Light 0001.FIT")], Vec::new());
-        e.sources.insert(PathBuf::from(r"D:\cal\Light 0001.fits"), FrameFacts::default());
+        let mut e = Entry::new(Stage::Measure, &cfg(), vec![PathBuf::from(r"C:\Users\me\My Frames\Light_0001.FIT")], Vec::new());
+        e.sources.insert(PathBuf::from(r"D:\cal\Light_0001.fits"), FrameFacts::default());
         let text = serde_json::to_string(&e).unwrap();
         assert!(text.contains(r"C:\\Users\\me"), "{text}");
         assert_eq!(serde_json::from_str::<Entry>(&text).unwrap(), e);

@@ -450,7 +450,9 @@ fn every_command_writes_a_jsonl_log_a_history_row_and_a_summary_line() {
 #[test]
 fn a_refused_command_leaves_its_log_and_a_history_row_with_code_2() {
     let tmp = tempfile::tempdir().unwrap();
+    // The folder exists: a refusal into a folder that is not there leaves nothing (the test below).
     let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
     let out = in_work(&work, &["measure", "--set", "measurement.noSuchKey=1"]);
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("noSuchKey"), "{}", stderr(&out));
@@ -494,6 +496,7 @@ fn facts_json_prints_one_object_per_file() {
 fn a_refusal_exits_with_code_2_and_names_the_file() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
     let missing = tmp.path().join("missing_frame.fits");
     let out = in_work(&work, &["measure".as_ref(), missing.as_os_str()]);
     assert_eq!(code(&out), 2);
@@ -505,6 +508,124 @@ fn a_refusal_exits_with_code_2_and_names_the_file() {
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("notes.txt"), "{}", stderr(&out));
     assert_eq!(history(&work).iter().filter(|h| h["exitCode"] == 2).count(), 2);
+}
+
+/// Runs `starloom` with `args` in the current folder `cwd`, as a user in a shell would, with no `-w`.
+fn in_cwd<S: AsRef<std::ffi::OsStr>>(cwd: &Path, args: &[S]) -> Output {
+    Command::new(BIN).current_dir(cwd).args(args).args(["--threads", "2"]).output().expect("the binary runs")
+}
+
+/// The default working folder is made by a command that writes, never by one that is refused before it writes or that
+/// only prints (it used to appear in the crate root after a refused command run there).
+#[test]
+fn no_default_work_folder_appears_unless_a_stage_wrote_into_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let missing = cwd.join("missing_frame.fits");
+    let refused: [Vec<&std::ffi::OsStr>; 8] = [
+        vec!["measure".as_ref()],
+        vec!["stack".as_ref()],
+        vec!["calibrate".as_ref(), missing.as_os_str()],
+        vec!["run".as_ref(), missing.as_os_str()],
+        vec!["master".as_ref(), "dark".as_ref(), missing.as_os_str()],
+        vec!["register".as_ref(), missing.as_os_str()],
+        vec!["normalize".as_ref()],
+        vec!["--set".as_ref(), "no.such.key=1".as_ref(), "measure".as_ref()],
+    ];
+    for args in &refused {
+        let out = in_cwd(&cwd, args);
+        assert_eq!(code(&out), 2, "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("refused"), "{args:?}: {}", stderr(&out));
+        assert!(!stderr(&out).contains("log "), "no log is named when none was made: {}", stderr(&out));
+        assert!(!cwd.join("starloom-work").exists(), "{args:?} left starloom-work behind");
+    }
+    // A named working folder that is not there is not made by a refusal either.
+    let named = cwd.join("named_work");
+    assert_eq!(code(&in_work(&named, &["measure"])), 2);
+    assert!(!named.exists());
+    // The read-only commands and the help never make one.
+    let frames = calibrated_frames(&tmp.path().join("cal"), 1);
+    for args in [vec!["--help".as_ref()], vec!["config".as_ref(), "show".as_ref()], vec!["facts".as_ref(), frames[0].as_os_str()]] {
+        ok(&in_cwd(&cwd, &args));
+        assert!(!cwd.join("starloom-work").exists(), "{args:?} left starloom-work behind");
+    }
+    // A command that wrote does make it, with its log and history row; a refusal after that goes to the log.
+    let frames = calibrated_frames(&tmp.path().join("cal3"), 3);
+    let mut measure_args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    measure_args.extend(frames.iter().map(|f| f.clone().into_os_string()));
+    ok(&in_cwd(&cwd, &measure_args));
+    let work = cwd.join("starloom-work");
+    assert_eq!(log_files(&work).len(), 1);
+    assert_eq!(code(&in_cwd(&cwd, &["stack"])), 2);
+    assert_eq!(log_files(&work).len(), 2);
+    assert_eq!(history(&work).len(), 2);
+}
+
+/// The arguments `frames` as the command takes them, each respelled by `respell`.
+fn frame_args(frames: &[PathBuf], respell: impl Fn(&Path) -> std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    frames.iter().map(|f| respell(f)).collect()
+}
+
+/// Windows takes two frame paths that differ only in letter case, drive letter included, or in `/` against `\`, as one
+/// frame: the same frames retyped at the next stage are found, in `measure`'s, `register`'s and `stack`'s records, and
+/// the records keep the spelling they were first given.
+#[cfg(windows)]
+#[test]
+fn frames_retyped_in_another_case_are_the_same_frames() {
+    let upper = |p: &Path| std::ffi::OsString::from(p.to_string_lossy().to_uppercase());
+    let lower_slashes = |p: &Path| std::ffi::OsString::from(p.to_string_lossy().to_lowercase().replace('\\', "/"));
+    let tmp = tempfile::tempdir().unwrap();
+    let frames = calibrated_frames(&tmp.path().join("cal"), 4);
+    let work = tmp.path().join("work");
+
+    let mut args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    args.extend(frame_args(&frames, |p| p.as_os_str().to_owned()));
+    ok(&in_work(&work, &args));
+
+    // `register` names the reference and the frames in lower case with forward slashes.
+    let mut args: Vec<std::ffi::OsString> = vec!["register".into(), "--reference".into(), upper(&frames[0])];
+    args.extend(frame_args(&frames, lower_slashes));
+    ok(&in_work(&work, &args));
+
+    // `stack` takes them in upper case.
+    let mut args: Vec<std::ffi::OsString> = vec!["stack".into()];
+    args.extend(frame_args(&frames, upper));
+    args.extend(NO_LN.iter().map(Into::into));
+    let out = in_work(&work, &args);
+    ok(&out);
+    assert!(work.join("stack").join("master.fits").is_file());
+
+    // The reports keep the spelling `measure` recorded.
+    let transforms: Value = serde_json::from_str(&std::fs::read_to_string(work.join("register").join("transforms.json")).unwrap()).unwrap();
+    let recorded: Vec<String> = transforms["frames"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect();
+    let given: Vec<String> = frames.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    assert_eq!(recorded, given);
+
+    // The same frame twice in two spellings is given twice.
+    let out = in_work(&work, &["measure".as_ref(), frames[0].as_os_str(), upper(&frames[0]).as_os_str(), frames[1].as_os_str(), frames[2].as_os_str()]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+}
+
+/// Elsewhere a frame retyped in another case is not the frame `measure` recorded: the case-sensitive rule stands.
+#[cfg(not(windows))]
+#[test]
+fn frames_retyped_in_another_case_are_other_frames_off_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let frames = calibrated_frames(&tmp.path().join("cal"), 4);
+    let work = tmp.path().join("work");
+    let mut args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    args.extend(frame_args(&frames, |p| p.as_os_str().to_owned()));
+    ok(&in_work(&work, &args));
+
+    // The file name respelled in upper case: on a case-sensitive volume the file is not there, and on a case-insensitive
+    // one `measure` has no row of it. Either way `register` refuses it and writes nothing.
+    let respelled = frames[0].with_file_name("C_LIGHT_0000.FITS");
+    let mut args: Vec<std::ffi::OsString> = vec!["register".into(), "--reference".into(), "auto".into(), respelled.into_os_string()];
+    args.extend(frame_args(&frames[1..], |p| p.as_os_str().to_owned()));
+    let out = in_work(&work, &args);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(!work.join("register").join("transforms.json").exists());
 }
 
 #[test]
