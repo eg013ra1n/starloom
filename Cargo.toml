@@ -5,6 +5,13 @@ description = "The astrophotography stacking kernel: geometry, resampling, FITS/
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/eg013ra1n/starloom"
+readme = "README.md"
+keywords = ["astrophotography", "stacking", "fits", "xisf", "astronomy"]
+categories = ["science", "multimedia::images"]
+# The published crate holds the source, the tests and their fixtures, the README, the CHANGELOG, the LICENSE and the lock
+# (`cargo install --locked` reads it). The agent docs, the CI files, the git ignore list and the toolchain pin are the
+# repository's own.
+exclude = [".github/", "CLAUDE.md", "AGENTS.md", ".gitignore", "rust-toolchain.toml"]
 
 # Standalone manifest (SL-12): no [workspace] table and no `workspace = true` keys, so the crate
 # publishes on its own. Versions and features below are copied from Athenaeum's core manifest. Dependencies
