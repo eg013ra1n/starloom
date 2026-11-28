@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The comparable form of a frame path: equal keys are one frame. On Windows it is the path folded by
-/// [`windows_key`]; elsewhere it is the path itself, so the order of a map keyed by it is the order of a `Path`.
+/// [`windows_key`] (an approximation of NTFS's upcase table); elsewhere it is the path itself, so the order of a map keyed by it is the order of a `Path`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FrameKey(Folded);
 
@@ -39,18 +39,54 @@ impl FrameKey {
     }
 }
 
-/// The Windows rule for one path, as text: the separators `/` and `\` are one, runs of them and `.` segments count for
-/// nothing, and every letter is folded to lower case (the drive letter included). It is the rule [`FrameKey`] applies
-/// on Windows, written over text so every platform can test it.
+/// The Windows rule for one path, as text. It is the rule [`FrameKey`] applies on Windows, written over text so every
+/// platform can test it:
+///
+/// - the separators `/` and `\` are one, and runs of them and `.` segments count for nothing;
+/// - a verbatim prefix is dropped before anything else: `\\?\D:\Lights\a.fit` is `D:\Lights\a.fit`, and
+///   `\\?\UNC\server\share\a.fit` is `\\server\share\a.fit`;
+/// - a path that begins with two separators (a network share) keeps that mark, so `\\server\share` is never taken for
+///   the relative `server\share`;
+/// - every character is folded by [`fold_char`], which approximates the upcase table NTFS compares names with.
 pub fn windows_key(path: &str) -> String {
-    let mut key = String::with_capacity(path.len());
-    for segment in path.split(['\\', '/']).filter(|s| !s.is_empty() && *s != ".") {
-        if !key.is_empty() {
+    let path = path.replace('/', "\\");
+    let verbatim_share = path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"));
+    let rest: String = if verbatim_share {
+        format!("\\\\{}", &path[8..])
+    } else if let Some(r) = path.strip_prefix("\\\\?\\") {
+        r.to_string()
+    } else {
+        path
+    };
+    // `rest` begins with two separators for a share, whichever prefix it had.
+    let mut key = String::with_capacity(rest.len());
+    if rest.starts_with("\\\\") && !rest.starts_with("\\\\\\") {
+        key.push_str("\\\\");
+    }
+    let mut first = true;
+    for segment in rest.split('\\').filter(|s| !s.is_empty() && *s != ".") {
+        if !first {
             key.push('\\');
         }
-        key.extend(segment.chars().flat_map(char::to_lowercase));
+        first = false;
+        key.extend(segment.chars().map(fold_char));
     }
     key
+}
+
+/// One character as the Windows rule compares it: its simple uppercase when that is one character, else itself.
+///
+/// NTFS compares names by an upcase table that maps one character to one character and never changes the length of a
+/// name; this approximates it with Unicode's uppercase where that is one-to-one. A character with no one-to-one
+/// uppercase stays as it is (`\u{df}` `ß`, whose uppercase is `SS`), and a character that is already upper case stays
+/// apart from the letter it lowers to (the Kelvin sign `\u{212a}` is not `k`, `\u{130}` is not `i`). It is an
+/// approximation: the table's own version is the file system's.
+fn fold_char(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => c,
+    }
 }
 
 /// Whether two paths name one frame by the platform's rule ([`FrameKey`]).
@@ -186,6 +222,34 @@ mod tests {
         assert_ne!(key, windows_key(r"E:\Lights\L_01.FITS"));
         assert_ne!(key, windows_key(r"D:\Lights\sub\L_01.FITS"));
         assert_eq!(windows_key("C:/\u{c9}T\u{c9}/a.fit"), windows_key("c:\\\u{e9}t\u{e9}\\A.FIT"));
+    }
+
+    #[test]
+    fn the_fold_is_a_one_to_one_upcase_not_a_lowercase() {
+        // The Kelvin sign is its own upper-case letter: NTFS keeps it apart from `k`.
+        assert_ne!(windows_key("a\\\u{212a}.fit"), windows_key("a\\k.fit"));
+        assert_ne!(windows_key("a\\\u{212a}.fit"), windows_key("a\\K.fit"));
+        assert_eq!(windows_key("a\\k.fit"), windows_key("a\\K.fit"));
+        // The dotted capital I is not `i`.
+        assert_ne!(windows_key("\u{130}.fit"), windows_key("i.fit"));
+        assert_eq!(windows_key("\u{130}.fit"), windows_key("\u{130}.FIT"));
+        // `\u{df}` has no one-character upper case, so it stays; `SS` is another name.
+        assert_ne!(windows_key("stra\u{df}e.fit"), windows_key("STRASSE.fit"));
+        assert_eq!(windows_key("stra\u{df}e.fit"), windows_key("STRA\u{df}E.FIT"));
+    }
+
+    #[test]
+    fn a_verbatim_prefix_is_dropped_and_a_share_keeps_its_mark() {
+        let plain = windows_key(r"D:\Lights\L_01.FITS");
+        assert_eq!(plain, windows_key(r"\\?\D:\Lights\L_01.FITS"));
+        assert_eq!(plain, windows_key("//?/d:/lights/l_01.fits"));
+        let share = windows_key(r"\\server\share\a.fit");
+        assert_eq!(share, windows_key(r"\\?\UNC\server\share\a.fit"));
+        assert_eq!(share, windows_key(r"\\?\unc\SERVER\Share\A.FIT"));
+        assert_eq!(share, windows_key("//server/share/a.fit"));
+        // A share is not the relative path of the same segments.
+        assert_ne!(share, windows_key(r"server\share\a.fit"));
+        assert!(share.starts_with(r"\\SERVER"), "{share}");
     }
 
     /// The platform's own rule: case counts on Linux and macOS, and does not on Windows.
