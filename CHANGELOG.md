@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] — 2026-11-28
 
-Prebuilt `starloom` binaries and crates.io publication. No stage output moves: every stage version stays and every golden
-row is unchanged (the aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits 1.10.0).
+Prebuilt `starloom` binaries, crates.io publication, and two rejection kernels rewritten from the published methods with
+exact results. Those two move numbers: `ENGINE_VERSION` and `INTEGRATE_VERSION` rise to 2. Every other stage version stays,
+and every existing golden row keeps its checksum (re-keyed to the new versions); the aarch64-macos rows run on the same
+numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
 
 ### Added
 
@@ -28,6 +30,26 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
 
 ### Changed
 
+- **Exact ESD critical values.** The generalized ESD rejection's critical values are now exact to a few units in the last
+  place (within 4 ulp of 50-digit reference values at every stack size from 3 to 20 000 frames). Before, they were off by
+  about 800 ulp typically and by up to 7.5e−7 (relative) at stacks of 3 or 4 frames with a small `alpha`, where the old
+  search capped the t value. They are also computed 4–20 times faster. A decision changes only for a sample within that
+  difference of the threshold.
+- **The exact line for linear-fit clipping.** The least-absolute-deviation line the linear-fit clip measures residuals
+  against is now the exact minimum. Before, it stopped above the minimum on about 93 % of stacks (by up to 5e−4 of the
+  objective, 1.5e−5 on average), and where the minimum is not one line it returned whichever optimal line its search
+  reached. It now returns one canonical line there (the middle of the optimal slopes, then of the optimal intercepts),
+  the same whatever the starting slope. The line is faster too (0.4–0.8× the time per call, a whole linear-fit
+  rejection 0.5–0.7×). Samples near the rejection thresholds can change side, so a master built with linear-fit
+  clipping can change slightly.
+- Both are deterministic: the same bits on every run and thread count, and for the line on every platform (the ESD values
+  use the system math library, as before).
+- `ENGINE_VERSION` 1 → 2 (calibration masters and master lights combine through both kernels) and `INTEGRATE_VERSION`
+  1 → 2. The rows of the integrate, SNR gain, master bias, master flat and pipeline goldens keep their checksums under
+  the new versions; two new golden stages run the linear-fit and ESD rejections on stacks that put a sample on the
+  rejection boundary, so the next change to either kernel is caught.
+- Telemetry renames: `IntegrationOutput::medfit_evals_total` is now `lad_steps_total` (the line's pencil steps, not the
+  old search's evaluations), and the `plane integrated` log field `medfit_evals_mean` is now `lad_steps_mean`.
 - **solvemyastro comes from crates.io** (`0.4.1`, its base layer only) in place of a git revision, so every dependency
   resolves by version and the crate can be published. `Cargo.lock` moves solvemyastro (git 0.2.0 to 0.4.1) and chacha20
   (0.10.1, which crates.io has yanked, to 0.10.2); every stage golden row holds unchanged.
@@ -40,6 +62,11 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
   sign is not `k`), and a verbatim prefix (`\\?\D:\...`, `\\?\UNC\server\share`) is dropped before the comparison.
   Linux and macOS compare paths as before. The pipeline's `source_facts` and `finish` take
   and return a `FrameMap` (in the new `pipeline::frame_key`) in place of a `BTreeMap<PathBuf, _>`.
+
+### Removed
+
+- `integration::student_t::regularized_incomplete_beta` and the public `integration::student_t::t_quantile` (the ESD
+  critical values no longer go through either; the t quantile is internal now, written for the ESD test's tail).
 
 ### Fixed
 
@@ -57,6 +84,9 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
 - Every test names its files and folders with letters, digits, `_` and `-` only.
 - A `cli_e2e` test fails when a refused or read-only command leaves `starloom-work/` behind; a Windows-only one retypes
   the frames at each stage in another case.
+- The ESD critical values are checked against 616 reference values (`tests/fixtures/esd-lambda-oracle.tsv`) and the closed
+  forms at 3 and 4 frames; the linear-fit line against a brute-force minimum on 1 560 seeded stacks, a table of exact
+  cases, and the same answer from three different starts.
 
 ## [0.2.0] — 2026-11-25
 
