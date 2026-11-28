@@ -2,8 +2,9 @@
 //! calibration plan file.
 //!
 //! The command expands globs itself, because Windows shells do not. Every path that leaves this module is absolute
-//! (`std::path::absolute`: no symlink is resolved and no case is changed) and is compared as a [`Path`], never as
-//! text.
+//! (`std::path::absolute`: no symlink is resolved and no case is changed). Two frame paths are compared by
+//! [`crate::pipeline::frame_key`]: as a [`Path`] on Linux and macOS, and on Windows without regard to letter case or to
+//! `/` against `\`; never as text.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -13,6 +14,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use astroimage::header::FrameFacts;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
+
+use crate::pipeline::frame_key::{same_frame, FrameSet};
 
 /// The files a command may be given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +133,7 @@ fn expand_one(arg: &OsStr, kind: InputKind) -> Result<Vec<PathBuf>> {
 
 /// Refuses a file given twice.
 fn check_given_once(files: &[PathBuf]) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = FrameSet::new();
     for f in files {
         if !seen.insert(f) {
             bail!("{} is given twice", f.display());
@@ -149,7 +152,7 @@ fn check_unique_stems(files: &[PathBuf]) -> Result<()> {
         }
         let stem = frame_stem(f).to_lowercase();
         if let Some(first) = seen.insert(stem, f) {
-            if first == f {
+            if same_frame(first, f) {
                 bail!("{} is given twice", f.display());
             }
             bail!(

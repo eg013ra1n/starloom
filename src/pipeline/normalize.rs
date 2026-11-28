@@ -39,7 +39,6 @@
 //! them on the catalog id (P2-R3, P2-R10). Everything that decodes a pixel or fits a star runs on the context's
 //! pool (SL-9).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -58,7 +57,7 @@ use crate::pipeline::register::RegisterReport;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::weights::{current_weights, subset_measure};
 use crate::pipeline::measure::athf_in;
-use crate::pipeline::{common_cards, config_hash, frame_stem, ln_runs, source_facts, warn_user, Ctx, Manifest, Stage};
+use crate::pipeline::{common_cards, config_hash, frame_stem, ln_runs, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage};
 use crate::resample::Interpolation;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
@@ -291,16 +290,16 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
     let files: Vec<PathBuf> = sub.frames.iter().map(|f| f.file.clone()).collect();
     let weights = current_weights(ctx, sub, register, cfg)?;
     let manifest = Manifest::load(ctx.work_dir)?;
-    let sources: BTreeMap<PathBuf, FrameFacts> = source_facts(&manifest, &files)?;
+    let sources: FrameMap<FrameFacts> = source_facts(&manifest, &files)?;
 
     // The members: included, measured, registered (`GroupMember`s of Athenaeum's output stage), in frame order.
-    let rows: BTreeMap<&Path, &TransformFrame> = register.transforms.frames.iter().map(|t| (t.file.as_path(), t)).collect();
+    let rows: FrameMap<&TransformFrame> = register.transforms.frames.iter().map(|t| (t.file.clone(), t)).collect();
     let mut stack_frames: Vec<StackFrame> = Vec::new();
     for (index, w) in weights.frames.iter().enumerate() {
         if !w.included {
             continue;
         }
-        let (Some(measurement), Some(map)) = (w.measurement.as_ref(), rows.get(w.file.as_path()).and_then(|t| t.map.as_ref())) else {
+        let (Some(measurement), Some(map)) = (w.measurement.as_ref(), rows.get(&w.file).and_then(|t| t.map.as_ref())) else {
             continue;
         };
         let facts = sources.get(&w.file);
@@ -766,11 +765,6 @@ fn report_calibration(channels: &[crate::stacking::ln::ChannelCalibration]) {
             ChannelOutcome::TooFewRatios => {}
         }
     }
-}
-
-/// Whether two paths name one file: equal as given, or as the file system resolves them.
-fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Removes a folder a failed run left, when there is one.

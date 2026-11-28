@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{read_versioned, write_json_atomic};
 use crate::pipeline::config::{config_hash, stage_hash};
+use crate::pipeline::frame_key::FrameMap;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::Stage;
 use crate::stacking::config::AlgorithmConfig;
@@ -242,16 +243,18 @@ pub fn frames_or_upstream(manifest: &Manifest, stage: Stage, given: Vec<PathBuf>
     Ok(if up == Stage::Calibrate { entry.products.clone() } else { entry.inputs.clone() })
 }
 
-/// The raw-light facts of each frame, keyed by the frame's absolute path: the facts the `calibrate` entry recorded for
+/// The raw-light facts of each frame, keyed by the frame's absolute path (a [`FrameMap`]: on Windows any case or
+/// separator spelling of it finds the same entry): the facts the `calibrate` entry recorded for
 /// it when the manifest has them, else the frame's own header facts (a frame calibrated elsewhere, or given from
 /// another folder). `measure` takes exposure and date from here (P2-R3), and `finish` takes the map as its `sources`.
-pub fn source_facts(manifest: &Manifest, frames: &[PathBuf]) -> Result<BTreeMap<PathBuf, FrameFacts>> {
-    let recorded = manifest.entry(Stage::Calibrate).map(|e| &e.sources);
-    let mut out = BTreeMap::new();
+pub fn source_facts(manifest: &Manifest, frames: &[PathBuf]) -> Result<FrameMap<FrameFacts>> {
+    let recorded: Option<FrameMap<&FrameFacts>> =
+        manifest.entry(Stage::Calibrate).map(|e| e.sources.iter().map(|(p, f)| (p.clone(), f)).collect());
+    let mut out = FrameMap::new();
     for frame in frames {
         let abs = std::path::absolute(frame).with_context(|| format!("cannot make {} absolute", frame.display()))?;
-        let facts = match recorded.and_then(|s| s.get(&abs)) {
-            Some(facts) => facts.clone(),
+        let facts = match recorded.as_ref().and_then(|s| s.get(&abs)) {
+            Some(facts) => (*facts).clone(),
             None => astroimage::header::read_frame_facts(&abs)
                 .with_context(|| format!("cannot read the header facts of {}", abs.display()))?,
         };

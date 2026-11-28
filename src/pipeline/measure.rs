@@ -40,7 +40,7 @@ use crate::pipeline::formats::{
     MEASURE_REPORT_FILE,
 };
 use crate::pipeline::versions::recorded_versions;
-use crate::pipeline::{frame_stem, order_lights, warn_user, Ctx, Stage};
+use crate::pipeline::{frame_stem, order_lights, warn_user, Ctx, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::write_fits;
 use crate::stacking::measure::{
@@ -433,7 +433,7 @@ fn run(
     let manifest = Manifest::load(ctx.work_dir)?;
     // A frame whose header cannot be read has no facts; the plane reader then excludes it with its own reason, as
     // Athenaeum excludes a calibrated frame it cannot read, and the run goes on.
-    let mut sources: BTreeMap<PathBuf, FrameFacts> = BTreeMap::new();
+    let mut sources: FrameMap<FrameFacts> = FrameMap::new();
     for file in &files {
         match source_facts(&manifest, std::slice::from_ref(file)) {
             Ok(one) => sources.extend(one),
@@ -545,7 +545,7 @@ fn build(
     auto: bool,
     members: &[Member],
     measurable: &[usize],
-    sources: &BTreeMap<PathBuf, FrameFacts>,
+    sources: &FrameMap<FrameFacts>,
     dir: &Path,
     stars_csv: bool,
     warn: &dyn Fn(&str),
@@ -765,7 +765,7 @@ fn keyword_value(path: &Path, keyword: &str) -> Option<f64> {
 /// `group_c` is kept. `sources` gives each frame's raw-light facts by the frame's path: the exposure
 /// the exposure weight reads comes from there (P2-R3; a frame with no entry has none), and a caller takes the map from
 /// the manifest ([`source_facts`]). The keyword weight reads the calibrated frame's header, as Athenaeum's run does.
-pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &BTreeMap<PathBuf, FrameFacts>) -> MeasureReport {
+pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<FrameFacts>) -> MeasureReport {
     let mut out = report.clone();
     out.config = cfg.clone();
     let already_folded = out.folded;
@@ -889,7 +889,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &BTreeMap<
 /// A frame with no measurement gets one row with its reason. `fwhm_arcsec` is `fwhm_px` times the pixel scale of the
 /// raw light's pixel size and focal length, empty without them; `weight` is the channel's normalized weight; a
 /// non-finite number is empty.
-fn measure_csv(finished: &MeasureReport, sources: &BTreeMap<PathBuf, FrameFacts>) -> String {
+fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> String {
     let mut text = MEASURE_CSV_COLUMNS.join(",");
     text.push('\n');
     for f in &finished.frames {

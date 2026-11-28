@@ -11,7 +11,7 @@
 //! A frame the config includes that `register` did not register (it was out of the selection then) is refused,
 //! naming the frame and `starloom register` (P2-R24: nothing is compared, a missing input is an ordinary error).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -24,7 +24,7 @@ use crate::pipeline::formats::{
 };
 use crate::pipeline::register::RegisterReport;
 use crate::pipeline::measure::athf_in;
-use crate::pipeline::{finish, frame_stem, source_facts, warn_user, Ctx, Manifest};
+use crate::pipeline::{finish, frame_stem, same_frame, source_facts, warn_user, Ctx, FrameMap, FrameSet, Manifest};
 use crate::stacking::common_set;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
@@ -39,13 +39,13 @@ const _: () = assert!(common_set::COMMON_MIN_STARS == 20);
 /// report a command works on when it was given a subset. A frame with no row in `measure` is an error naming it and
 /// `starloom measure`.
 pub fn subset_measure(measure: &MeasureReport, frames: &[PathBuf]) -> Result<MeasureReport> {
-    let mut wanted: HashSet<PathBuf> = HashSet::with_capacity(frames.len());
+    let mut wanted = FrameSet::new();
     for frame in frames {
         let abs = std::path::absolute(frame).map_err(|e| anyhow::anyhow!("cannot make {} absolute: {e}", frame.display()))?;
-        if !measure.frames.iter().any(|f| f.file == abs) {
+        if !measure.frames.iter().any(|f| same_frame(&f.file, &abs)) {
             refuse!("{}: no measurement of this frame in measure.json; run `starloom measure` on it", abs.display());
         }
-        wanted.insert(abs);
+        wanted.insert(&abs);
     }
     let mut out = measure.clone();
     out.frames.retain(|f| wanted.contains(&f.file));
@@ -216,7 +216,7 @@ pub fn current_weights(
 /// is an error naming it, as Athenaeum refuses a manual reference whose calibrated file is missing.
 pub(crate) fn keep_named_reference(ctx: &Ctx<'_>, finished: &mut MeasureReport, named: Option<&Path>) -> Result<()> {
     let Some(named) = named else { return Ok(()) };
-    let Some(frame) = finished.frames.iter_mut().find(|f| f.file == named) else { return Ok(()) };
+    let Some(frame) = finished.frames.iter_mut().find(|f| same_frame(&f.file, named)) else { return Ok(()) };
     if frame.included {
         return Ok(());
     }
@@ -235,14 +235,14 @@ pub(crate) fn weigh(
     ctx: &Ctx<'_>,
     mut finished: MeasureReport,
     transforms: &TransformsReport,
-    sources: &BTreeMap<PathBuf, FrameFacts>,
+    sources: &FrameMap<FrameFacts>,
     cfg: &AlgorithmConfig,
 ) -> Result<WeightsReport> {
     // Every frame the config includes needs a map; a frame that failed to register is out.
-    let rows: BTreeMap<&Path, &TransformFrame> = transforms.frames.iter().map(|t| (t.file.as_path(), t)).collect();
+    let rows: FrameMap<&TransformFrame> = transforms.frames.iter().map(|t| (t.file.clone(), t)).collect();
     let mut lacking: Vec<String> = Vec::new();
     for f in finished.frames.iter_mut().filter(|f| f.included) {
-        match rows.get(f.file.as_path()) {
+        match rows.get(&f.file) {
             Some(t) if t.ok && t.map.is_some() => {}
             Some(t) if t.error.as_deref().is_some_and(|e| e.starts_with(REGISTRATION_FAILED)) => {
                 let reason = t.error.clone().unwrap_or_default();
@@ -301,9 +301,9 @@ fn reweigh(
     ctx: &Ctx<'_>,
     finished: &mut MeasureReport,
     members: &[usize],
-    rows: &BTreeMap<&Path, &TransformFrame>,
+    rows: &FrameMap<&TransformFrame>,
     transforms: &TransformsReport,
-    sources: &BTreeMap<PathBuf, FrameFacts>,
+    sources: &FrameMap<FrameFacts>,
     cfg: &AlgorithmConfig,
     report: &mut WeightsReport,
 ) -> Result<()> {
@@ -315,7 +315,7 @@ fn reweigh(
     // Phase 1, on shared borrows: the anchor and each plane's outcome.
     let maps: Vec<&PixelMap> = members
         .iter()
-        .map(|&i| rows.get(finished.frames[i].file.as_path()).and_then(|t| t.map.as_ref()).expect("a member has a transform"))
+        .map(|&i| rows.get(&finished.frames[i].file).and_then(|t| t.map.as_ref()).expect("a member has a transform"))
         .collect();
     let (anchor, outcomes) = {
         let frames = finished.frames.as_slice();
@@ -452,7 +452,7 @@ fn reweigh(
         let frame = &mut finished.frames[i];
         frame.weight = Some(w);
         if let Some(reason) = gate {
-            if pinned == Some(frame.file.as_path()) {
+            if pinned.is_some_and(|p| same_frame(p, &frame.file)) {
                 warn_user(ctx, &format!("the reference frame {} is kept despite its weight: {reason}", frame.file.display()));
             } else {
                 tracing::warn!(path = %frame.file.display(), reason = %reason, "frame excluded");

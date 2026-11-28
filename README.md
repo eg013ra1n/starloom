@@ -91,7 +91,7 @@ On the pixel path the command mirrors Athenaeum's run step for step. It differs 
 - with fewer than three included frames `measure` and `register` warn and go on, where Athenaeum skips the group; `stack` still refuses to integrate fewer than three;
 - an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id; so does an exact weight tie in local normalization's seed-calibration frame selection (another sample can mean another scale);
 - a Bayer drizzle needs the calibrated mosaics (`calibrate --keep-mosaic`) and is refused without them; no drizzle coverage map is written;
-- frames are ordered by DATE-OBS, then by input position; frame paths are compared as given, case-sensitively, also on Windows;
+- frames are ordered by DATE-OBS, then by input position; frame paths are compared as `Path`s on Linux and macOS, and on Windows without regard to letter case (the drive letter included) or to `/` against `\`: `D:\Lights\L_01.FITS` typed at one stage and `d:/lights/l_01.fits` at the next are one frame, and the manifest and the reports keep the spelling first recorded;
 - `run --reference FILE` needs the file to exist before calibration: give a calibrated frame, or use `auto`;
 - no cache, no staleness checks, no artifact reuse, no crop, no normalized-frame files, and no user-configured header rules.
 

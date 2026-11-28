@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Windows: frame paths are compared without regard to case.** Two frame paths that differ only in letter case, the
+  drive letter included, or in `/` against `\` are one frame at every stage of the pipeline and the command (the
+  manifest's source facts, the measurement, transform and normalization rows, `--reference` inside the frames, the
+  given-twice check, the calibration caches). A user who types `D:\Lights\L_01.FITS` for `measure` and
+  `d:\lights\l_01.fits` for `register` no longer gets a missing-input refusal. The manifest and the reports keep the
+  spelling first recorded. Linux and macOS compare paths as before. The pipeline's `source_facts` and `finish` take and
+  return a `FrameMap` (in the new `pipeline::frame_key`) in place of a `BTreeMap<PathBuf, _>`.
+
 ### Fixed
 
 - **A refused command no longer leaves a working folder behind.** A command refused (exit 2) before it wrote anything

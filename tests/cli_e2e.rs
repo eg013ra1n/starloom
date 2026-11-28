@@ -562,6 +562,72 @@ fn no_default_work_folder_appears_unless_a_stage_wrote_into_it() {
     assert_eq!(history(&work).len(), 2);
 }
 
+/// The arguments `frames` as the command takes them, each respelled by `respell`.
+fn frame_args(frames: &[PathBuf], respell: impl Fn(&Path) -> std::ffi::OsString) -> Vec<std::ffi::OsString> {
+    frames.iter().map(|f| respell(f)).collect()
+}
+
+/// Windows takes two frame paths that differ only in letter case, drive letter included, or in `/` against `\`, as one
+/// frame: the same frames retyped at the next stage are found, in `measure`'s, `register`'s and `stack`'s records, and
+/// the records keep the spelling they were first given.
+#[cfg(windows)]
+#[test]
+fn frames_retyped_in_another_case_are_the_same_frames() {
+    let upper = |p: &Path| std::ffi::OsString::from(p.to_string_lossy().to_uppercase());
+    let lower_slashes = |p: &Path| std::ffi::OsString::from(p.to_string_lossy().to_lowercase().replace('\\', "/"));
+    let tmp = tempfile::tempdir().unwrap();
+    let frames = calibrated_frames(&tmp.path().join("cal"), 4);
+    let work = tmp.path().join("work");
+
+    let mut args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    args.extend(frame_args(&frames, |p| p.as_os_str().to_owned()));
+    ok(&in_work(&work, &args));
+
+    // `register` names the reference and the frames in lower case with forward slashes.
+    let mut args: Vec<std::ffi::OsString> = vec!["register".into(), "--reference".into(), upper(&frames[0])];
+    args.extend(frame_args(&frames, lower_slashes));
+    ok(&in_work(&work, &args));
+
+    // `stack` takes them in upper case.
+    let mut args: Vec<std::ffi::OsString> = vec!["stack".into()];
+    args.extend(frame_args(&frames, upper));
+    args.extend(NO_LN.iter().map(Into::into));
+    let out = in_work(&work, &args);
+    ok(&out);
+    assert!(work.join("stack").join("master.fits").is_file());
+
+    // The reports keep the spelling `measure` recorded.
+    let transforms: Value = serde_json::from_str(&std::fs::read_to_string(work.join("register").join("transforms.json")).unwrap()).unwrap();
+    let recorded: Vec<String> = transforms["frames"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect();
+    let given: Vec<String> = frames.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    assert_eq!(recorded, given);
+
+    // The same frame twice in two spellings is given twice.
+    let out = in_work(&work, &["measure".as_ref(), frames[0].as_os_str(), upper(&frames[0]).as_os_str(), frames[1].as_os_str(), frames[2].as_os_str()]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+}
+
+/// Elsewhere a frame retyped in another case is not the frame `measure` recorded: the case-sensitive rule stands.
+#[cfg(not(windows))]
+#[test]
+fn frames_retyped_in_another_case_are_other_frames_off_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let frames = calibrated_frames(&tmp.path().join("cal"), 4);
+    let work = tmp.path().join("work");
+    let mut args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    args.extend(frame_args(&frames, |p| p.as_os_str().to_owned()));
+    ok(&in_work(&work, &args));
+
+    // The file name respelled in upper case: on a case-sensitive volume the file is not there, and on a case-insensitive
+    // one `measure` has no row of it. Either way `register` refuses it and writes nothing.
+    let respelled = frames[0].with_file_name("C_LIGHT_0000.FITS");
+    let mut args: Vec<std::ffi::OsString> = vec!["register".into(), "--reference".into(), "auto".into(), respelled.into_os_string()];
+    args.extend(frame_args(&frames[1..], |p| p.as_os_str().to_owned()));
+    let out = in_work(&work, &args);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(!work.join("register").join("transforms.json").exists());
+}
+
 #[test]
 fn the_version_flag_prints_the_crate_version() {
     let out = starloom(&["--version"]);

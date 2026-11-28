@@ -101,6 +101,7 @@ pub mod cards;
 pub mod config;
 pub mod drizzle;
 pub mod formats;
+pub mod frame_key;
 pub mod inputs;
 pub mod master;
 pub mod measure;
@@ -122,6 +123,7 @@ pub use formats::{
     append_history, begin_writing, commit_stage, frames_or_upstream, part_path, source_facts, Entry, HistoryRow, Manifest,
     MeasureFrame, MeasureReport,
 };
+pub use frame_key::{same_file, same_frame, windows_key, FrameKey, FrameMap, FrameSet};
 pub use inputs::{
     expand_calibration_frames, expand_inputs, frame_stem, order_lights, parse_date_obs, read_plan, CalGroup, CalSource,
     FlatPrecalSource, InputKind,
