@@ -16,8 +16,8 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
 
 - **Prebuilt binaries.** Each release carries `starloom-<version>-<target>.tar.gz` (`.zip` on Windows) for
   `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04: glibc 2.35 or newer) and
-  `x86_64-pc-windows-msvc`, each with a `.sha256` file. The README says how to check one and, on macOS, how to clear the
-  quarantine mark of the unsigned binary.
+  `x86_64-pc-windows-msvc` (its C runtime linked in: no Visual C++ runtime to install), each with a `.sha256` file. The
+  README says how to check one and, on macOS, how to clear the quarantine mark of the unsigned binary.
 - **crates.io.** The release workflow publishes the crate (`cargo install starloom --features cli --locked`), and CI
   runs `cargo publish --dry-run --locked` on every push. The package leaves out the agent docs, the CI files and the
   toolchain pin.
@@ -29,18 +29,24 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
 ### Changed
 
 - **solvemyastro comes from crates.io** (`0.4.1`, its base layer only) in place of a git revision, so every dependency
-  resolves by version and the crate can be published. `Cargo.lock` moves only solvemyastro (0.2.0 to 0.4.1); every stage
-  golden row holds unchanged.
+  resolves by version and the crate can be published. `Cargo.lock` moves solvemyastro (git 0.2.0 to 0.4.1) and chacha20
+  (0.10.1, which crates.io has yanked, to 0.10.2); every stage golden row holds unchanged.
 - **Windows: frame paths are compared without regard to case.** Two frame paths that differ only in letter case, the
   drive letter included, or in `/` against `\` are one frame at every stage of the pipeline and the command (the
   manifest's source facts, the measurement, transform and normalization rows, `--reference` inside the frames, the
   given-twice check, the calibration caches). A user who types `D:\Lights\L_01.FITS` for `measure` and
   `d:\lights\l_01.fits` for `register` no longer gets a missing-input refusal. The manifest and the reports keep the
-  spelling first recorded. Linux and macOS compare paths as before. The pipeline's `source_facts` and `finish` take and
-  return a `FrameMap` (in the new `pipeline::frame_key`) in place of a `BTreeMap<PathBuf, _>`.
+  spelling first recorded. Letters are folded one to one by their simple upper case, as the file system does (the Kelvin
+  sign is not `k`), and a verbatim prefix (`\\?\D:\...`, `\\?\UNC\server\share`) is dropped before the comparison.
+  Linux and macOS compare paths as before. The pipeline's `source_facts` and `finish` take
+  and return a `FrameMap` (in the new `pipeline::frame_key`) in place of a `BTreeMap<PathBuf, _>`.
 
 ### Fixed
 
+- **The log is no longer held in memory for a whole run.** Once a command has read its inputs and its first stage
+  starts, the lines held so far go to `logs/<stamp>-<command>.jsonl` and every later line is written as it is made. One
+  event is one write, so the lines of two threads never interleave. A log file that cannot be opened is told once on
+  stderr, and the summary, the history row (with an empty log file) and the exit code still follow.
 - **A refused command no longer leaves a working folder behind.** A command refused (exit 2) before it wrote anything
   into a working folder that did not exist yet used to make `starloom-work/` (in the current folder, without `-w`) with a
   log, a history row and an empty `.tmp`. It now makes nothing and says the refusal on stderr only. A folder that exists,

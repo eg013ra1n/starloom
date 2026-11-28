@@ -45,8 +45,8 @@ fn erfc_pos(x: f64) -> f64 {
     poly * (-x * x).exp()
 }
 
-/// Inverse error function (Giles 2010, the single-precision coefficient set
-/// evaluated in f64: relative error ≈ 1e-6 on (−1, 1)).
+/// Inverse error function (Giles 2012, "Approximating the erfinv Function", GPU Computing Gems Jade Edition: the
+/// single-precision coefficient set evaluated in f64: relative error ≈ 1e-6 on (−1, 1)).
 pub fn erfinv(x: f64) -> f64 {
     if x <= -1.0 {
         return f64::NEG_INFINITY;
