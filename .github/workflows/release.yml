@@ -6,7 +6,7 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GH_REPO: ${{ github.repository }}
@@ -14,6 +14,11 @@ env:
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    # The one job that creates or edits a release.
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
@@ -44,7 +49,7 @@ jobs:
             exit 1
           fi
 
-      # A re-run of the workflow edits the release it made the first time. No binaries and no crates.io leg yet.
+      # A re-run of the workflow edits the release it made the first time.
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -54,4 +59,100 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" --title "starloom $VERSION" --notes-file notes.md
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "starloom $VERSION" --notes-file notes.md
+          fi
+
+  # The `starloom` command as a user would run it: one archive and one checksum per target, built with the release profile
+  # of Cargo.toml (lto = "thin", codegen-units = 4) and the default target CPU. The Linux build runs on the oldest Ubuntu
+  # image GitHub still offers (22.04, glibc 2.35), so the binary runs on every distribution with that glibc or newer.
+  build-binaries:
+    name: Binary (${{ matrix.target }})
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz, binary: starloom }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, binary: starloom }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, binary: starloom.exe }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The macOS binary runs on the oldest macOS Rust supports for Apple silicon, not only on the runner's own release.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      # rustup reads rust-toolchain.toml and installs what it pins on the first call that needs it. Each runner's own
+      # host target is the target of its row.
+      - name: Resolve the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+
+      - name: Build
+        run: cargo build --release --locked --features cli --bin starloom
+
+      - name: Version of the built binary
+        run: ./target/release/${{ matrix.binary }} --version
+
+      - name: Archive
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          name="starloom-$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/release/${{ matrix.binary }}" LICENSE README.md CHANGELOG.md "dist/$name/"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$name.${{ matrix.archive }}" > "$name.${{ matrix.archive }}.sha256"
+          else
+            shasum -a 256 "$name.${{ matrix.archive }}" > "$name.${{ matrix.archive }}.sha256"
+          fi
+          cat "$name.${{ matrix.archive }}.sha256"
+
+      # `--clobber` so a re-run of the workflow replaces the assets it uploaded the first time.
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          name="starloom-$VERSION-${{ matrix.target }}"
+          gh release upload "$GITHUB_REF_NAME" \
+            "dist/$name.${{ matrix.archive }}" "dist/$name.${{ matrix.archive }}.sha256" --clobber
+
+  publish-crates-io:
+    needs: [create-release, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      # rustup reads rust-toolchain.toml and installs what it pins on the first call that needs it.
+      - name: Resolve the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      # A failed publish fails the job. A re-run skips a version crates.io already has.
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          if curl -sf -A "starloom-release (github.com/${{ github.repository }})" \
+              "https://crates.io/api/v1/crates/starloom/$VERSION" > /dev/null; then
+            echo "::notice::starloom $VERSION is already on crates.io; nothing to publish"
+          else
+            cargo publish --locked
           fi
