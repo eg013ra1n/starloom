@@ -1256,8 +1256,9 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "solvemyastro"
-version = "0.2.0"
-source = "git+https://github.com/eg013ra1n/solvemyastro.git?rev=586937fa972e6bfa53c316e49758ed70aa888388#586937fa972e6bfa53c316e49758ed70aa888388"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "161393ca1e62e4c5d6b7f2f98e2ddaab211953191b6de9ac4f326c4399e00b64"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -1268,6 +1269,8 @@ dependencies = [
  "rand_xoshiro",
  "rayon",
  "rustafits",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

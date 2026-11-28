@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **solvemyastro comes from crates.io** (`0.4.1`, its base layer only) in place of a git revision, so every dependency
+  resolves by version and the crate can be published. `Cargo.lock` moves only solvemyastro (0.2.0 to 0.4.1); every stage
+  golden row holds unchanged.
 - **Windows: frame paths are compared without regard to case.** Two frame paths that differ only in letter case, the
   drive letter included, or in `/` against `\` are one frame at every stage of the pipeline and the command (the
   manifest's source facts, the measurement, transform and normalization rows, `--reference` inside the frames, the
