@@ -21,8 +21,9 @@
 //!    every ray (a pure intercept move lies inside a sector and needs no check of its own). Otherwise the next pivot
 //!    is the `c` with the most negative `ψ` (ties: the smallest `c`), whose pencil holds a strictly lower line, and
 //!    the search goes back to step 2. This descent between pencils is Wesolowsky's (1981); Bloomfield & Steiger
-//!    (1983) survey both. `F` falls strictly over finitely many vertices, so the walk ends (measured: about 2 pencils
-//!    per call at `k ≤ 60`, 1–7 at `k` = 200–3 000).
+//!    (1983) survey both. `F` falls strictly over finitely many vertices, so the walk ends (measured pencil steps per
+//!    call on the production shape, a sorted Gaussian with 5 % outliers through f32 at `k` = 20–1 000: 2.7–4.6 from
+//!    a cold start, 2.1–4.3 from a warm seed 5 % off the optimum; a whole linear-fit rejection makes several calls).
 //!
 //! The integer test at degenerate vertices (more than two points on the line) is our own formulation, and so is the
 //! canonical point below.
@@ -38,11 +39,13 @@
 //!
 //! # Floating point
 //!
-//! Every sign decision compares two slopes from the same pivot, and correctly rounded division is monotone, so
-//! rounding can merge two slopes into a false tie but never invert an order. For integer data with
-//! `range·k² < 2^52` (every 16-bit ADU stack, `k ≤ 20 000`) every comparison is exact and so is the optimum; on
-//! general data it is exact up to ulp-level false ties. `W`, `A0`, `A1` and `D` are integers. Only `+ − × ÷` and
-//! comparisons run, so the result is the same bits on every platform.
+//! Every sign decision compares two slopes from the same pivot, and correctly rounded division is monotone in the
+//! exact quotient, so when the numerators `y_i − y_p` are exact (f32 data within a dynamic range of 2^29, whose
+//! differences fit in 53 bits) rounding can merge two slopes into a false tie but never invert an order. For integer
+//! data with `range·k² < 2^52` (every 16-bit ADU stack, `k ≤ 20 000`) every comparison is exact and so is the
+//! optimum; on general f64 data the numerators round too, an ulp-level inversion is possible, and the optimum is
+//! exact only up to such ulp-level ties. `W`, `A0`, `A1` and `D` are integers. Only `+ − × ÷` and comparisons run,
+//! so the result is the same bits on every platform.
 //!
 //! A non-finite `y` returns the least-squares line before any of this (the guard [`least_squares_line`] keeps, bit
 //! for bit, from the earlier routine); `k = 0` gives `(0, 0)` and `k = 1` gives `(y_0, 0)`.
@@ -58,6 +61,12 @@ const SMALL_SORT: usize = 16;
 /// Window passes a pencil tries before it selects over every slope.
 const GALLOP_MAX: i32 = 24;
 
+/// Halvings of a crowded window a pencil tries before it selects over what is left.
+const HALVE_MAX: u32 = 60;
+
+/// Halvings in a row that leave a crowded window as full as before: the halving stops there.
+const STALL_MAX: u32 = 3;
+
 /// The buffers one call reuses (grown, never shrunk): the slopes from the current pivot in index order, the
 /// selection's `(slope, weight)` pairs, the points on the line, the residuals, and the residual selection's buffers.
 #[derive(Default)]
@@ -67,6 +76,13 @@ struct Scratch {
     on_line: Vec<u32>,
     residuals: Vec<f64>,
     select: SelectScratch,
+    /// The start's slope and the two middle values of `y_i − b0·i` (equal for odd `k`): when the walk ends on that
+    /// very slope, the intercept is read from here instead of selecting again.
+    start_median: Option<(f64, f64, f64)>,
+    /// Test-only: how the calling thread's last [`lad_line`] call ended its descent — `Some(true)` on a vertex that
+    /// passed the step-3 test, `Some(false)` when the step cap stopped it first, `None` when no descent ran.
+    #[cfg(test)]
+    last_descent: Option<bool>,
 }
 
 thread_local! {
@@ -75,13 +91,6 @@ thread_local! {
     // The pencil window's first half-width relative to the slope scale, learned from the calls before on this
     // thread. It only decides how many passes a pencil takes, never what it returns.
     static WINDOW_REL: Cell<f64> = const { Cell::new(1.0 / 4096.0) };
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only: how the calling thread's last [`lad_line`] call ended its descent — `Some(true)` on a vertex that
-    /// passed the step-3 test, `Some(false)` when the step cap stopped it first, `None` when no descent ran.
-    pub(super) static LAST_DESCENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The least-squares line over `values` (the guard a non-finite input takes, and the cold start's slope): the earlier
@@ -107,20 +116,23 @@ pub(super) fn least_squares_line(values: &[f64]) -> (f64, f64) {
     (a_ls, b_ls)
 }
 
+/// Test-only: records that the calling thread's last call ran no descent.
+#[cfg(test)]
+fn no_descent() {
+    SCRATCH.with(|cell| cell.borrow_mut().last_descent = None);
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn no_descent() {}
+
 /// The least-absolute-deviation line `(a, b)` over `values` (see the module doc). `warm_start_b`, the caller's
 /// previous slope, only shortens the walk: the answer is the same bits from any start.
 pub(crate) fn lad_line(values: &[f64], warm_start_b: Option<f64>) -> (f64, f64) {
     let k = values.len();
-    #[cfg(test)]
-    LAST_DESCENT.with(|c| c.set(None));
-    if k == 0 {
-        return (0.0, 0.0);
-    }
-    if k == 1 {
-        return (values[0], 0.0);
-    }
-    if !values.iter().all(|y| y.is_finite()) {
-        return least_squares_line(values);
+    if k < 2 {
+        no_descent();
+        return if k == 0 { (0.0, 0.0) } else { (values[0], 0.0) };
     }
     let b0 = match warm_start_b {
         Some(b) if b.is_finite() => b,
@@ -140,16 +152,25 @@ pub(crate) fn lad_line(values: &[f64], warm_start_b: Option<f64>) -> (f64, f64) 
         LAD_STEPS.with(|c| c.set(c.get() + steps));
         line
     })
+    .unwrap_or_else(|| {
+        no_descent();
+        least_squares_line(values)
+    })
 }
 
-/// The descent (steps 1–3) and the canonical point.
-fn canonical_line(values: &[f64], b0: f64, sc: &mut Scratch, steps: &mut u64) -> (f64, f64) {
+/// The descent (steps 1–3) and the canonical point; `None` when a sample is not finite (the caller takes the
+/// least-squares guard).
+fn canonical_line(values: &[f64], b0: f64, sc: &mut Scratch, steps: &mut u64) -> Option<(f64, f64)> {
     let k = values.len();
-    // Each pencil step lowers F strictly, so no vertex comes back; the cap only bounds a walk that ulp-level false
-    // ties could confuse.
+    // `cap` bounds the pencil steps of one call, the descent's and (twice over, per direction) the canonical walk's.
+    // Each step lowers F strictly, so no vertex comes back and the descent ends on an optimal vertex long before the
+    // cap (a few steps in practice); the cap only bounds a walk that ulp-level false ties could confuse. At the cap
+    // the descent stops where it is: the line returned is the last pencil's best line through its pivot (a vertex
+    // that failed the test, so not necessarily the minimum), with the median intercept at its slope and no canonical
+    // walk (`last_descent` reads `Some(false)` in tests). The tests assert the cap is never reached on their corpus.
     let cap = 4 * k as u64 + 8;
     let scale = (values[k - 1] - values[0]).abs() / k as f64;
-    let mut p = start_pivot(values, b0, sc);
+    let mut p = start_pivot(values, b0, sc)?;
     let mut hint = b0;
     let (mut b, mut test) = loop {
         *steps += 1;
@@ -162,7 +183,9 @@ fn canonical_line(values: &[f64], b0: f64, sc: &mut Scratch, steps: &mut u64) ->
         hint = b;
     };
     #[cfg(test)]
-    LAST_DESCENT.with(|c| c.set(Some(test.worst >= 0)));
+    {
+        sc.last_descent = Some(test.worst >= 0);
+    }
     if test.worst < 0 {
         // Stopped by the cap: no optimal vertex to walk from.
         test.rise_flat = None;
@@ -181,11 +204,12 @@ fn canonical_line(values: &[f64], b0: f64, sc: &mut Scratch, steps: &mut u64) ->
     }
     // A zero slope is +0.0 whichever pivot it was divided from (`0/1` and `0/−1` differ in sign only).
     let b = b + 0.0;
-    (median_intercept(values, b, sc), b)
+    Some((median_intercept(values, b, sc), b))
 }
 
 /// The `rank`-th smallest of `v` (NaN-free) by value: the branch-free selection, or the standard one past its round
 /// cap. A zero may come back with either sign; callers compare numerically or normalise it.
+#[inline]
 fn order_stats(v: &[f64], rank: usize, need_lower: bool, sel: &mut SelectScratch, spare: &mut Vec<f64>) -> (f64, f64) {
     if let Some(r) = select_order_stats(v, rank, need_lower, sel) {
         return r;
@@ -197,32 +221,43 @@ fn order_stats(v: &[f64], rank: usize, need_lower: bool, sel: &mut SelectScratch
     (lower, kth)
 }
 
-/// Step 1's pivot: the index of the `⌊(k−1)/2⌋`-th smallest `y_i − b0·i`, ties by index.
-fn start_pivot(values: &[f64], b0: f64, sc: &mut Scratch) -> usize {
+/// Step 1's pivot: the index of the `⌊(k−1)/2⌋`-th smallest `y_i − b0·i`, ties by index; `None` when a sample is not
+/// finite (nothing is selected then).
+#[inline]
+fn start_pivot(values: &[f64], b0: f64, sc: &mut Scratch) -> Option<usize> {
+    let k = values.len();
     let r = &mut sc.residuals;
-    r.clear();
-    r.extend(values.iter().enumerate().map(|(i, &y)| y - b0 * i as f64));
-    let rank = (values.len() - 1) / 2;
-    let (_, v) = order_stats(r, rank, false, &mut sc.select, &mut sc.slopes);
+    if r.len() != k {
+        r.resize(k, 0.0);
+    }
+    let mut finite = true;
+    for (i, (o, &y)) in r.iter_mut().zip(values).enumerate() {
+        *o = y - b0 * i as f64;
+        finite &= y.is_finite();
+    }
+    if !finite {
+        return None;
+    }
+    let rank = (k - 1) / 2;
+    // One selection serves the pivot (rank `⌊(k−1)/2⌋`: the lower middle value of an even `k`, the middle one of an
+    // odd `k`) and the intercept when the line ends at this slope.
+    let (lower, upper) = order_stats(r, k / 2, k % 2 == 0, &mut sc.select, &mut sc.slopes);
+    sc.start_median = Some((b0, lower, upper));
+    let v = if k % 2 == 0 { lower } else { upper };
     // Of the residuals equal to `v` (numerically), the one at rank `rank` in index order.
     let mut skip = rank - r.iter().filter(|&&x| x < v).count();
     for (i, &x) in r.iter().enumerate() {
         if x == v {
             if skip == 0 {
-                return i;
+                return Some(i);
             }
             skip -= 1;
         }
     }
-    rank // unreachable: `v` is one of the residuals
+    Some(rank) // unreachable: `v` is one of the residuals
 }
 
-/// `Σ_i |i − p|·[s_i ≤ x]` (the pivot's own slope is NaN and weighs 0).
-fn weight_le(slopes: &[f64], p: usize, x: f64) -> u64 {
-    weight_count_le(slopes, p, x).0
-}
-
-/// [`weight_le`] and how many slopes are `≤ x`, in one pass.
+/// `Σ_i |i − p|·[s_i ≤ x]` and how many slopes are `≤ x`, in one pass (the pivot's own slope is NaN and weighs 0).
 fn weight_count_le(slopes: &[f64], p: usize, x: f64) -> (u64, u64) {
     let p = p as i64;
     let (mut w, mut c) = (0u64, 0u64);
@@ -234,14 +269,18 @@ fn weight_count_le(slopes: &[f64], p: usize, x: f64) -> (u64, u64) {
     (w, c)
 }
 
-/// `Σ_i |i − p|·[s_i < x]`.
-fn weight_lt(slopes: &[f64], p: usize, x: f64) -> u64 {
+/// [`weight_count_le`] and `Σ_i |i − p|·[s_i < x]` as well, in one pass: `(w_le, w_lt, count_le)`.
+#[inline(always)]
+fn weights_at(slopes: &[f64], p: usize, x: f64) -> (u64, u64, u64) {
     let p = p as i64;
-    slopes
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| if s < x { (i as i64 - p).unsigned_abs() } else { 0 })
-        .sum()
+    let (mut le, mut lt, mut c) = (0u64, 0u64, 0u64);
+    for (i, &s) in slopes.iter().enumerate() {
+        let d = (i as i64 - p).unsigned_abs();
+        le += (s <= x) as u64 * d;
+        lt += (s < x) as u64 * d;
+        c += (s <= x) as u64;
+    }
+    (le, lt, c)
 }
 
 /// The smallest slope above `x` (+∞ when none).
@@ -257,7 +296,8 @@ fn min_above(slopes: &[f64], x: f64) -> f64 {
 /// pass weighs the slopes at and below it, which says on which side the median lies; windows widening eightfold from
 /// `hint` on that side are weighed until one holds it; only that window's slopes are selected. The value is the
 /// weighted median whatever the hint — a far hint only costs passes — and the selection over every slope remains for
-/// a window that never closes.
+/// a window that never closes. A window crowded with slopes is halved at most `HALVE_MAX` times, and not past
+/// `STALL_MAX` halvings in a row that take nothing out of it (see the loop).
 fn pencil(values: &[f64], p: usize, hint: f64, scale: f64, sc: &mut Scratch) -> (f64, f64) {
     let k = values.len();
     let (yp, pf) = (values[p], p as f64);
@@ -267,8 +307,8 @@ fn pencil(values: &[f64], p: usize, hint: f64, scale: f64, sc: &mut Scratch) -> 
     let (below, above) = (p as u64, (k - 1 - p) as u64);
     let total = below * (below + 1) / 2 + above * (above + 1) / 2;
     if hint.is_finite() {
-        let le = weight_le(slopes, p, hint);
-        if 2 * le >= total && 2 * weight_lt(slopes, p, hint) < total {
+        let (le, lt, c_hint) = weights_at(slopes, p, hint);
+        if 2 * le >= total && 2 * lt < total {
             // The hint is the median.
             return (hint, if 2 * le == total { min_above(slopes, hint) } else { hint });
         }
@@ -277,7 +317,6 @@ fn pencil(values: &[f64], p: usize, hint: f64, scale: f64, sc: &mut Scratch) -> 
         let mut delta = rel * (hint.abs() + scale);
         // Each edge is weighed with the count of slopes at or below it, so the window's population is known before
         // any slope is moved.
-        let c_hint = weight_count_le(slopes, p, hint).1;
         let (mut lo_e, mut hi_e, mut base) = (hint, hint, le);
         let (mut c_lo, mut c_hi) = (c_hint, c_hint);
         for pass in 0..GALLOP_MAX {
@@ -307,10 +346,18 @@ fn pencil(values: &[f64], p: usize, hint: f64, scale: f64, sc: &mut Scratch) -> 
             };
             if found {
                 // The median lies in (lo_e, hi_e], with `base` weighing every slope at or below lo_e. A crowded
-                // window is halved by one more weighing while that is cheaper than selecting over it.
+                // window is halved by one more weighing while that is cheaper than selecting over it. Halving stops
+                // after `STALL_MAX` rounds in a row that take no slope out of the window (the slopes left are equal,
+                // or a halving cannot split them: many slopes equal to the median exactly would otherwise halve the
+                // window down to the last representable value, some 1 000 rounds) and after `HALVE_MAX` rounds. Either way the answer
+                // is the same: the weighted median is the smallest slope with `2·W(≤ s) ≥ total`, and any window
+                // that holds it selects it, so the halving only decides how many slopes the selection sees.
                 let first = c_hi - c_lo;
                 let crowded = (k as u64 / 16).max(16);
-                while c_hi - c_lo > crowded {
+                let (mut halvings, mut stalled) = (0, 0);
+                while c_hi - c_lo > crowded && halvings < HALVE_MAX {
+                    halvings += 1;
+                    let population = c_hi - c_lo;
                     let mid = lo_e + 0.5 * (hi_e - lo_e);
                     if !(mid > lo_e && mid < hi_e) {
                         break;
@@ -323,6 +370,10 @@ fn pencil(values: &[f64], p: usize, hint: f64, scale: f64, sc: &mut Scratch) -> 
                         lo_e = mid;
                         base = w;
                         c_lo = c;
+                    }
+                    stalled = if c_hi - c_lo == population { stalled + 1 } else { 0 };
+                    if stalled == STALL_MAX {
+                        break;
                     }
                 }
                 let n = compact_window(slopes, p, lo_e, hi_e, &mut sc.work);
@@ -468,6 +519,7 @@ fn insertion_sort(r: &mut [(f64, u32)]) {
 }
 
 /// Step 3's outcome at a line `(p, b)`.
+#[derive(Debug, PartialEq)]
 struct VertexTest {
     /// The most negative `ψ` over `Z` and both directions (`>= 0`: optimal) ...
     worst: i64,
@@ -481,10 +533,19 @@ struct VertexTest {
 
 /// Step 3: the exact first-order test at the line through point `p` with slope `b` (one of `slopes`), in integers;
 /// the sign sums are branch-free.
+///
+/// `ψ⁺(c) = A0·c − A1 + D(c)` and `ψ⁻(c) = A1 − A0·c + D(c)` are convex in `c` (`D` is a sum of `|j − c|`), so over
+/// the ascending points `c_0 < … < c_{m−1}` of `Z` each is a convex sequence: it falls while the slope between
+/// `c_j` and `c_{j+1}`, `±A0 + 2j + 2 − m` (the points left of `c` minus those right of it, plus `±A0`), is negative,
+/// and its smallest value, and the first `c` that takes it, sit at the first `j` where that slope is not negative. The
+/// test needs only those two minima (is each `≥ 0`, and where is it `0`), so it weighs two points of `Z` instead of
+/// all of them; a negative minimum (a vertex that is not optimal) names its rotation point the same way. The result is
+/// the one [`vertex_scan`] gives by weighing every point, in integers, so no answer depends on which one ran.
 fn vertex_test(slopes: &[f64], p: usize, b: f64, on_line: &mut Vec<u32>) -> VertexTest {
     let (mut a0, mut a1) = (0i64, 0i64);
-    on_line.clear();
-    on_line.resize(slopes.len() + 1, 0);
+    if on_line.len() < slopes.len() + 1 {
+        on_line.resize(slopes.len() + 1, 0);
+    }
     let mut nz = 0usize;
     // Left of the pivot `i − p < 0`, so the residual's sign is the opposite of `s_i − b`'s.
     for (i, &s) in slopes[..p].iter().enumerate() {
@@ -504,13 +565,48 @@ fn vertex_test(slopes: &[f64], p: usize, b: f64, on_line: &mut Vec<u32>) -> Vert
         on_line[nz] = i as u32;
         nz += (s == b) as usize;
     }
-    on_line.truncate(nz);
-    // `on_line` is ascending, so D(c_j) = Σ_{l<j}(c_j − c_l) + Σ_{l>j}(c_l − c_j) from a running prefix sum.
-    let nz = nz as i64;
-    let sum: i64 = on_line.iter().map(|&c| i64::from(c)).sum();
+    let z = &on_line[..nz];
+    if nz < 2 {
+        return vertex_scan(z, a0, a1, p);
+    }
+    let m = nz as i64;
+    let sum: i64 = z.iter().map(|&c| i64::from(c)).sum();
+    // The first index at which the slope `sign·A0 + 2j + 2 − m` is not negative.
+    let first_rising = |sign: i64| ((m - 2 - sign * a0 + 1).div_euclid(2)).clamp(0, m - 1) as usize;
+    let psi = |j: usize, rise: bool| {
+        let c = i64::from(z[j]);
+        let prefix: i64 = z[..j].iter().map(|&x| i64::from(x)).sum();
+        let j = j as i64;
+        let d = c * j - prefix + (sum - prefix - c) - c * (m - 1 - j);
+        if rise {
+            a0 * c - a1 + d
+        } else {
+            a1 - a0 * c + d
+        }
+    };
+    let (jr, jf) = (first_rising(1), first_rising(-1));
+    let (rise, fall) = (psi(jr, true), psi(jf, false));
+    if rise < 0 || fall < 0 {
+        return vertex_scan(z, a0, a1, p);
+    }
+    let (cr, cf) = (z[jr] as usize, z[jf] as usize);
+    let worst = rise.min(fall);
+    let worst_at = match (rise == worst, fall == worst) {
+        (true, true) => cr.min(cf),
+        (true, false) => cr,
+        _ => cf,
+    };
+    VertexTest { worst, worst_at, rise_flat: (rise == 0).then_some(cr), fall_flat: (fall == 0).then_some(cf) }
+}
+
+/// [`vertex_test`]'s second half by weighing every point of `Z` (`z`, ascending), from a running prefix sum: the
+/// answer whatever the minima are, and the one a vertex that is not optimal takes.
+fn vertex_scan(z: &[u32], a0: i64, a1: i64, p: usize) -> VertexTest {
+    let nz = z.len() as i64;
+    let sum: i64 = z.iter().map(|&c| i64::from(c)).sum();
     let mut prefix = 0i64;
     let mut out = VertexTest { worst: i64::MAX, worst_at: p, rise_flat: None, fall_flat: None };
-    for (j, &c) in on_line.iter().enumerate() {
+    for (j, &c) in z.iter().enumerate() {
         let (c, j) = (i64::from(c), j as i64);
         let d = c * j - prefix + (sum - prefix - c) - c * (nz - 1 - j);
         let rise = a0 * c - a1 + d;
@@ -566,37 +662,26 @@ fn walk(
 
 /// The midpoint of the median interval of `y_i − b·i` (odd `k`: the median), the optimal intercepts at slope `b`; a
 /// zero comes back as +0.0, so the bits do not depend on the selection's path.
+#[inline]
 fn median_intercept(values: &[f64], b: f64, sc: &mut Scratch) -> f64 {
     let k = values.len();
-    let r = &mut sc.residuals;
-    r.clear();
-    r.extend(values.iter().enumerate().map(|(i, &y)| y - b * i as f64));
-    let (lower, upper) = order_stats(r, k / 2, k % 2 == 0, &mut sc.select, &mut sc.slopes);
+    let (lower, upper) = match sc.start_median {
+        Some((b0, lower, upper)) if b0.to_bits() == b.to_bits() => (lower, upper),
+        _ => {
+            let r = &mut sc.residuals;
+            r.clear();
+            r.extend(values.iter().enumerate().map(|(i, &y)| y - b * i as f64));
+            order_stats(r, k / 2, k % 2 == 0, &mut sc.select, &mut sc.slopes)
+        }
+    };
     let a = if k % 2 == 1 { upper } else { 0.5 * (lower + upper) };
     a + 0.0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::bench_previous::previous_line;
+    use super::super::test_stacks::{pathological_stack, Rng, PATHOLOGICAL_NAMES, PATHOLOGICAL_SHAPES};
     use super::*;
-
-    /// SplitMix64 + Box–Muller (no `rand` dependency).
-    struct Rng(u64);
-    impl Rng {
-        fn next_f64(&mut self) -> f64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-        }
-        fn gauss(&mut self) -> f64 {
-            let u1 = self.next_f64().max(1e-12);
-            let u2 = self.next_f64();
-            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-        }
-    }
 
     /// The method note's five shapes, rounded through f32 and sorted ascending (what `reject_linear_fit` hands over):
     /// 0 normal with 0–20 % high outliers, 1 uniform, 2 ADU integers with ties, 3 values in {0, 1, 2}, 4 a noisy ramp.
@@ -663,7 +748,7 @@ mod tests {
     }
 
     fn descent_passed() -> bool {
-        LAST_DESCENT.with(std::cell::Cell::get) == Some(true)
+        SCRATCH.with(|cell| cell.borrow().last_descent) == Some(true)
     }
 
     /// Bars (1) and (2) of the method note: on 1 560 seeded stacks (k = 2..=40, 8 seeds, 5 shapes) the line reaches
@@ -759,10 +844,23 @@ mod tests {
         assert_eq!(lad_line(&[4.5], Some(3.0)), (4.5, 0.0));
     }
 
-    /// A non-finite sample returns the earlier routine's least-squares guard, bit for bit (its NaN propagates the
-    /// same way); the earlier routine is the oracle.
+    /// The least-squares line from its normal equations, typed afresh here (the guard's formula): `n·Σx² − (Σx)²`
+    /// in the denominator, the slope, then the intercept. A NaN or an infinity in `y` runs through it unchanged.
+    fn least_squares_oracle(y: &[f64]) -> (f64, f64) {
+        let n = y.len() as f64;
+        let sx: f64 = (0..y.len()).map(|i| i as f64).sum();
+        let sxx: f64 = (0..y.len()).map(|i| (i as f64) * (i as f64)).sum();
+        let sy: f64 = y.iter().sum();
+        let sxy: f64 = y.iter().enumerate().map(|(i, v)| i as f64 * v).sum();
+        let del = n * sxx - sx * sx;
+        let b = (n * sxy - sx * sy) / del;
+        ((sy - b * sx) / n, b)
+    }
+
+    /// A non-finite sample returns the least-squares line of the normal equations, bit for bit (a NaN propagates
+    /// through it as it would through any evaluation of the formula), from any start.
     #[test]
-    fn lad_line_keeps_the_least_squares_guard_on_non_finite_input() {
+    fn lad_line_returns_the_least_squares_line_on_non_finite_input() {
         let cases: [&[f64]; 6] = [
             &[1.0, 2.0, f64::NAN, 4.0, 5.0],
             &[f64::NAN, f64::NAN, f64::NAN],
@@ -772,10 +870,15 @@ mod tests {
             &[0.5, f64::NAN],
         ];
         for v in cases {
-            for warm in [None, Some(0.25)] {
-                assert_eq!(bits(lad_line(v, warm)), bits(previous_line(v, warm)), "{v:?} warm {warm:?}");
+            let want = least_squares_oracle(v);
+            for warm in [None, Some(0.25), Some(f64::NAN)] {
+                assert_eq!(bits(lad_line(v, warm)), bits(want), "{v:?} warm {warm:?}");
+                assert_eq!(SCRATCH.with(|c| c.borrow().last_descent), None, "{v:?}: no descent ran");
             }
         }
+        // And on finite data the oracle is the cold start's slope, not the answer: sanity of the formula itself.
+        let (a, b) = least_squares_oracle(&[1.0, 3.0, 5.0, 7.0]);
+        assert!((a - 1.0).abs() < 1e-12 && (b - 2.0).abs() < 1e-12);
     }
 
     /// The pencil's weighted median against a sort: every split of the weight, ties included, both ends.
@@ -811,6 +914,216 @@ mod tests {
             let mut upper: Vec<(f64, u32)> = pairs.iter().copied().filter(|q| q.0 >= want_lo).collect();
             let (lo, hi) = weighted_median(&mut upper, total, below);
             assert_eq!((lo, hi.unwrap_or(f64::INFINITY)), (want_lo, want_hi), "trial {trial} offset {below}");
+        }
+    }
+    /// The slopes the pencil at `p` hands the vertex test: run the pencil, return `(slopes, b)`.
+    fn pencil_at(v: &[f64], p: usize) -> (Vec<f64>, f64) {
+        let mut sc = Scratch::default();
+        let scale = (v[v.len() - 1] - v[0]).abs() / v.len() as f64;
+        let (b, _) = pencil(v, p, f64::NAN, scale, &mut sc);
+        (sc.slopes.clone(), b)
+    }
+
+    /// Method note bar (1) and (2) on the crowded shapes (a saturated core, 80 % zeros, x16 quantization): the minimum,
+    /// the descent ending on a vertex that passes the test, identical bits from cold, `b*` and `3b* + 1`.
+    #[test]
+    fn lad_line_is_exact_and_canonical_on_crowded_stacks() {
+        for shape in 0..PATHOLOGICAL_SHAPES {
+            for k in 2..=40usize {
+                for seed in 0..6u64 {
+                    let mut rng = Rng(0xC20D_0000 ^ (shape << 40) ^ ((k as u64) << 16) ^ seed);
+                    let v = pathological_stack(&mut rng, k, shape);
+                    let cold = lad_line(&v, None);
+                    assert!(descent_passed(), "crowded shape {shape} k {k} seed {seed}: the descent did not end on the test");
+                    let f_min = brute_force_min(&v);
+                    let f = objective(&v, cold.0, cold.1);
+                    assert!(f <= f_min * (1.0 + 1e-12), "crowded shape {shape} k {k} seed {seed}: F {f:e} above {f_min:e} ({v:?})");
+                    for warm in [cold.1, 3.0 * cold.1 + 1.0, -2.5] {
+                        let w = lad_line(&v, Some(warm));
+                        assert!(descent_passed());
+                        assert_eq!(bits(w), bits(cold), "crowded shape {shape} k {k} seed {seed}: warm {warm} gave {w:?}, cold {cold:?}");
+                    }
+                }
+            }
+            for (k, seeds) in [(60usize, 4u64), (200, 2)] {
+                for seed in 0..seeds {
+                    let mut rng = Rng(0xC20D_1000 ^ (shape << 40) ^ ((k as u64) << 16) ^ seed);
+                    let v = pathological_stack(&mut rng, k, shape);
+                    let cold = lad_line(&v, None);
+                    assert!(descent_passed(), "crowded shape {shape} k {k} seed {seed}");
+                    let f_min = brute_force_min(&v);
+                    assert!(objective(&v, cold.0, cold.1) <= f_min * (1.0 + 1e-12), "crowded shape {shape} k {k} seed {seed}");
+                    assert_eq!(bits(lad_line(&v, Some(cold.1))), bits(cold), "crowded shape {shape} k {k} seed {seed}: warm");
+                }
+            }
+        }
+    }
+
+    /// The learned window only decides how many passes a pencil takes: a window of 1e−18 of the slope scale (every
+    /// gallop pass grows it eightfold), one of 1.0 (the first pass holds nearly every slope) and the default give the
+    /// same bits, and every descent ends on a vertex that passed the test (the step cap is never reached).
+    #[test]
+    fn lad_line_does_not_depend_on_the_learned_window() {
+        let mut stacks: Vec<Vec<f64>> = Vec::new();
+        let mut rng = Rng(0x71DE_0000);
+        for shape in 0..5u64 {
+            for k in [9usize, 30, 61, 208, 1000] {
+                stacks.push(stack(&mut rng, k, shape));
+            }
+        }
+        for shape in 0..PATHOLOGICAL_SHAPES {
+            for k in [30usize, 60, 200] {
+                stacks.push(pathological_stack(&mut rng, k, shape));
+            }
+        }
+        for (n, v) in stacks.iter().enumerate() {
+            WINDOW_REL.with(|c| c.set(1.0 / 4096.0));
+            let base = lad_line(v, None);
+            assert!(descent_passed(), "stack {n}: the descent did not end on an optimal vertex");
+            for rel in [1e-18, 1e-12, 1.0] {
+                for warm in [None, Some(base.1), Some(0.3 * base.1 - 2.0)] {
+                    WINDOW_REL.with(|c| c.set(rel));
+                    let got = lad_line(v, warm);
+                    assert!(descent_passed(), "stack {n} window {rel} warm {warm:?}: not an optimal vertex");
+                    assert_eq!(bits(got), bits(base), "stack {n} (k {}) window {rel} warm {warm:?}", v.len());
+                }
+            }
+        }
+    }
+
+    /// The descent ends on a vertex that passes the step-3 test on every stack of the corpus (the production shape at
+    /// the bench's sizes, the five shapes, the crowded shapes), cold and warm: the step cap never decides an answer.
+    #[test]
+    fn lad_descent_ends_on_an_optimal_vertex_on_the_corpus() {
+        let mut rng = Rng(0x0D35_0000);
+        for k in [20usize, 60, 208, 1000] {
+            for _ in 0..40 {
+                let mut v: Vec<f64> = (0..k)
+                    .map(|_| {
+                        let x = if rng.next_f64() < 0.05 { 150.0 + 100.0 * rng.next_f64() } else { 100.0 + 5.0 * rng.gauss() };
+                        f64::from(x as f32)
+                    })
+                    .collect();
+                v.sort_by(f64::total_cmp);
+                let cold = lad_line(&v, None);
+                assert!(descent_passed(), "production k {k}");
+                let warm = lad_line(&v, Some(cold.1 * 1.05));
+                assert!(descent_passed(), "production k {k} warm");
+                assert_eq!(bits(warm), bits(cold));
+            }
+        }
+        for shape in 0..5u64 {
+            for k in 2..=120usize {
+                let v = stack(&mut rng, k, shape);
+                lad_line(&v, None);
+                assert!(descent_passed(), "shape {shape} k {k}");
+            }
+        }
+        for shape in 0..PATHOLOGICAL_SHAPES {
+            for k in 2..=120usize {
+                let v = pathological_stack(&mut rng, k, shape);
+                lad_line(&v, None);
+                assert!(descent_passed(), "crowded shape {shape} k {k}");
+            }
+        }
+    }
+
+    /// The vertex test that weighs two points of `Z` is the one that weighs them all: every pivot of a spread of
+    /// stacks, at the pencil's best slope (an optimal vertex for some pivots, not for others).
+    #[test]
+    fn vertex_test_matches_the_scan_over_every_point() {
+        let mut rng = Rng(0x7E57_0000);
+        let mut on_line = Vec::new();
+        let mut optimal = 0;
+        for shape in 0..5u64 {
+            for k in [2usize, 3, 4, 5, 8, 13, 24, 40] {
+                for _ in 0..4 {
+                    for v in [stack(&mut rng, k, shape), pathological_stack(&mut rng, k, shape % PATHOLOGICAL_SHAPES)] {
+                        for p in 0..k {
+                            let (slopes, b) = pencil_at(&v, p);
+                            let fast = vertex_test(&slopes, p, b, &mut on_line);
+                            // The scan, from the same sums.
+                            let (mut a0, mut a1) = (0i64, 0i64);
+                            let mut z = Vec::new();
+                            for (i, &s) in slopes.iter().enumerate() {
+                                if i == p {
+                                    z.push(i as u32);
+                                    continue;
+                                }
+                                let sg = (i as i64 - p as i64).signum() * ((s > b) as i64 - (s < b) as i64);
+                                a0 += sg;
+                                a1 += sg * i as i64;
+                                if s == b {
+                                    z.push(i as u32);
+                                }
+                            }
+                            let slow = vertex_scan(&z, a0, a1, p);
+                            assert_eq!(fast, slow, "shape {shape} k {k} pivot {p}: {v:?}");
+                            optimal += (fast.worst >= 0) as usize;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(optimal > 100, "only {optimal} optimal vertices in the sample");
+    }
+
+    /// Seconds per call of `f`, the best of five rounds of `reps` calls.
+    fn time_per_call(reps: usize, mut f: impl FnMut()) -> f64 {
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            best = best.min(t.elapsed().as_secs_f64() / reps as f64);
+        }
+        best
+    }
+
+    /// Timing of the line and its pencil steps per call (no routine to compare with: the 0.2 routine it replaced is gone,
+    /// its numbers are in the CHANGELOG and the release notes). Run with
+    /// `cargo test --release --lib bench_lad_line -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run with --release --ignored"]
+    fn bench_lad_line() {
+        eprintln!("| stack | k | start | seconds per call | pencil steps per call |");
+        let mut rng = Rng(0x51A7_0000);
+        for shape in 0..=PATHOLOGICAL_SHAPES {
+            for k in [20usize, 30, 60, 200, 1000] {
+                let count = (100_000 / k).clamp(64, 2048);
+                let stacks: Vec<Vec<f64>> = (0..count)
+                    .map(|_| {
+                        if shape == PATHOLOGICAL_SHAPES {
+                            let mut v: Vec<f64> = (0..k)
+                                .map(|_| {
+                                    let x = if rng.next_f64() < 0.05 { 150.0 + 100.0 * rng.next_f64() } else { 100.0 + 5.0 * rng.gauss() };
+                                    f64::from(x as f32)
+                                })
+                                .collect();
+                            v.sort_by(f64::total_cmp);
+                            v
+                        } else {
+                            pathological_stack(&mut rng, k, shape)
+                        }
+                    })
+                    .collect();
+                let cold: Vec<f64> = stacks.iter().map(|v| lad_line(v, None).1).collect();
+                for warm_start in [false, true] {
+                    let seed = |j: usize| warm_start.then(|| cold[j] * if j % 2 == 0 { 1.05 } else { 0.95 });
+                    let run = || {
+                        for (j, v) in stacks.iter().enumerate() {
+                            std::hint::black_box(lad_line(v, seed(j)));
+                        }
+                    };
+                    let _ = super::super::take_rejection_counters();
+                    run();
+                    let steps = super::super::take_rejection_counters().1 as f64 / count as f64;
+                    let t = time_per_call(1 + (0.1 / time_per_call(1, run)) as usize, run) / count as f64;
+                    let name = if shape == PATHOLOGICAL_SHAPES { "production" } else { PATHOLOGICAL_NAMES[shape as usize] };
+                    eprintln!("| {name} | {k} | {} | {t:.3e} | {steps:.2} |", if warm_start { "warm" } else { "cold" });
+                }
+            }
         }
     }
 }

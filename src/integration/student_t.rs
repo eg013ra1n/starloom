@@ -109,7 +109,7 @@ pub fn erfinv(x: f64) -> f64 {
 
 /// `1/B(½, ν/2) = Γ((ν+1)/2) / (√π·Γ(ν/2))` for an integer `ν ≥ 1`.
 ///
-/// Up to `ν = 64` the exact recurrence `r_{ν+2} = r_ν·(ν+1)/ν` from `r_1 = 1/π`, `r_2 = 1/2` (at most 32 roundings).
+/// Up to `ν = 64` the exact recurrence `r_{ν+2} = r_ν·(ν+1)/ν` from `r_1 = 1/π`, `r_2 = 1/2` (a division and a multiplication per step, so up to 63 roundings, at ν = 63 with the rounded `1/π`).
 /// Above it, with `z = ν/2 > 32`, the difference of the Stirling series of `ln Γ(z + h)` at `h = ½` and `h = 0` (DLMF
 /// §5.11, `B_k(½) = (2^{1−k} − 1)·B_k`): `√(z/π)·exp(−1/(8z) + 1/(192z³) − 1/(640z⁵) + 17/(14336z⁷) − 31/(18432z⁹))`,
 /// truncation below 2e−19.
@@ -482,6 +482,34 @@ mod tests {
         for &x in &[-0.9, -0.5, 0.1, 0.3, 0.683, 0.9] {
             let y = erfinv(x);
             assert!(((1.0 - erfc(y)) - x).abs() < 1e-5, "x = {x}");
+        }
+    }
+
+    /// Timing of the cold fill of the λ vector, `k = ⌊0.3·n⌋` and α = 0.05 (the 0.2 routine it replaced is gone; its
+    /// numbers are in the CHANGELOG). Run with `cargo test --release --lib bench_esd_cold_fill -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run with --release --ignored"]
+    fn bench_esd_cold_fill() {
+        eprintln!("| n | k | seconds per fill |");
+        for n in [20usize, 208, 2000, 20000] {
+            let k = n * 3 / 10;
+            let fill = || {
+                clear_esd_memo();
+                std::hint::black_box(with_esd_lambdas(n, 0.05, k, |l| l[k - 1]));
+            };
+            let t = std::time::Instant::now();
+            fill();
+            let reps = ((0.1 / t.elapsed().as_secs_f64().max(1e-9)) as usize).clamp(1, 100_000);
+            let best = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        fill();
+                    }
+                    t.elapsed().as_secs_f64() / reps as f64
+                })
+                .fold(f64::INFINITY, f64::min);
+            eprintln!("| {n} | {k} | {best:.3e} |");
         }
     }
 }

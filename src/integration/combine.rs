@@ -26,10 +26,10 @@ use simd::Kernel;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-#[cfg(test)]
-mod bench_previous;
 mod lad;
 mod simd;
+#[cfg(test)]
+mod test_stacks;
 
 /// A stack element the rejection routines can order and read: the plain
 /// sample for master builds, a `(value, frame index)` pair for the
@@ -928,12 +928,11 @@ fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
     sort_asc(values);
     let mut kept = n;
     // Warm start (ruling R-M4a-16, finding 1b): after iteration 1 the
-    // survivor set has barely moved, so its converged slope is a much
-    // better bracket seed for the NEXT iteration than walking out from the
-    // least-squares slope again every time — the bracket collapses to a
-    // handful of evaluations instead of a fresh widening/bisection search.
-    // `None` on the first iteration seeds from the least-squares slope, as
-    // before.
+    // survivor set has barely moved, so its converged slope is where the
+    // next line's search should start (the pencil looks for its weighted
+    // median around it) instead of at the least-squares slope again.
+    // `None` on the first iteration starts from the least-squares slope.
+    // Speed only: the line is the same bits from any start.
     let mut warm_start_b: Option<f64> = None;
     LINEAR_FIT_VALUE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
