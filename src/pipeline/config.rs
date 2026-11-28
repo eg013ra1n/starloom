@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(cfg, AlgorithmConfig::default());
 
         // A TOML file over a preset: the file's sections replace the preset's, the others stay.
-        let toml_path = dir.path().join("my config.toml");
+        let toml_path = dir.path().join("my_config.toml");
         std::fs::write(
             &toml_path,
             "version = 3\n\n[grouping]\nkey = 1\n\n[integration]\nminWeight = 0.1\n\n[drizzle]\nenabled = true\nscale = 3\n",
