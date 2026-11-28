@@ -20,11 +20,32 @@ The `cli` feature builds a program, `starloom`, that calibrates, measures, regis
 
 ### Install
 
+Prebuilt binaries are on the [GitHub release page](https://github.com/eg013ra1n/starloom/releases) of each version: one archive per target, `starloom-<version>-<target>`, and a `.sha256` file beside it.
+
+| Target | Archive | Needs |
+| ---- | ---- | ---- |
+| `aarch64-apple-darwin` (Apple silicon) | `.tar.gz` | macOS 11 or newer |
+| `x86_64-unknown-linux-gnu` | `.tar.gz` | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and newer) |
+| `x86_64-pc-windows-msvc` | `.zip` | Windows 10 or newer |
+
+Each archive holds the `starloom` binary, `LICENSE`, `README.md` and `CHANGELOG.md`. Check the download against its checksum, unpack it and put `starloom` on your `PATH`:
+
 ```
-cargo install --git https://github.com/eg013ra1n/starloom --features cli --locked
+shasum -a 256 -c starloom-0.3.0-aarch64-apple-darwin.tar.gz.sha256    # macOS; `sha256sum -c` on Linux
+tar -xzf starloom-0.3.0-aarch64-apple-darwin.tar.gz
 ```
 
-There are no prebuilt binaries yet. Build with the release profile (`lto = "thin"`, `codegen-units = 4`, set in `Cargo.toml`): it is Athenaeum's release profile, and equality with Athenaeum is claimed for that profile only. `starloom --version` and `starloom <command> --help` describe everything below in full.
+On Windows, `certutil -hashfile starloom-0.3.0-x86_64-pc-windows-msvc.zip SHA256` prints the hash to compare with the `.sha256` file, and the archive unpacks with Explorer or `tar -xf`.
+
+The macOS binary is not signed, so macOS marks it as downloaded from the internet and refuses to start it. Clear the mark once:
+
+```
+xattr -d com.apple.quarantine ./starloom
+```
+
+To build it yourself, `cargo install starloom --features cli --locked` installs it from crates.io. The binaries and that install are built with the release profile (`lto = "thin"`, `codegen-units = 4`, set in `Cargo.toml`) and the default target CPU: it is Athenaeum's release profile, and equality with Athenaeum is claimed for that profile only. `starloom --version` and `starloom <command> --help` describe everything below in full.
+
+As a library, `starloom = "0.3"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.3", default-features = false, features = ["engine"] }`, with the features of the table above.
 
 ### Commands
 

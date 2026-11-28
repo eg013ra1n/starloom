@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-28
+
+Prebuilt `starloom` binaries and crates.io publication. No stage output moves: every stage version stays and every golden
+row is unchanged (the aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits 1.10.0).
+
+### Added
+
+- **Prebuilt binaries.** Each release carries `starloom-<version>-<target>.tar.gz` (`.zip` on Windows) for
+  `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04: glibc 2.35 or newer) and
+  `x86_64-pc-windows-msvc`, each with a `.sha256` file. The README says how to check one and, on macOS, how to clear the
+  quarantine mark of the unsigned binary.
+- **crates.io.** The release workflow publishes the crate (`cargo install starloom --features cli --locked`), and CI
+  runs `cargo publish --dry-run --locked` on every push. The package leaves out the agent docs, the CI files and the
+  toolchain pin.
+- The README says which of the command's files Athenaeum's scanner skips (the intermediates) and which it catalogs (the
+  masters).
+
 ### Changed
 
 - **solvemyastro comes from crates.io** (`0.4.1`, its base layer only) in place of a git revision, so every dependency
@@ -26,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into a working folder that did not exist yet used to make `starloom-work/` (in the current folder, without `-w`) with a
   log, a history row and an empty `.tmp`. It now makes nothing and says the refusal on stderr only. A folder that exists,
   or a command that wrote something, keeps its log and history row as before.
+
+### Tests
+
+- Every test names its files and folders with letters, digits, `_` and `-` only.
+- A `cli_e2e` test fails when a refused or read-only command leaves `starloom-work/` behind; a Windows-only one retypes
+  the frames at each stage in another case.
 
 ## [0.2.0] — 2026-11-25
 
