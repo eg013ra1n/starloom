@@ -19,6 +19,7 @@ aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits
 
 ### Added
 
+- **`stack --rejection <method>`** takes every method by name with the parameters Athenaeum seeds when that method is picked: `percentileClip` 0.2/0.1, `sigmaClip` 4/3, `winsorizedSigma` 4/3, `linearFitClip` 5/3.5, `minMax` 1/1, `esd` 0.3/0.05/1.5, `rcr` 0.5 (`auto` and `none` as before; a JSON object still sets every parameter). Until now only `auto` and `none` worked by name. `RejectionChoice::seeded` gives the same choices to a library caller.
 - **Prebuilt binaries.** Each release carries `starloom-<version>-<target>.tar.gz` (`.zip` on Windows) for
   `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04: glibc 2.35 or newer) and
   `x86_64-pc-windows-msvc` (its C runtime linked in: no Visual C++ runtime to install), each with a `.sha256` file. The

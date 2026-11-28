@@ -59,7 +59,7 @@ As a library, `starloom = "0.3"` takes the default layers (`stack` and `ts`); na
 | `measure [FRAMES]` | measures the stars of calibrated frames and weighs them (`--gain`, `--psf`, `--stars`) | `measure/measure.json`, `measure.csv`, `measure/fits/*.athf` |
 | `register [FRAMES]` | registers every frame onto one reference (`--reference <file>\|auto`, `--write-registered`), then reweighs | `register/transforms.json`, `register/weights.json` |
 | `normalize [FRAMES]` | builds the local normalization of every frame, when the config asks for it | `ln/normalize.json`, `ln/*.athln` |
-| `stack [FRAMES]` | integrates the frames with rejection, weights and local normalization (`--rejection`, `--weights`, `--drizzle`, `--format`, `-o`) | `stack/master.fits`, rejection maps, drizzle, `stack/weights.json` |
+| `stack [FRAMES]` | integrates the frames with rejection, weights and local normalization (`--rejection METHOD|JSON`: a method by name takes its default parameters, `--rejection linearFitClip` is 5/3.5; `--weights`, `--drizzle`, `--format`, `-o`) | `stack/master.fits`, rejection maps, drizzle, `stack/weights.json` |
 | `run [LIGHTS]` | every stage in one go: calibrate, measure, register, normalize, stack | all of the above |
 | `config show` | prints the effective config (preset, file, `--set`) as JSON | stdout only |
 

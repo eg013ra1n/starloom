@@ -404,6 +404,25 @@ pub enum RejectionChoice {
 }
 
 impl RejectionChoice {
+    /// The choice a method name stands for, with the parameters Athenaeum seeds when that method is picked (the
+    /// numbers the Auto rule itself uses for the method's own size bucket, and the documented defaults of min/max,
+    /// ESD and RCR). `name` is the wire name (`auto`, `none`, `percentileClip`, `sigmaClip`, `winsorizedSigma`,
+    /// `linearFitClip`, `minMax`, `esd`, `rcr`); any other name is `None`.
+    pub fn seeded(name: &str) -> Option<RejectionChoice> {
+        Some(match name {
+            "auto" => RejectionChoice::Auto,
+            "none" => RejectionChoice::None,
+            "percentileClip" => RejectionChoice::PercentileClip { low: 0.2, high: 0.1 },
+            "sigmaClip" => RejectionChoice::SigmaClip { sigma_low: 4.0, sigma_high: 3.0 },
+            "winsorizedSigma" => RejectionChoice::WinsorizedSigma { sigma_low: 4.0, sigma_high: 3.0 },
+            "linearFitClip" => RejectionChoice::LinearFitClip { sigma_low: 5.0, sigma_high: 3.5 },
+            "minMax" => RejectionChoice::MinMax { low: 1, high: 1 },
+            "esd" => RejectionChoice::Esd { outliers_fraction: 0.3, alpha: 0.05, low_relaxation: 1.5 },
+            "rcr" => RejectionChoice::Rcr { limit: 0.5 },
+            _ => return None,
+        })
+    }
+
     /// `n < 8` → percentile 0.2/0.1; `8 ≤ n < 20` → Winsorized 4.0/3.0;
     /// `n ≥ 20` → linear fit 5.0/3.5 (spec §6.3's Auto rule). Every other
     /// choice passes its parameters through unchanged.
