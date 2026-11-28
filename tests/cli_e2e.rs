@@ -450,7 +450,9 @@ fn every_command_writes_a_jsonl_log_a_history_row_and_a_summary_line() {
 #[test]
 fn a_refused_command_leaves_its_log_and_a_history_row_with_code_2() {
     let tmp = tempfile::tempdir().unwrap();
+    // The folder exists: a refusal into a folder that is not there leaves nothing (the test below).
     let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
     let out = in_work(&work, &["measure", "--set", "measurement.noSuchKey=1"]);
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("noSuchKey"), "{}", stderr(&out));
@@ -494,6 +496,7 @@ fn facts_json_prints_one_object_per_file() {
 fn a_refusal_exits_with_code_2_and_names_the_file() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
     let missing = tmp.path().join("missing_frame.fits");
     let out = in_work(&work, &["measure".as_ref(), missing.as_os_str()]);
     assert_eq!(code(&out), 2);
@@ -505,6 +508,58 @@ fn a_refusal_exits_with_code_2_and_names_the_file() {
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("notes.txt"), "{}", stderr(&out));
     assert_eq!(history(&work).iter().filter(|h| h["exitCode"] == 2).count(), 2);
+}
+
+/// Runs `starloom` with `args` in the current folder `cwd`, as a user in a shell would, with no `-w`.
+fn in_cwd<S: AsRef<std::ffi::OsStr>>(cwd: &Path, args: &[S]) -> Output {
+    Command::new(BIN).current_dir(cwd).args(args).args(["--threads", "2"]).output().expect("the binary runs")
+}
+
+/// The default working folder is made by a command that writes, never by one that is refused before it writes or that
+/// only prints (it used to appear in the crate root after a refused command run there).
+#[test]
+fn no_default_work_folder_appears_unless_a_stage_wrote_into_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let missing = cwd.join("missing_frame.fits");
+    let refused: [Vec<&std::ffi::OsStr>; 8] = [
+        vec!["measure".as_ref()],
+        vec!["stack".as_ref()],
+        vec!["calibrate".as_ref(), missing.as_os_str()],
+        vec!["run".as_ref(), missing.as_os_str()],
+        vec!["master".as_ref(), "dark".as_ref(), missing.as_os_str()],
+        vec!["register".as_ref(), missing.as_os_str()],
+        vec!["normalize".as_ref()],
+        vec!["--set".as_ref(), "no.such.key=1".as_ref(), "measure".as_ref()],
+    ];
+    for args in &refused {
+        let out = in_cwd(&cwd, args);
+        assert_eq!(code(&out), 2, "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("refused"), "{args:?}: {}", stderr(&out));
+        assert!(!stderr(&out).contains("log "), "no log is named when none was made: {}", stderr(&out));
+        assert!(!cwd.join("starloom-work").exists(), "{args:?} left starloom-work behind");
+    }
+    // A named working folder that is not there is not made by a refusal either.
+    let named = cwd.join("named_work");
+    assert_eq!(code(&in_work(&named, &["measure"])), 2);
+    assert!(!named.exists());
+    // The read-only commands and the help never make one.
+    let frames = calibrated_frames(&tmp.path().join("cal"), 1);
+    for args in [vec!["--help".as_ref()], vec!["config".as_ref(), "show".as_ref()], vec!["facts".as_ref(), frames[0].as_os_str()]] {
+        ok(&in_cwd(&cwd, &args));
+        assert!(!cwd.join("starloom-work").exists(), "{args:?} left starloom-work behind");
+    }
+    // A command that wrote does make it, with its log and history row; a refusal after that goes to the log.
+    let frames = calibrated_frames(&tmp.path().join("cal3"), 3);
+    let mut measure_args: Vec<std::ffi::OsString> = vec!["measure".into()];
+    measure_args.extend(frames.iter().map(|f| f.clone().into_os_string()));
+    ok(&in_cwd(&cwd, &measure_args));
+    let work = cwd.join("starloom-work");
+    assert_eq!(log_files(&work).len(), 1);
+    assert_eq!(code(&in_cwd(&cwd, &["stack"])), 2);
+    assert_eq!(log_files(&work).len(), 2);
+    assert_eq!(history(&work).len(), 2);
 }
 
 #[test]

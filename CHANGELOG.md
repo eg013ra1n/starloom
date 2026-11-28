@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A refused command no longer leaves a working folder behind.** A command refused (exit 2) before it wrote anything
+  into a working folder that did not exist yet used to make `starloom-work/` (in the current folder, without `-w`) with a
+  log, a history row and an empty `.tmp`. It now makes nothing and says the refusal on stderr only. A folder that exists,
+  or a command that wrote something, keeps its log and history row as before.
+
 ## [0.2.0] — 2026-11-25
 
 starloom is now a program as well as a library. The new `starloom` command calibrates, measures, registers, normalizes

@@ -235,6 +235,11 @@ fn logged(cli: &Cli, args: &[OsString]) -> i32 {
 }
 
 /// [`logged`] with the stage to run given: the log, the stage (its panic caught), the summary line and the history row.
+///
+/// A working folder that does not exist yet is made only by the stage's own writes. The log lines are held in memory
+/// until the stage is done: a command refused (exit 2) before it wrote anything leaves no folder, no log and no history
+/// row, and its refusal is on stderr alone. When the folder existed, or the command did not end in a refusal, or a
+/// stage wrote something into the folder, the lines go to `logs/<stamp>-<command>.jsonl` as before.
 fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String) -> Result<Outcome, Fail>) -> i32 {
     let name = cli.command.name();
     let started = Utc::now();
@@ -246,58 +251,115 @@ fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String
             return 1;
         }
     };
-    let (file, log_file) = match std::fs::create_dir_all(&work)
-        .with_context(|| format!("cannot create the working folder {}", work.display()))
-        .and_then(|()| log::open_log(&work, name, started))
-    {
-        Ok(opened) => opened,
-        Err(e) => {
-            stderr_line(&format!("starloom {name}: error: {e:#}"));
-            return 1;
+    let sink = log::LogSink::new();
+    log::init(cli.verbose(), Some(sink.clone()));
+    let mut log_file: Option<PathBuf> = None;
+    if work.is_dir() {
+        match open_log_into(&sink, &work, name, started) {
+            Ok(path) => log_file = Some(path),
+            Err(e) => {
+                stderr_line(&format!("starloom {name}: error: {e:#}"));
+                return 1;
+            }
         }
-    };
-    log::init(cli.verbose(), Some(file));
+    }
     tracing::info!(command = name, version = env!("CARGO_PKG_VERSION"), "command started");
 
     let mut hash = String::new();
     let result = guarded(|| run(&work, &mut hash));
     let elapsed = elapsed_text(clock.elapsed());
-    let (mut code, summary) = match &result {
-        Ok(o) => (
-            0,
-            format!(
-                "starloom {name}: {} frames ({} excluded) in {elapsed}; wrote {}; log {}",
-                o.frames,
-                o.excluded,
-                o.product.as_ref().map_or_else(|| "nothing".to_string(), |p| p.display().to_string()),
-                log_file.display()
-            ),
+    let mut code = match &result {
+        Ok(_) => 0,
+        Err(f) => f.code(),
+    };
+    if log_file.is_none() {
+        if code == 2 && leaves_nothing(&work) {
+            sink.discard();
+            remove_unused_work(&work);
+        } else {
+            match open_log_into(&sink, &work, name, started) {
+                Ok(path) => log_file = Some(path),
+                Err(e) => {
+                    stderr_line(&format!("starloom {name}: error: {e:#}"));
+                    return 1;
+                }
+            }
+        }
+    }
+    let logged_to = log_file.as_ref().map_or_else(String::new, |f| format!("; log {}", f.display()));
+    let summary = match &result {
+        Ok(o) => format!(
+            "starloom {name}: {} frames ({} excluded) in {elapsed}; wrote {}{logged_to}",
+            o.frames,
+            o.excluded,
+            o.product.as_ref().map_or_else(|| "nothing".to_string(), |p| p.display().to_string()),
         ),
         Err(f) => {
             error_line(f.error());
-            (f.code(), format!("starloom {name}: {} in {elapsed}; log {}", f.verb(), log_file.display()))
+            format!("starloom {name}: {} in {elapsed}{logged_to}", f.verb())
         }
     };
     tracing::info!(command = name, exit_code = code, summary = %summary, "command finished");
     stderr_line(&summary);
-    let row = HistoryRow {
-        command: name.to_string(),
-        args: args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect(),
-        started,
-        finished: Utc::now(),
-        exit_code: code,
-        starloom_version: env!("CARGO_PKG_VERSION").to_string(),
-        config_hash: hash,
-        log_file,
-        summary,
-    };
-    if let Err(e) = append_history(&work, row) {
-        stderr_line(&format!("error: cannot record the command in the history of {}: {e:#}", work.display()));
-        if code == 0 {
-            code = 1;
+    if let Some(log_file) = log_file {
+        let row = HistoryRow {
+            command: name.to_string(),
+            args: args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect(),
+            started,
+            finished: Utc::now(),
+            exit_code: code,
+            starloom_version: env!("CARGO_PKG_VERSION").to_string(),
+            config_hash: hash,
+            log_file,
+            summary,
+        };
+        if let Err(e) = append_history(&work, row) {
+            stderr_line(&format!("error: cannot record the command in the history of {}: {e:#}", work.display()));
+            if code == 0 {
+                code = 1;
+            }
         }
     }
     code
+}
+
+/// Makes the working folder when it is missing, opens the command's log file in it and sends the held lines there.
+fn open_log_into(sink: &log::LogSink, work: &Path, name: &str, started: chrono::DateTime<Utc>) -> Result<PathBuf> {
+    std::fs::create_dir_all(work).with_context(|| format!("cannot create the working folder {}", work.display()))?;
+    let (file, path) = log::open_log(work, name, started)?;
+    sink.flush_into(file).with_context(|| format!("cannot write the log file {}", path.display()))?;
+    Ok(path)
+}
+
+/// Whether the working folder holds nothing a stage made: it is missing, or empty, or holds only an empty `.tmp`.
+fn leaves_nothing(work: &Path) -> bool {
+    let entries = match std::fs::read_dir(work) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let is_empty_tmp = entry.file_name() == crate::pipeline::formats::TMP_DIR
+            && std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.next().is_none());
+        if !is_empty_tmp {
+            return false;
+        }
+    }
+    true
+}
+
+/// Removes a working folder that [`leaves_nothing`]: the empty `.tmp` the command began with, then the folder. A folder
+/// that cannot be removed is told on stderr and left.
+fn remove_unused_work(work: &Path) {
+    let tmp = work.join(crate::pipeline::formats::TMP_DIR);
+    for dir in [tmp.as_path(), work] {
+        if let Err(e) = std::fs::remove_dir(dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warning_line(&format!("cannot remove the unused folder {}: {e}", dir.display()));
+                return;
+            }
+        }
+    }
 }
 
 /// `12.3s`, or `2m05s` from a minute on.
