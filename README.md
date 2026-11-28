@@ -28,7 +28,7 @@ Prebuilt binaries are on the [GitHub release page](https://github.com/eg013ra1n/
 | ---- | ---- | ---- |
 | `aarch64-apple-darwin` (Apple silicon) | `.tar.gz` | macOS 11 or newer |
 | `x86_64-unknown-linux-gnu` | `.tar.gz` | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and newer) |
-| `x86_64-pc-windows-msvc` | `.zip` | Windows 10 or newer; no runtime to install (the C runtime is linked into the binary) |
+| `x86_64-pc-windows-msvc` | `.zip` | Windows 10 or newer; no runtime to install (the Visual C++ runtime is linked into the binary; the Universal CRT is part of Windows) |
 
 Each archive holds the `starloom` binary, `LICENSE`, `README.md` and `CHANGELOG.md`. Check the download against its checksum, unpack it and put `starloom` on your `PATH`:
 
@@ -153,7 +153,7 @@ starloom stack --drizzle -w work
 
 ## Repository
 
-- **CI** (`.github/workflows/ci.yml`): Linux runs `cargo test --locked` for every layer (none, `engine`, `stack`, `ts`, `cli`, which holds `pipeline`, and the default `stack` + `ts`), prints the stage golden rows of its platform and installs the binary and starts it; macOS and Windows run `cargo test --locked --features cli` and print their rows; Windows builds with the static C runtime (`+crt-static`), as the release binary is built, so CI tests the binary that ships. `Cargo.lock` is committed, and the stage goldens are valid for the rustafits it locks.
+- **CI** (`.github/workflows/ci.yml`): Linux runs `cargo test --locked` for every layer (none, `engine`, `stack`, `ts`, `cli`, which holds `pipeline`, and the default `stack` + `ts`), prints the stage golden rows of its platform and installs the binary and starts it; macOS and Windows run `cargo test --locked --features cli` and print their rows; Windows builds with the release binary's runtime (the Visual C++ runtime linked in, the Universal CRT from the system), so CI tests the binary that ships. `Cargo.lock` is committed, and the stage goldens are valid for the rustafits it locks.
 - **Releases** come from `main` only: `CHANGELOG.md` gets a section covering every commit since the last tag, `Cargo.toml` the version, and the tag `vX.Y.Z` must equal it. The release workflow checks that and takes the notes from the changelog.
 - **crates.io:** every dependency resolves from crates.io (rustafits and solvemyastro by version), so the crate publishes: the release workflow runs `cargo publish --locked`, and the CI job `publish-dry-run` runs `cargo publish --dry-run --locked` on every push.
 - **Athenaeum** builds starloom in its own workspace and patches rustafits and solvemyastro back to its own submodules, so it builds one copy of each.

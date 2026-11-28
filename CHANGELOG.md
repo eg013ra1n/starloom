@@ -22,7 +22,7 @@ aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits
 - **`stack --rejection <method>`** takes every method by name with the parameters Athenaeum seeds when that method is picked: `percentileClip` 0.2/0.1, `sigmaClip` 4/3, `winsorizedSigma` 4/3, `linearFitClip` 5/3.5, `minMax` 1/1, `esd` 0.3/0.05/1.5, `rcr` 0.5 (`auto` and `none` as before; a JSON object still sets every parameter). Until now only `auto` and `none` worked by name. `RejectionChoice::seeded` gives the same choices to a library caller.
 - **Prebuilt binaries.** Each release carries `starloom-<version>-<target>.tar.gz` (`.zip` on Windows) for
   `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` (built on Ubuntu 22.04: glibc 2.35 or newer) and
-  `x86_64-pc-windows-msvc` (its C runtime linked in: no Visual C++ runtime to install), each with a `.sha256` file. The
+  `x86_64-pc-windows-msvc` (the Visual C++ runtime linked in, the Universal CRT from Windows itself: nothing to install, and the same floating-point results as a plain build), each with a `.sha256` file. The
   README says how to check one and, on macOS, how to clear the quarantine mark of the unsigned binary.
 - **crates.io.** The release workflow publishes the crate (`cargo install starloom --features cli --locked`), and CI
   runs `cargo publish --dry-run --locked` on every push. The package leaves out the agent docs, the CI files and the

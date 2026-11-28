@@ -89,8 +89,9 @@ jobs:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz, binary: starloom, rustflags: "" }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, binary: starloom, rustflags: "" }
-          # The Windows binary links the C runtime statically: the user installs no Visual C++ redistributable.
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, binary: starloom.exe, rustflags: "-C target-feature=+crt-static" }
+          # The Windows binary links the Visual C++ runtime in and takes the Universal CRT (part of Windows 10 and newer) from
+          # the system, so the user installs no redistributable and the math functions round as Athenaeum's build does (ci.yml).
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, binary: starloom.exe, rustflags: "-C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib" }
     defaults:
       run:
         shell: bash

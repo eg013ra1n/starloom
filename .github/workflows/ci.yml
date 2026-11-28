@@ -51,8 +51,12 @@ jobs:
   # The cli layer (with the pipeline) on the other two platforms. A platform without golden rows checks determinism only
   # (tests/stage_goldens.rs), and the second step prints the rows it would record.
   #
-  # Windows builds and tests with the static C runtime (`+crt-static`), as the release binary is built (release.yml), so
-  # this CI tests the binary starloom ships. Athenaeum's own Windows runner keeps testing the dynamic runtime.
+  # Windows builds and tests as the release binary is built (release.yml), so this CI tests the binary starloom ships:
+  # the "hybrid" C runtime, the Visual C++ runtime linked in (`+crt-static`) and the Universal CRT (part of Windows 10
+  # and newer) still taken from the system (`/NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib`). The math functions
+  # (exp, pow, log) live in the Universal CRT, so the binary rounds as a plain dynamic build does: a fully static CRT
+  # moved the measure, pass-1 and SNR-gain rows on this platform (run 46185787088). Athenaeum's own Windows runner tests
+  # the dynamic runtime against the same rows.
   platforms:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -61,7 +65,7 @@ jobs:
       matrix:
         include:
           - { os: macos-latest, rustflags: "" }
-          - { os: windows-latest, rustflags: "-C target-feature=+crt-static" }
+          - { os: windows-latest, rustflags: "-C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib" }
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
