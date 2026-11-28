@@ -11,25 +11,36 @@ permissions:
 env:
   GH_REPO: ${{ github.repository }}
 
+# Order: tag check -> draft release -> binaries (every leg) -> upload -> crates.io -> publish the release. The release is a
+# draft until crates.io has the version, so nobody sees notes and binaries of a version that then fails to publish. A
+# re-run of the workflow after the release was published leaves it published.
 jobs:
   create-release:
     runs-on: ubuntu-latest
-    # The one job that creates or edits a release.
+    # The one job that creates or edits a release; the build jobs never hold a token that can write.
     permissions:
       contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The whole history, to ask whether the tag's commit is on main.
+          fetch-depth: 0
+          persist-credentials: false
 
-      # The tag must name the version in Cargo.toml.
-      - name: Check the tag against Cargo.toml
+      # The tag must name the version in Cargo.toml, and its commit must be on main: releases come from main only.
+      - name: Check the tag against Cargo.toml and main
         id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
           crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           if [ "$version" != "$crate" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the commit of tag $GITHUB_REF_NAME is not on main; releases come from main only"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -49,8 +60,9 @@ jobs:
             exit 1
           fi
 
-      # A re-run of the workflow edits the release it made the first time.
-      - name: Create the release
+      # A new release is a draft. A re-run edits the release it made the first time and keeps its state: still a draft,
+      # or already published.
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -58,33 +70,38 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release edit "$GITHUB_REF_NAME" --title "starloom $VERSION" --notes-file notes.md
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "starloom $VERSION" --notes-file notes.md
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "starloom $VERSION" --notes-file notes.md
           fi
 
   # The `starloom` command as a user would run it: one archive and one checksum per target, built with the release profile
   # of Cargo.toml (lto = "thin", codegen-units = 4) and the default target CPU. The Linux build runs on the oldest Ubuntu
   # image GitHub still offers (22.04, glibc 2.35), so the binary runs on every distribution with that glibc or newer.
+  # These jobs read the repository and hold no write token: they hand their archives to `upload-assets` as artifacts.
   build-binaries:
     name: Binary (${{ matrix.target }})
     needs: create-release
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz, binary: starloom }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, binary: starloom }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, binary: starloom.exe }
+          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz, binary: starloom, rustflags: "" }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz, binary: starloom, rustflags: "" }
+          # The Windows binary links the C runtime statically: the user installs no Visual C++ redistributable.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip, binary: starloom.exe, rustflags: "-C target-feature=+crt-static" }
     defaults:
       run:
         shell: bash
     env:
       # The macOS binary runs on the oldest macOS Rust supports for Apple silicon, not only on the runner's own release.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.create-release.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       # rustup reads rust-toolchain.toml and installs what it pins on the first call that needs it. Each runner's own
       # host target is the target of its row.
@@ -94,15 +111,25 @@ jobs:
           rustc --version
           test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
 
+      # RUSTFLAGS is set for the row that has flags, and for no other.
       - name: Build
-        run: cargo build --release --locked --features cli --bin starloom
+        env:
+          ROW_RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          if [ -n "$ROW_RUSTFLAGS" ]; then export RUSTFLAGS="$ROW_RUSTFLAGS"; fi
+          cargo build --release --locked --features cli --bin starloom
 
+      # The built binary must be the version of the tag.
       - name: Version of the built binary
-        run: ./target/release/${{ matrix.binary }} --version
+        run: |
+          out=$(./target/release/${{ matrix.binary }} --version)
+          echo "$out"
+          case "$out" in
+            *"$VERSION"*) ;;
+            *) echo "::error::the built binary says '$out', not $VERSION"; exit 1 ;;
+          esac
 
       - name: Archive
-        env:
-          VERSION: ${{ needs.create-release.outputs.version }}
         run: |
           name="starloom-$VERSION-${{ matrix.target }}"
           mkdir -p "dist/$name"
@@ -120,23 +147,53 @@ jobs:
           fi
           cat "$name.${{ matrix.archive }}.sha256"
 
-      # `--clobber` so a re-run of the workflow replaces the assets it uploaded the first time.
-      - name: Upload to the release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            dist/*.${{ matrix.archive }}
+            dist/*.${{ matrix.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  # The one job that attaches the binaries to the release. It uploads the assets the release does not have yet and
+  # never replaces one (no `--clobber`): a user may have downloaded and checked an asset already, and a re-run builds the
+  # archive again, which need not be byte for byte the same.
+  upload-assets:
+    needs: [create-release, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+
+      - name: Upload what the release does not have
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.create-release.outputs.version }}
         run: |
-          name="starloom-$VERSION-${{ matrix.target }}"
-          gh release upload "$GITHUB_REF_NAME" \
-            "dist/$name.${{ matrix.archive }}" "dist/$name.${{ matrix.archive }}.sha256" --clobber
+          ls -l dist
+          have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          for file in dist/*; do
+            if printf '%s\n' "$have" | grep -Fxq "$(basename "$file")"; then
+              echo "$(basename "$file") is on the release already; left as it is"
+            else
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+          done
 
   publish-crates-io:
-    needs: [create-release, build-binaries]
+    needs: [create-release, upload-assets]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       # rustup reads rust-toolchain.toml and installs what it pins on the first call that needs it.
       - name: Resolve the pinned Rust toolchain
@@ -156,3 +213,15 @@ jobs:
           else
             cargo publish --locked
           fi
+
+  # The last step: the draft becomes the release. On a re-run of a release that is published already this changes nothing.
+  publish-release:
+    needs: publish-crates-io
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

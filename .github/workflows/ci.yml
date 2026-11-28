@@ -48,15 +48,22 @@ jobs:
           cargo install --path . --features cli --locked --root "$RUNNER_TEMP/sl"
           "$RUNNER_TEMP/sl/bin/starloom" --version
 
-  # The default layers and the cli layer (with the pipeline) on the other two platforms. A platform without golden rows
-  # checks determinism only (tests/stage_goldens.rs), and the second step prints the rows it would record.
+  # The cli layer (with the pipeline) on the other two platforms. A platform without golden rows checks determinism only
+  # (tests/stage_goldens.rs), and the second step prints the rows it would record.
+  #
+  # Windows builds and tests with the static C runtime (`+crt-static`), as the release binary is built (release.yml), so
+  # this CI tests the binary starloom ships. Athenaeum's own Windows runner keeps testing the dynamic runtime.
   platforms:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - { os: macos-latest, rustflags: "" }
+          - { os: windows-latest, rustflags: "-C target-feature=+crt-static" }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v5
       - name: Resolve the pinned Rust toolchain
