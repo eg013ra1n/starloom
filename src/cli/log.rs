@@ -63,8 +63,9 @@ pub fn open_log(work_dir: &Path, command: &str, started: DateTime<Utc>) -> Resul
     bail!("cannot find a free log file name in {}", dir.display())
 }
 
-/// Where the file layer's lines go: held in memory until the command knows it keeps a working folder, then into the log
-/// file, or dropped when the command leaves no folder behind. A clone shares the one destination.
+/// Where the file layer's lines go: held in memory only until the command is past its refusals (it has read its inputs
+/// and its first stage starts: [`crate::cli`]), then into the log file and streamed there line by line, or dropped when
+/// the command leaves no folder behind. A clone shares the one destination.
 #[derive(Clone)]
 pub struct LogSink(Arc<Mutex<SinkState>>);
 
@@ -120,6 +121,19 @@ impl Write for LogSink {
         }
     }
 
+    /// One event is one `write_all` of the file layer: the lock is held for all of it, so the lines of two threads
+    /// never interleave, even when the file takes a line in more than one `write`.
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match &mut *self.lock() {
+            SinkState::Dropped => Ok(()),
+            SinkState::Held(held) => {
+                held.extend_from_slice(buf);
+                Ok(())
+            }
+            SinkState::File(f) => f.write_all(buf),
+        }
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut *self.lock() {
             SinkState::File(f) => f.flush(),
@@ -138,18 +152,21 @@ pub fn init(verbose: u8, sink: Option<LogSink>) {
         .with_target(false)
         .without_time()
         .with_filter(EnvFilter::new(stderr_filter(verbose)));
-    let json = sink.map(|sink| {
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_writer(move || sink.clone())
-            .with_filter(
-                Targets::new()
-                    .with_target("starloom", LevelFilter::DEBUG)
-                    .with_target("astroimage", LevelFilter::DEBUG)
-                    .with_target("solvemyastro", LevelFilter::DEBUG),
-            )
-    });
+    let json = sink.map(file_layer);
     let _ = tracing_subscriber::registry().with(stderr).with(json).try_init();
+}
+
+/// The JSON layer into `sink`: `debug` for the targets `starloom`, `astroimage` and `solvemyastro`.
+pub(crate) fn file_layer<S>(sink: LogSink) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tracing_subscriber::fmt::layer().json().with_writer(move || sink.clone()).with_filter(
+        Targets::new()
+            .with_target("starloom", LevelFilter::DEBUG)
+            .with_target("astroimage", LevelFilter::DEBUG)
+            .with_target("solvemyastro", LevelFilter::DEBUG),
+    )
 }
 
 #[cfg(test)]
@@ -203,6 +220,60 @@ mod tests {
         let (file, path) = open_log(dir.path(), "measure", Utc::now()).unwrap();
         dropped.flush_into(file).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "a dropped sink holds nothing to flush");
+    }
+
+    /// A subscriber that only writes the file layer into `sink`, for a test that must not depend on the process's one.
+    fn local_subscriber(sink: &LogSink) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::registry().with(file_layer(sink.clone()))
+    }
+
+    #[test]
+    fn once_a_file_takes_the_sink_every_event_is_in_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = LogSink::new();
+        let (file, path) = open_log(dir.path(), "stack", Utc::now()).unwrap();
+        tracing::subscriber::with_default(local_subscriber(&sink), || {
+            tracing::info!(target: "starloom::test", "held line");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "before the file is given the line is held");
+            sink.flush_into(file).unwrap();
+            let after_flush = std::fs::read_to_string(&path).unwrap();
+            assert!(after_flush.contains("held line"), "{after_flush}");
+            tracing::info!(target: "starloom::test", "streamed line");
+            // The command is still running: nothing was flushed or closed, and the line is in the file.
+            let streaming = std::fs::read_to_string(&path).unwrap();
+            assert!(streaming.contains("held line") && streaming.contains("streamed line"), "{streaming}");
+        });
+    }
+
+    #[test]
+    fn lines_from_several_threads_never_interleave() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = LogSink::new();
+        let (file, path) = open_log(dir.path(), "stack", Utc::now()).unwrap();
+        sink.flush_into(file).unwrap();
+        let dispatch = tracing::Dispatch::new(local_subscriber(&sink));
+        let (threads, per_thread) = (8usize, 200usize);
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let dispatch = dispatch.clone();
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        let pad = "x".repeat(2000);
+                        for i in 0..per_thread {
+                            tracing::info!(target: "starloom::test", thread = t, n = i, pad = %pad, "many threads");
+                        }
+                    });
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut count = 0;
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("not one JSON event: {e}: {line:.200}"));
+            assert_eq!(v["fields"]["message"], "many threads");
+            count += 1;
+        }
+        assert_eq!(count, threads * per_thread);
     }
 
     #[test]

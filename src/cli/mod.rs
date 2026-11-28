@@ -6,7 +6,9 @@
 //! # What a command does
 //!
 //! Every command except `facts` and `config show` (which only read, and make no work folder, log or history row):
-//! 1. makes the working folder and opens `<work>/logs/<stamp>-<command>.jsonl` ([`log`]);
+//! 1. holds its log lines in memory until its inputs are read and its first stage starts, then makes the working folder
+//!    when it is missing and writes them to `<work>/logs/<stamp>-<command>.jsonl` ([`log`]), every later line as it is
+//!    made (a command refused before that leaves no folder);
 //! 2. builds the effective config: preset, `--config` file, the short flags' `--set`s, then the user's `--set`s;
 //! 3. builds the one rayon pool (`--threads`, the only pool starloom builds outside tests) and clears `<work>/.tmp/`;
 //! 4. runs the stage on the frames it was given or, with none, on the previous stage's (P2-R20);
@@ -150,9 +152,16 @@ struct Env {
     cancel: AtomicBool,
     progress: StderrProgress,
     memory: u64,
+    gate: Arc<LogGate>,
 }
 
 impl Env {
+    /// Called by a stage's command once its inputs are read and nothing can refuse it any more, just before the stage
+    /// starts: the log lines held so far go to the log file, and every later one is written as it is made.
+    fn begin_stage(&self) {
+        self.gate.commit();
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             pool: self.pool.clone(),
@@ -231,16 +240,36 @@ fn read_only(cli: &Cli) -> i32 {
 
 /// A command that writes: the log, the stage, the summary line and the history row.
 fn logged(cli: &Cli, args: &[OsString]) -> i32 {
-    logged_with(cli, args, |work, hash| execute(cli, work, hash))
+    logged_with(cli, args, |work, hash, gate| execute(cli, work, hash, gate))
 }
 
 /// [`logged`] with the stage to run given: the log, the stage (its panic caught), the summary line and the history row.
 ///
-/// A working folder that does not exist yet is made only by the stage's own writes. The log lines are held in memory
-/// until the stage is done: a command refused (exit 2) before it wrote anything leaves no folder, no log and no history
-/// row, and its refusal is on stderr alone. When the folder existed, or the command did not end in a refusal, or a
-/// stage wrote something into the folder, the lines go to `logs/<stamp>-<command>.jsonl` as before.
-fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String) -> Result<Outcome, Fail>) -> i32 {
+/// A working folder that does not exist yet is made only by the command's own writes. The log lines are held in memory
+/// until the command is past its refusals (it has read its inputs and its first stage starts: [`Env::begin_stage`]),
+/// then they go to `logs/<stamp>-<command>.jsonl` and every later line is written to it as it is made, so a long run's
+/// log is on disk while it runs. A command refused (exit 2) before that point, with nothing written, leaves no folder,
+/// no log and no history row, and its refusal is on stderr alone. When the folder existed, the log is open from the
+/// start. A log file that cannot be opened after the command ran is told once on stderr; the summary and the history
+/// row (with an empty log file) still follow, and the exit code is the command's own.
+fn logged_with(
+    cli: &Cli,
+    args: &[OsString],
+    run: impl FnOnce(&Path, &mut String, &Arc<LogGate>) -> Result<Outcome, Fail>,
+) -> i32 {
+    let sink = log::LogSink::new();
+    log::init(cli.verbose(), Some(sink.clone()));
+    logged_core(cli, args, sink, run)
+}
+
+/// [`logged_with`] on a subscriber that feeds `sink`, installed by the caller (a test installs its own, scoped to its
+/// thread, because the process keeps only the first one).
+fn logged_core(
+    cli: &Cli,
+    args: &[OsString],
+    sink: log::LogSink,
+    run: impl FnOnce(&Path, &mut String, &Arc<LogGate>) -> Result<Outcome, Fail>,
+) -> i32 {
     let name = cli.command.name();
     let started = Utc::now();
     let clock = Instant::now();
@@ -251,41 +280,31 @@ fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String
             return 1;
         }
     };
-    let sink = log::LogSink::new();
-    log::init(cli.verbose(), Some(sink.clone()));
-    let mut log_file: Option<PathBuf> = None;
+    let gate = Arc::new(LogGate::new(sink, work.clone(), name, started));
     if work.is_dir() {
-        match open_log_into(&sink, &work, name, started) {
-            Ok(path) => log_file = Some(path),
-            Err(e) => {
-                stderr_line(&format!("starloom {name}: error: {e:#}"));
-                return 1;
-            }
+        if let Err(e) = gate.open_at_start() {
+            stderr_line(&format!("starloom {name}: error: {e:#}"));
+            return 1;
         }
     }
     tracing::info!(command = name, version = env!("CARGO_PKG_VERSION"), "command started");
 
     let mut hash = String::new();
-    let result = guarded(|| run(&work, &mut hash));
+    let result = guarded(|| run(&work, &mut hash, &gate));
     let elapsed = elapsed_text(clock.elapsed());
     let mut code = match &result {
         Ok(_) => 0,
         Err(f) => f.code(),
     };
-    if log_file.is_none() {
-        if code == 2 && leaves_nothing(&work) {
-            sink.discard();
-            remove_unused_work(&work);
-        } else {
-            match open_log_into(&sink, &work, name, started) {
-                Ok(path) => log_file = Some(path),
-                Err(e) => {
-                    stderr_line(&format!("starloom {name}: error: {e:#}"));
-                    return 1;
-                }
-            }
-        }
-    }
+    let keeps = if code == 2 && gate.is_held() && leaves_nothing(&work) {
+        gate.discard();
+        remove_unused_work(&work);
+        false
+    } else {
+        gate.commit();
+        true
+    };
+    let log_file = gate.path();
     let logged_to = log_file.as_ref().map_or_else(String::new, |f| format!("; log {}", f.display()));
     let summary = match &result {
         Ok(o) => format!(
@@ -301,7 +320,7 @@ fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String
     };
     tracing::info!(command = name, exit_code = code, summary = %summary, "command finished");
     stderr_line(&summary);
-    if let Some(log_file) = log_file {
+    if keeps {
         let row = HistoryRow {
             command: name.to_string(),
             args: args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect(),
@@ -310,7 +329,7 @@ fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String
             exit_code: code,
             starloom_version: env!("CARGO_PKG_VERSION").to_string(),
             config_hash: hash,
-            log_file,
+            log_file: log_file.unwrap_or_default(),
             summary,
         };
         if let Err(e) = append_history(&work, row) {
@@ -321,6 +340,78 @@ fn logged_with(cli: &Cli, args: &[OsString], run: impl FnOnce(&Path, &mut String
         }
     }
     code
+}
+
+/// The command's log file, from the held lines to the open file.
+struct LogGate {
+    sink: log::LogSink,
+    work: PathBuf,
+    name: String,
+    started: chrono::DateTime<Utc>,
+    state: std::sync::Mutex<GateState>,
+}
+
+enum GateState {
+    /// The lines are in memory; no file yet.
+    Held,
+    /// The lines go to this file as they are made.
+    Open(PathBuf),
+    /// The file could not be opened (told once) or the command leaves no log: the lines are dropped.
+    Closed,
+}
+
+impl LogGate {
+    fn new(sink: log::LogSink, work: PathBuf, name: &str, started: chrono::DateTime<Utc>) -> Self {
+        Self { sink, work, name: name.to_string(), started, state: std::sync::Mutex::new(GateState::Held) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Opens the log of a command whose folder exists, before it runs: a log that cannot be opened is a failure then,
+    /// because the command has not begun.
+    fn open_at_start(&self) -> Result<()> {
+        let path = open_log_into(&self.sink, &self.work, &self.name, self.started)?;
+        *self.state() = GateState::Open(path);
+        Ok(())
+    }
+
+    /// Opens the log when it is still held: the held lines go to the file. A file that cannot be opened is a warning
+    /// (once), the lines are dropped from then on, and the command goes on.
+    fn commit(&self) {
+        let mut state = self.state();
+        if !matches!(*state, GateState::Held) {
+            return;
+        }
+        match open_log_into(&self.sink, &self.work, &self.name, self.started) {
+            Ok(path) => *state = GateState::Open(path),
+            Err(e) => {
+                *state = GateState::Closed;
+                warning_line(&format!("no log of this command is kept: {e:#}"));
+                self.sink.discard();
+            }
+        }
+    }
+
+    /// Whether the lines are still in memory.
+    fn is_held(&self) -> bool {
+        matches!(*self.state(), GateState::Held)
+    }
+
+    /// The command leaves no log: the held lines and the later ones are dropped.
+    fn discard(&self) {
+        *self.state() = GateState::Closed;
+        self.sink.discard();
+    }
+
+    /// The open log file, if there is one.
+    fn path(&self) -> Option<PathBuf> {
+        match &*self.state() {
+            GateState::Open(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Makes the working folder when it is missing, opens the command's log file in it and sends the held lines there.
@@ -413,7 +504,7 @@ fn pool_and_memory(global: &Global) -> Result<(Arc<rayon::ThreadPool>, u64), Fai
 }
 
 /// Runs the stage a writing command names.
-fn execute(cli: &Cli, work: &Path, hash: &mut String) -> Result<Outcome, Fail> {
+fn execute(cli: &Cli, work: &Path, hash: &mut String, gate: &Arc<LogGate>) -> Result<Outcome, Fail> {
     let sugar: Vec<Set> = match &cli.command {
         Command::Calibrate(a) => a.sugar(),
         Command::Measure(a) => a.sugar().refuse()?,
@@ -426,7 +517,7 @@ fn execute(cli: &Cli, work: &Path, hash: &mut String) -> Result<Outcome, Fail> {
     tracing::debug!(config = %serde_json::to_string(&cfg).map_err(anyhow::Error::from).fail()?, "effective config");
     let (pool, memory) = pool_and_memory(&cli.global)?;
     begin_writing(work).fail()?;
-    let env = Env { work: work.to_path_buf(), cfg, pool, cancel: AtomicBool::new(false), progress: StderrProgress::new(), memory };
+    let env = Env { work: work.to_path_buf(), cfg, pool, cancel: AtomicBool::new(false), progress: StderrProgress::new(), memory, gate: gate.clone() };
     match &cli.command {
         Command::Master(a) => cmd_master(&env, a),
         Command::Calibrate(a) => cmd_calibrate(&env, a),
@@ -637,6 +728,7 @@ fn cmd_master(env: &Env, a: &MasterArgs) -> Result<Outcome, Fail> {
         Some(p) => absolute(p)?,
         None => env.work.join("masters").join(format!("{}.fits", kind.name())),
     };
+    env.begin_stage();
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display())).fail()?;
     }
@@ -651,12 +743,14 @@ fn cmd_calibrate(env: &Env, a: &CalibrateArgs) -> Result<Outcome, Fail> {
     let mut opts = env.cfg.calibration.clone();
     opts.keep_mosaic = a.keep_mosaic;
     let dir = calibrated_dir(&env.work);
+    env.begin_stage();
     let report = calibrate(&env.ctx(), &env.cfg, &groups, &opts, &dir, a.format.into()).fail()?;
     Ok(Outcome { frames: report.frames.len(), excluded: lights.saturating_sub(report.frames.len()), product: Some(dir) })
 }
 
 fn cmd_measure(env: &Env, a: &MeasureArgs) -> Result<Outcome, Fail> {
     let frames = frames_for(env, Stage::Measure, &a.frames, None)?;
+    env.begin_stage();
     let report = measure(&env.ctx(), &env.cfg, &frames, a.gain, a.stars).fail()?;
     Ok(Outcome {
         frames: report.frames.len(),
@@ -668,6 +762,7 @@ fn cmd_measure(env: &Env, a: &MeasureArgs) -> Result<Outcome, Fail> {
 fn cmd_register(env: &Env, a: &RegisterArgs) -> Result<Outcome, Fail> {
     let (frames, measured) = frames_and_measure(env, Stage::Register, &a.frames, a.measure.as_deref())?;
     let reference = reference_choice(&a.reference)?;
+    env.begin_stage();
     let report = register(&env.ctx(), &frames, &measured, &reference, &env.cfg, a.write_registered).fail()?;
     Ok(Outcome {
         frames: report.transforms.frames.len(),
@@ -679,6 +774,7 @@ fn cmd_register(env: &Env, a: &RegisterArgs) -> Result<Outcome, Fail> {
 fn cmd_normalize(env: &Env, a: &NormalizeArgs) -> Result<Outcome, Fail> {
     let (frames, measured) = frames_and_measure(env, Stage::Normalize, &a.frames, a.measure.as_deref())?;
     let registered = load_register(env, a.transforms.as_deref())?;
+    env.begin_stage();
     let report = normalize(&env.ctx(), &frames, &measured, &registered, &env.cfg).fail()?;
     if let (NormalizeStatus::NotRequested | NormalizeStatus::Off, Some(note)) = (report.status, &report.note) {
         note_line(note);
@@ -699,6 +795,7 @@ fn cmd_stack(env: &Env, a: &StackArgs) -> Result<Outcome, Fail> {
         Some(p) => absolute(p)?,
         None => stack_dir(&env.work),
     };
+    env.begin_stage();
     std::fs::create_dir_all(&out).with_context(|| format!("cannot create {}", out.display())).fail()?;
     let report = stack(&env.ctx(), &env.cfg, &frames, &measured, &registered, normalized.as_ref(), &out, a.format.into()).fail()?;
     if let Some(note) = &report.reweighed {
@@ -718,6 +815,7 @@ fn cmd_run(env: &Env, a: &RunArgs) -> Result<Outcome, Fail> {
         Some(p) => absolute(p)?,
         None => stack_dir(&env.work),
     };
+    env.begin_stage();
     std::fs::create_dir_all(&out).with_context(|| format!("cannot create {}", out.display())).fail()?;
     let report = run(&env.ctx(), &groups, &env.cfg, &reference, &out, a.format.into()).fail()?;
     if let Some(note) = &report.stack.reweighed {
@@ -749,7 +847,7 @@ mod tests {
         let work = tmp.path().join("work");
         let args: Vec<OsString> = ["starloom", "-w", work.to_str().unwrap(), "measure", "a.fits"].map(OsString::from).to_vec();
         let cli = Cli::try_parse_from(&args).unwrap();
-        let code = logged_with(&cli, &args, |_, _| -> Result<Outcome, Fail> { panic!("boom in a stage") });
+        let code = logged_scoped(&cli, &args, |_, _, _| -> Result<Outcome, Fail> { panic!("boom in a stage") });
         assert_eq!(code, 1);
         let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join("starloom.json")).unwrap()).unwrap();
         let rows = manifest["history"].as_array().unwrap();
@@ -760,5 +858,70 @@ mod tests {
         let log_dir = work.join("logs");
         let log = std::fs::read_to_string(std::fs::read_dir(log_dir).unwrap().next().unwrap().unwrap().path()).unwrap();
         assert!(log.contains("boom in a stage"), "{log}");
+    }
+
+    /// [`logged_core`] under a subscriber of this thread alone, so tests do not compete for the process's one.
+    fn logged_scoped(
+        cli: &Cli,
+        args: &[OsString],
+        run: impl FnOnce(&Path, &mut String, &Arc<LogGate>) -> Result<Outcome, Fail>,
+    ) -> i32 {
+        use tracing_subscriber::layer::SubscriberExt;
+        let sink = log::LogSink::new();
+        let subscriber = tracing_subscriber::registry().with(log::file_layer(sink.clone()));
+        tracing::subscriber::with_default(subscriber, || logged_core(cli, args, sink, run))
+    }
+
+    fn measure_cli(work: &Path) -> (Cli, Vec<OsString>) {
+        let args: Vec<OsString> = ["starloom", "-w", work.to_str().unwrap(), "measure", "a.fits"].map(OsString::from).to_vec();
+        (Cli::try_parse_from(&args).unwrap(), args)
+    }
+
+    fn history_rows(work: &Path) -> Vec<serde_json::Value> {
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(work.join("starloom.json")).unwrap()).unwrap();
+        manifest["history"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_log_file_that_cannot_be_opened_does_not_cost_the_command_its_summary_or_its_history_row() {
+        for committed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let work = tmp.path().join("work");
+            let (cli, args) = measure_cli(&work);
+            let code = logged_scoped(&cli, &args, |work, _, gate| {
+                // The stage makes the working folder, and a file stands where the log folder would be.
+                std::fs::create_dir_all(work).unwrap();
+                std::fs::write(work.join(log::LOGS_DIR), b"not a folder").unwrap();
+                if committed {
+                    gate.commit();
+                }
+                Ok(Outcome { frames: 3, excluded: 0, product: None })
+            });
+            assert_eq!(code, 0, "committed {committed}: the exit code is the command's own");
+            let rows = history_rows(&work);
+            assert_eq!(rows.len(), 1, "committed {committed}");
+            assert_eq!(rows[0]["exitCode"], 0);
+            assert_eq!(rows[0]["logFile"], "", "no log file is named when none could be opened");
+            assert!(rows[0]["summary"].as_str().unwrap().starts_with("starloom measure: 3 frames"), "{}", rows[0]["summary"]);
+        }
+    }
+
+    #[test]
+    fn a_refusal_before_the_stage_leaves_no_folder_and_one_after_it_keeps_its_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let (cli, args) = measure_cli(&work);
+        let code = logged_scoped(&cli, &args, |_, _, _| Err(refusal("no frames to work on")));
+        assert_eq!(code, 2);
+        assert!(!work.exists());
+
+        let code = logged_scoped(&cli, &args, |_, _, gate| {
+            gate.commit();
+            Err(refusal("a stage refused"))
+        });
+        assert_eq!(code, 2);
+        let rows = history_rows(&work);
+        assert_eq!(rows.len(), 1);
+        assert!(Path::new(rows[0]["logFile"].as_str().unwrap()).is_file());
     }
 }

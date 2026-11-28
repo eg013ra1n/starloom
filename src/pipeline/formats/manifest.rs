@@ -94,7 +94,7 @@ pub struct HistoryRow {
     pub starloom_version: String,
     /// The hash of the whole effective config ([`config_hash`]).
     pub config_hash: String,
-    /// The command's log file.
+    /// The command's log file; empty when the file could not be opened.
     pub log_file: PathBuf,
     /// The summary line the command printed.
     pub summary: String,
