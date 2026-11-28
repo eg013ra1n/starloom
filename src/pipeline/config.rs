@@ -232,13 +232,14 @@ mod tests {
     }
 
     /// Task 6's pins (`every_preset_stage_subtree_is_pinned` in Athenaeum's core), copied: calibration, measurement,
-    /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too.
+    /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too (the
+    /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5, which the subtree folds).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "3e6550bbf1c99012", "0a4a72469833a578", "135f0143c278b3e6"),
-            ("FastPreview", "0f3177998fbce0da", "3e6550bbf1c99012", "e8bf9794120c4ab5", "06ab9d4517b16ba5"),
-            ("MaximumQuality", "0f3177998fbce0da", "3e6550bbf1c99012", "dd272ff14698a2da", "eed22cdb5e2a2d25"),
+            ("Default", "0f3177998fbce0da", "3e6550bbf1c99012", "0a4a72469833a578", "384661a9762b9367"),
+            ("FastPreview", "0f3177998fbce0da", "3e6550bbf1c99012", "e8bf9794120c4ab5", "fedefb0a9bcdf90f"),
+            ("MaximumQuality", "0f3177998fbce0da", "3e6550bbf1c99012", "dd272ff14698a2da", "1f60474b65cd8ae2"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

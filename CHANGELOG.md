@@ -10,9 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] — 2026-11-28
 
 Prebuilt `starloom` binaries, crates.io publication, and two rejection kernels rewritten from the published methods with
-exact results. Those two move numbers: `ENGINE_VERSION` and `INTEGRATE_VERSION` rise to 2. Every other stage version stays,
-and every existing golden row keeps its checksum (re-keyed to the new versions); the aarch64-macos rows run on the same
-numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
+exact results. Those two move numbers: `ENGINE_VERSION`, `INTEGRATE_VERSION` and `LN_MODEL_VERSION` (the local-
+normalization reference is combined by the linear-fit clip) rise (2, 2 and 5). Every other stage version stays
+(`MEASURE_STAGE_VERSION` 1, `ALIGN_VERSION` 1, `SNR_GAIN_VERSION` 2, `DRIZZLE_KERNEL_VERSION` 2,
+`PASS1_ARTIFACT_VERSION` 1, `LN_GRID_VERSION` 1, `FITS_ARTIFACT_VERSION` 3, `LIGHT_CAL_VERSION` 1, `PIPELINE_VERSION` 1;
+rustafits' `MEASURE_VERSION` 8), and every existing golden row keeps its checksum (re-keyed to the new versions); the
+aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
 
 ### Added
 
@@ -31,9 +34,9 @@ numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
 ### Changed
 
 - **Exact ESD critical values.** The generalized ESD rejection's critical values are now exact to a few units in the last
-  place (within 4 ulp of 50-digit reference values at every stack size from 3 to 20 000 frames). Before, they were off by
-  about 800 ulp typically and by up to 7.5e−7 (relative) at stacks of 3 or 4 frames with a small `alpha`, where the old
-  search capped the t value. They are also computed 4–20 times faster. A decision changes only for a sample within that
+  place (within 4 ulp of 50-digit reference values at 616 (m, α) points: m = 3 to 50 and 40 sizes up to 20 000
+  frames). Before, they were off by about 800 ulp typically and by up to 7.5e−7 (relative) at stacks of 3 or 4 frames
+  with a small `alpha`, where the old search capped the t value. They are also computed 4–20 times faster. A decision changes only for a sample within that
   difference of the threshold.
 - **The exact line for linear-fit clipping.** The least-absolute-deviation line the linear-fit clip measures residuals
   against is now the exact minimum. Before, it stopped above the minimum on about 93 % of stacks (by up to 5e−4 of the
@@ -44,10 +47,13 @@ numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
   clipping can change slightly.
 - Both are deterministic: the same bits on every run and thread count, and for the line on every platform (the ESD values
   use the system math library, as before).
-- `ENGINE_VERSION` 1 → 2 (calibration masters and master lights combine through both kernels) and `INTEGRATE_VERSION`
-  1 → 2. The rows of the integrate, SNR gain, master bias, master flat and pipeline goldens keep their checksums under
-  the new versions; two new golden stages run the linear-fit and ESD rejections on stacks that put a sample on the
-  rejection boundary, so the next change to either kernel is caught.
+- `ENGINE_VERSION` 1 → 2 (calibration masters and master lights combine through both kernels), `INTEGRATE_VERSION`
+  1 → 2 and `LN_MODEL_VERSION` 4 → 5 (the normalization reference is combined by the linear-fit clip, so its pixels move
+  with the line; the normalization and seeds-calibration stage hashes fold it, so a cached normalization misses once). The rows of the integrate, SNR gain, master bias, master flat and pipeline goldens keep their checksums under
+  the new versions; four new golden stages run the linear-fit and ESD rejections on stacks that sweep one sample
+  across its rejection boundary (a stack whose least-absolute-deviation line is not unique, so the canonical line
+  decides; a 78-frame stack whose critical value is an even-ν, above-64 one), so a later change that moves a
+  rejection decision on those stacks is caught (the unit tests, not these rows, hold the kernels' accuracy).
 - Telemetry renames: `IntegrationOutput::medfit_evals_total` is now `lad_steps_total` (the line's pencil steps, not the
   old search's evaluations), and the `plane integrated` log field `medfit_evals_mean` is now `lad_steps_mean`.
 - **solvemyastro comes from crates.io** (`0.4.1`, its base layer only) in place of a git revision, so every dependency
@@ -85,8 +91,9 @@ numbers with solvemyastro 0.4.1 and rustafits 1.10.0.
 - A `cli_e2e` test fails when a refused or read-only command leaves `starloom-work/` behind; a Windows-only one retypes
   the frames at each stage in another case.
 - The ESD critical values are checked against 616 reference values (`tests/fixtures/esd-lambda-oracle.tsv`) and the closed
-  forms at 3 and 4 frames; the linear-fit line against a brute-force minimum on 1 560 seeded stacks, a table of exact
-  cases, and the same answer from three different starts.
+  forms at 3 and 4 frames; the linear-fit line against a brute-force minimum on 1 560 seeded stacks and on crowded ones
+  (a saturated core, 80 % exact zeros, values quantized by 16), a table of exact cases, the same answer from three
+  different starts and from a learned window of any width, and a descent that always ends on an optimal vertex.
 
 ## [0.2.0] — 2026-11-25
 

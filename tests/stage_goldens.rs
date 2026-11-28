@@ -95,7 +95,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "pass1_artifact", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x312dae5cab562ff8 },
     Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 4), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
+    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
     Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 3)], checksum: 0xb83708e283d73471 },
@@ -106,18 +106,20 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_flat", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
     Golden { stage: "master_linear_fit", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0xb31a98695445be92 },
     Golden { stage: "master_esd", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
+    Golden { stage: "master_linear_fit_ties", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
+    Golden { stage: "master_esd_n78", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     Golden { stage: "light_cal", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
     Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 4), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xfafe9a98e9d255cb },
     Golden { stage: "pass1_artifact", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x69c33d9f0e6fb503 },
     Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 4), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
+    Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     Golden { stage: "integrate", platform: "x86_64-linux", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
     Golden { stage: "snr_gain", platform: "x86_64-linux", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x342c2a8eccd59bdb },
     Golden { stage: "drizzle", platform: "x86_64-linux", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
@@ -126,14 +128,14 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "light_cal", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
     Golden { stage: "cosmetic", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 4), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-windows, GitHub runner windows-2025-vs2026, image 20261116.315.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xc8c964648a697a64 },
     Golden { stage: "pass1_artifact", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x13055e5853f6c832 },
     Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 4), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
+    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
     Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe87910dd854b28d2 },
     Golden { stage: "drizzle", platform: "x86_64-windows", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
@@ -142,7 +144,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "light_cal", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
     Golden { stage: "cosmetic", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 4), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
 ];
 
 /// The live value of a named version constant.
@@ -831,10 +833,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         checksum: digest(&[&f32_bytes(&flat.data), &f64_bytes(&flat.flat_norm.into_iter().collect::<Vec<_>>())]),
     });
 
-    // master_linear_fit / master_esd: the two rejections whose kernels starloom 0.3.0 rewrote (the least-absolute-
-    // deviation line, the ESD critical values). A natural stack almost never puts a sample within a rounding of a
-    // threshold, so each fixture sweeps one sample across its rejection boundary in steps finer than any change a
-    // kernel rewrite makes: a kernel whose numbers move moves the rejected set, and the checksum with it.
+    // master_linear_fit / master_esd (and the two fixtures after them): the two rejections whose kernels starloom 0.3.0
+    // rewrote (the least-absolute-deviation line, the ESD critical values). A natural stack almost never puts a sample
+    // within a rounding of a threshold, so each fixture sweeps one sample across its rejection boundary in steps finer
+    // than the rejections' own spread. What that proves: the rejected set, which a kernel whose numbers cross the
+    // boundary at that resolution moves, and the checksum with it; it does not prove a kernel change smaller than the
+    // sweep's step (the f32 grid of the sample is far coarser than a few ulp of the critical value). The kernels' own
+    // accuracy is the unit tests' (the oracle rows, the brute-force minimum).
     //
     // master_linear_fit: 20 frames 32x32. Nineteen hold one fixed noisy sample set (1000 + 5·N(0,1) DN) on every
     // pixel; the twentieth holds the top sample, swept over the pixels by ±2e−5 around the amplitude where the clip
@@ -896,11 +901,96 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
             write_mono(d, &format!("esd{f}.fits"), 32, 32, &plane)
         })
         .collect();
-    let rejections = [
-        ("master_linear_fit", &lf_paths, Rejection::LinearFitClip { sigma_low: 5.0, sigma_high: 3.5 }),
-        ("master_esd", &esd_paths, Rejection::Esd { outliers_fraction: 0.3, alpha: 1e-6, low_relaxation: 1.5 }),
+    // master_linear_fit_ties: 20 frames 32x32 whose line is NOT unique. Nineteen frames hold the integer samples below
+    // (ADU-like, with ties) on every pixel; with the twentieth far above them the least-absolute-deviation lines are
+    // a polygon (slopes 5/11 .. 1/2), and the crate returns its canonical point: b* the middle of the slopes, a* the
+    // middle of the median interval of y_i − b*·i. A clip against another optimal line (a vertex of the polygon, the
+    // start's choice) puts the boundary about 0.4 DN away: with F the other samples' absolute residual sum about the
+    // line and L its value at the top, the top (above the line) is rejected once r > 3.5·s, s = 2·(F + r)/20, that is
+    // x > L + 7F/13. Here the polygon is found by brute force over the lines through two samples, independently of
+    // the crate, and the twentieth frame holds the boundary of the canonical line swept by 1e−3 DN per pixel across
+    // 1 024 pixels, halfway between two pixels (so 512 pixels reject and 512 keep, which is asserted).
+    let lt_base: [f32; 19] = [
+        996.0, 997.0, 997.0, 997.0, 998.0, 998.0, 998.0, 999.0, 999.0, 999.0, 1000.0, 1000.0, 1001.0, 1001.0, 1003.0, 1004.0, 1004.0,
+        1004.0, 1004.0,
     ];
-    for (stage, paths, rejection) in rejections {
+    let lt_top = {
+        let y: Vec<f64> = lt_base.iter().map(|&v| f64::from(v)).chain([1e5]).collect();
+        let objective = |a: f64, b: f64| y.iter().enumerate().map(|(i, v)| (v - a - b * i as f64).abs()).sum::<f64>();
+        let lines: Vec<(f64, f64, f64)> = (0..20usize)
+            .flat_map(|i| (i + 1..20).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let b = (y[j] - y[i]) / (j - i) as f64;
+                let a = y[i] - b * i as f64;
+                (objective(a, b), a, b)
+            })
+            .collect();
+        let f_min = lines.iter().map(|l| l.0).fold(f64::INFINITY, f64::min);
+        let slopes: Vec<f64> = lines.iter().filter(|l| l.0 <= f_min + 1e-9).map(|l| l.2).collect();
+        let (b_lo, b_hi) = (slopes.iter().copied().fold(f64::INFINITY, f64::min), slopes.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        assert!(b_hi - b_lo > 0.03, "the fixture's minimiser must be a set: slopes {b_lo}..{b_hi}");
+        let b = 0.5 * (b_lo + b_hi);
+        let mut r: Vec<f64> = y.iter().enumerate().map(|(i, v)| v - b * i as f64).collect();
+        r.sort_by(f64::total_cmp);
+        let a = 0.5 * (r[9] + r[10]);
+        let rest: f64 = (0..19).map(|i| (y[i] - a - b * i as f64).abs()).sum();
+        a + 19.0 * b + 7.0 * rest / 13.0
+    };
+    let lt_paths: Vec<PathBuf> = (0..20usize)
+        .map(|f| {
+            let plane: Vec<f32> =
+                (0..32 * 32).map(|j| if f < 19 { lt_base[f] } else { (lt_top + (j as f64 - 511.5) * 1e-3) as f32 }).collect();
+            write_mono(d, &format!("lt{f}.fits"), 32, 32, &plane)
+        })
+        .collect();
+    // master_esd_n78: 78 frames 32x32 at α = 0.05, outliers fraction 0.3 (23 outliers at most). The λ of the first
+    // step is λ(78, 0.05) = 3.2970334113824977 (the oracle row of `tests/fixtures/esd-lambda-oracle.tsv`): ν = 76 is
+    // even (the finite series of 38 positive terms) and above 64 (the Stirling form of the normalizer), and the later
+    // steps' λ(77 .. 56) run through the odd ν and the recurrence form too. Seventy-seven frames hold one fixed noisy
+    // sample set (1000 + 5·N(0,1) DN) on every pixel; the seventy-eighth holds the top sample. The centre is the mean
+    // of sorted ranks 15..55 (the trimmed middle, which the top never enters), so with u = x − μ, S0 the other
+    // samples' sum of squares about μ and s² = (S0 + u²)/77 the top is rejected once u/s ≥ λ, i.e. u ≥ λ·√(S0/(77−λ²)).
+    // The sample is swept over the pixels through 1 024 consecutive f32 values around that boundary (steps of one f32
+    // ulp of the sample), and the rejected count is asserted against the model.
+    const ESD_LAMBDA_78: f64 = 3.297_033_411_382_497_7;
+    let ed_base: Vec<f32> = {
+        let mut rng = SplitMix64(971);
+        let mut v: Vec<f32> = (0..77)
+            .map(|_| {
+                let (u1, u2) = (rng.next_f64().max(1e-12), rng.next_f64());
+                (1000.0 + 5.0 * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+            })
+            .collect();
+        v.sort_by(f32::total_cmp);
+        v
+    };
+    let (ed_top, ed_rejected) = {
+        let mu = ed_base[15..55].iter().map(|&v| f64::from(v)).sum::<f64>() / 40.0;
+        let s0: f64 = ed_base.iter().map(|&v| (f64::from(v) - mu).powi(2)).sum();
+        let x_star = mu + ESD_LAMBDA_78 * (s0 / (77.0 - ESD_LAMBDA_78 * ESD_LAMBDA_78)).sqrt();
+        let low = (mu - f64::from(ed_base[0])) / (1.5 * ((s0 + (x_star - mu).powi(2)) / 77.0).sqrt());
+        assert!(low < ESD_LAMBDA_78 - 0.2, "the low side must not be the extreme one: {low}");
+        let centre = (x_star as f32).to_bits();
+        let grid: Vec<f32> = (0..1024u32).map(|j| f32::from_bits(centre + j - 512)).collect();
+        let margin = grid.iter().map(|&x| (f64::from(x) - x_star).abs()).fold(f64::INFINITY, f64::min);
+        assert!(margin > 1e-7, "a grid point sits on the boundary: {margin:e}");
+        let rejected = grid.iter().filter(|&&x| f64::from(x) > x_star).count();
+        (grid, rejected)
+    };
+    let ed_paths: Vec<PathBuf> = (0..78usize)
+        .map(|f| {
+            let plane: Vec<f32> = (0..32 * 32).map(|j| if f < 77 { ed_base[f] } else { ed_top[j] }).collect();
+            write_mono(d, &format!("ed{f}.fits"), 32, 32, &plane)
+        })
+        .collect();
+    // (stage, frames, rejection, the rejected samples and frames the fixture's own model expects, if it has one)
+    let rejections = [
+        ("master_linear_fit", &lf_paths, Rejection::LinearFitClip { sigma_low: 5.0, sigma_high: 3.5 }, None),
+        ("master_esd", &esd_paths, Rejection::Esd { outliers_fraction: 0.3, alpha: 1e-6, low_relaxation: 1.5 }, None),
+        ("master_linear_fit_ties", &lt_paths, Rejection::LinearFitClip { sigma_low: 5.0, sigma_high: 3.5 }, Some((512, 20))),
+        ("master_esd_n78", &ed_paths, Rejection::Esd { outliers_fraction: 0.3, alpha: 0.05, low_relaxation: 1.5 }, Some((ed_rejected, 78))),
+    ];
+    for (stage, paths, rejection, expected) in rejections {
         let master = pool
             .install(|| {
                 integrate_bias_like(
@@ -917,6 +1007,14 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
                 )
             })
             .unwrap();
+        if let Some((rejected, frames)) = expected {
+            let want = rejected as f64 / (1024.0 * frames as f64);
+            assert!(
+                (master.rejected_fraction - want).abs() < 1e-12,
+                "{stage}: rejected fraction {} against the model's {want}",
+                master.rejected_fraction
+            );
+        }
         rows.push(Computed {
             stage,
             versions: &["ENGINE_VERSION"],
