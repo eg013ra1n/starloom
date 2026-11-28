@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] — 2026-11-28
+## [0.3.0] — 2026-11-29
 
 Prebuilt `starloom` binaries, crates.io publication, and two rejection kernels rewritten from the published methods with
 exact results. Those two move numbers: `ENGINE_VERSION`, `INTEGRATE_VERSION` and `LN_MODEL_VERSION` (the local-
