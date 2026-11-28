@@ -1,30 +1,10 @@
-//! Vector kernels of [`super::medfit_line`]'s `rofunc` (fast-measurement S1):
-//! the element-wise residual build `y − b·i` (with the window counts of 13c
-//! 4d), the residual median's selection, and the residual-sign sum — results
-//! bit-identical to the scalar code, which stays as the oracle and the
+//! The vector selection of [`super::median_unsorted`] (fast-measurement S1): a branch-free three-way partition
+//! ([`select_order_stats`]) whose results are bit-identical to the scalar sort, which stays as the oracle and the
 //! fallback ([`Kernel::Scalar`]).
 //!
-//! Only what cannot change rounding is vectorized:
-//!
-//! - **Element-wise arithmetic.** Each lane evaluates the SAME f64 expression
-//!   as the scalar code, operation by operation (`y − b·i` is one multiply and
-//!   one subtract, `y − (a + b·i)` one multiply, one add, one subtract; never a
-//!   fused multiply-add), so every residual has the scalar residual's bits.
-//!   The rank `i` is an exact f64 integer stepped by an exact add.
-//! - **Comparisons and integer counts.** `r < lo` / `r <= hi` / `r > 0` /
-//!   `r < 0` are the ordered IEEE comparisons in both forms (false on NaN).
-//! - **The sign sum.** The scalar code adds `±i` into an f64 that starts at
-//!   `+0.0`. Every partial sum is an integer of magnitude at most
-//!   `m·(m − 1)/2`, so below 2^53 each add is exact and the total does not
-//!   depend on the order; an exact cancellation in round-to-nearest gives
-//!   `+0.0`, and no operand is ever `−0.0`, so the sum is never `−0.0`. The
-//!   vector form sums the same `±i` as integers and converts once — the same
-//!   value, the same bits. Stacks above [`SIGN_SUM_EXACT_MAX`] (none in
-//!   practice) keep the scalar loop.
-//! - **The selection** ([`select_order_stats`]): a branch-free three-way
-//!   partition (less / equal / greater against a pivot, compressed stores) on
-//!   a NaN-free set. Every floating-point reduction keeps its scalar order;
-//!   the only one left is the even-`m` lower median's max, which is exact.
+//! - **Comparisons and integer counts** are the ordered IEEE comparisons (false on NaN).
+//! - **The selection** runs on a NaN-free set. Every floating-point reduction keeps its scalar order; the only one
+//!   left is the even-`m` lower median's max, which is exact.
 //!
 //! Why the selection returns the full selection's bits. On NaN-free input
 //! the scalar comparator is a total preorder whose only non-trivial
@@ -32,8 +12,7 @@
 //! and a nonzero value has one bit pattern (`±inf` included): ANY correct
 //! selection returns it. A zero order statistic is the exception — which zero
 //! a selection lands on depends on the algorithm — so the caller hands every
-//! zero result back to the scalar selection, exactly as 13c 4d's window
-//! does.
+//! zero result back to the scalar sort.
 //!
 //! The kernel is resolved once per process ([`active`]): NEON on aarch64
 //! (baseline), AVX2 on x86_64 (runtime-detected), else scalar; the environment
@@ -45,11 +24,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// [`Kernel::Scalar`] for the process — the before arm of a timing or an
 /// identity proof on one binary.
 pub(crate) const FORCE_SCALAR_ENV: &str = "STARLOOM_SCALAR_SELECTION";
-
-/// Above this stack size the integer sign sum is not used (the scalar f64 sum
-/// stays exact far beyond it; the guard only keeps the proof's premise, every
-/// partial sum below 2^53, local and obvious).
-pub(crate) const SIGN_SUM_EXACT_MAX: usize = 1 << 24;
 
 /// Proof that this CPU runs the vector kernels: constructed only by
 /// [`VectorToken::detect`], so a [`Kernel::Vector`] can never reach an
@@ -81,13 +55,12 @@ impl VectorToken {
     }
 }
 
-/// Which `rofunc` code [`super::medfit_line`] runs.
+/// Which selection code [`super::median_unsorted`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kernel {
-    /// The scalar code (13c 4d): the oracle and the fallback.
+    /// The scalar code: the oracle and the fallback.
     Scalar,
-    /// NEON (aarch64) or AVX2 (x86_64) element-wise kernels and the
-    /// branch-free selection.
+    /// The branch-free selection, on a CPU with NEON (aarch64) or AVX2 (x86_64).
     Vector(VectorToken),
 }
 
@@ -117,7 +90,7 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<Kernel>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test-only: run the calling thread's `medfit_line` calls on `kernel`
+/// Test-only: run the calling thread's selections on `kernel`
 /// (`None` = the resolved one).
 #[cfg(test)]
 pub(crate) fn force(kernel: Option<Kernel>) {
@@ -156,389 +129,6 @@ fn resolve() -> Kernel {
         );
     }
     kernel
-}
-
-// ── Element-wise kernels ────────────────────────────────────────────────────
-
-/// `out = [y_i − b·i]`, the scalar residual expression per element.
-pub(crate) fn residuals(t: VectorToken, values: &[f64], b: f64, out: &mut Vec<f64>) {
-    let m = values.len();
-    out.clear();
-    out.reserve(m);
-    // SAFETY: `out` holds at least `m` elements of capacity; `arch::residuals`
-    // writes exactly `out[0..m]` and reads `values[0..m]`; `t` proves the CPU
-    // runs the vector instructions.
-    unsafe {
-        arch::residuals(t, values.as_ptr(), m, b, out.as_mut_ptr());
-        out.set_len(m);
-    }
-}
-
-/// [`residuals`] plus the window counts of 13c 4d: `(below, le)` = how many
-/// residuals are `< lo` and `<= hi`.
-pub(crate) fn residuals_counted(
-    t: VectorToken,
-    values: &[f64],
-    b: f64,
-    lo: f64,
-    hi: f64,
-    out: &mut Vec<f64>,
-) -> (usize, usize) {
-    let m = values.len();
-    out.clear();
-    out.reserve(m);
-    // SAFETY: as in `residuals`.
-    unsafe {
-        let counts = arch::residuals_counted(t, values.as_ptr(), m, b, lo, hi, out.as_mut_ptr());
-        out.set_len(m);
-        counts
-    }
-}
-
-/// `Σ_i (+i if y_i − (a + b·i) > 0, −i if < 0)` as the scalar f64 loop
-/// computes it, bit for bit (module doc: exact integer sums).
-pub(crate) fn sign_sum(t: VectorToken, values: &[f64], a: f64, b: f64) -> f64 {
-    let m = values.len();
-    if m > SIGN_SUM_EXACT_MAX {
-        return sign_sum_scalar(values, a, b);
-    }
-    // SAFETY: reads `values[0..m]`; `t` proves the CPU runs the vector instructions.
-    unsafe { arch::sign_sum(t, values.as_ptr(), m, a, b) as f64 }
-}
-
-/// The scalar code's sign sum (13c 4d), verbatim.
-pub(crate) fn sign_sum_scalar(values: &[f64], a: f64, b: f64) -> f64 {
-    let mut sum = 0.0;
-    for (i, &y) in values.iter().enumerate() {
-        let resid = y - (a + b * i as f64);
-        if resid > 0.0 {
-            sum += i as f64;
-        } else if resid < 0.0 {
-            sum -= i as f64;
-        }
-    }
-    sum
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod arch {
-    use super::VectorToken;
-    use std::arch::aarch64::*;
-
-    const LANES0: [f64; 2] = [0.0, 1.0];
-    const LANES1: [f64; 2] = [2.0, 3.0];
-    const RANKS0: [u64; 2] = [0, 1];
-    const RANKS1: [u64; 2] = [2, 3];
-
-    #[inline]
-    pub(super) unsafe fn residuals(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        out: *mut f64,
-    ) {
-        let vb = vdupq_n_f64(b);
-        let four = vdupq_n_f64(4.0);
-        let mut x0 = vld1q_f64(LANES0.as_ptr());
-        let mut x1 = vld1q_f64(LANES1.as_ptr());
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r0 = vsubq_f64(vld1q_f64(y.add(i)), vmulq_f64(vb, x0));
-            let r1 = vsubq_f64(vld1q_f64(y.add(i + 2)), vmulq_f64(vb, x1));
-            vst1q_f64(out.add(i), r0);
-            vst1q_f64(out.add(i + 2), r1);
-            x0 = vaddq_f64(x0, four);
-            x1 = vaddq_f64(x1, four);
-            i += 4;
-        }
-        while i < m {
-            *out.add(i) = *y.add(i) - b * i as f64;
-            i += 1;
-        }
-    }
-
-    #[inline]
-    pub(super) unsafe fn residuals_counted(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        lo: f64,
-        hi: f64,
-        out: *mut f64,
-    ) -> (usize, usize) {
-        let vb = vdupq_n_f64(b);
-        let vlo = vdupq_n_f64(lo);
-        let vhi = vdupq_n_f64(hi);
-        let four = vdupq_n_f64(4.0);
-        let mut x0 = vld1q_f64(LANES0.as_ptr());
-        let mut x1 = vld1q_f64(LANES1.as_ptr());
-        // An all-ones lane is −1: subtracting the mask adds one per hit.
-        let (mut below0, mut below1) = (vdupq_n_u64(0), vdupq_n_u64(0));
-        let (mut le0, mut le1) = (vdupq_n_u64(0), vdupq_n_u64(0));
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r0 = vsubq_f64(vld1q_f64(y.add(i)), vmulq_f64(vb, x0));
-            let r1 = vsubq_f64(vld1q_f64(y.add(i + 2)), vmulq_f64(vb, x1));
-            vst1q_f64(out.add(i), r0);
-            vst1q_f64(out.add(i + 2), r1);
-            below0 = vsubq_u64(below0, vcltq_f64(r0, vlo));
-            below1 = vsubq_u64(below1, vcltq_f64(r1, vlo));
-            le0 = vsubq_u64(le0, vcleq_f64(r0, vhi));
-            le1 = vsubq_u64(le1, vcleq_f64(r1, vhi));
-            x0 = vaddq_f64(x0, four);
-            x1 = vaddq_f64(x1, four);
-            i += 4;
-        }
-        let mut below = vaddvq_u64(vaddq_u64(below0, below1)) as usize;
-        let mut le = vaddvq_u64(vaddq_u64(le0, le1)) as usize;
-        while i < m {
-            let r = *y.add(i) - b * i as f64;
-            *out.add(i) = r;
-            below += (r < lo) as usize;
-            le += (r <= hi) as usize;
-            i += 1;
-        }
-        (below, le)
-    }
-
-    #[inline]
-    pub(super) unsafe fn sign_sum(_t: VectorToken, y: *const f64, m: usize, a: f64, b: f64) -> i64 {
-        let va = vdupq_n_f64(a);
-        let vb = vdupq_n_f64(b);
-        let four = vdupq_n_f64(4.0);
-        let four_u = vdupq_n_u64(4);
-        let mut x0 = vld1q_f64(LANES0.as_ptr());
-        let mut x1 = vld1q_f64(LANES1.as_ptr());
-        let mut k0 = vld1q_u64(RANKS0.as_ptr());
-        let mut k1 = vld1q_u64(RANKS1.as_ptr());
-        let (mut pos0, mut pos1) = (vdupq_n_u64(0), vdupq_n_u64(0));
-        let (mut neg0, mut neg1) = (vdupq_n_u64(0), vdupq_n_u64(0));
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r0 = vsubq_f64(vld1q_f64(y.add(i)), vaddq_f64(va, vmulq_f64(vb, x0)));
-            let r1 = vsubq_f64(vld1q_f64(y.add(i + 2)), vaddq_f64(va, vmulq_f64(vb, x1)));
-            pos0 = vaddq_u64(pos0, vandq_u64(vcgtzq_f64(r0), k0));
-            pos1 = vaddq_u64(pos1, vandq_u64(vcgtzq_f64(r1), k1));
-            neg0 = vaddq_u64(neg0, vandq_u64(vcltzq_f64(r0), k0));
-            neg1 = vaddq_u64(neg1, vandq_u64(vcltzq_f64(r1), k1));
-            x0 = vaddq_f64(x0, four);
-            x1 = vaddq_f64(x1, four);
-            k0 = vaddq_u64(k0, four_u);
-            k1 = vaddq_u64(k1, four_u);
-            i += 4;
-        }
-        let mut sum =
-            vaddvq_u64(vaddq_u64(pos0, pos1)) as i64 - vaddvq_u64(vaddq_u64(neg0, neg1)) as i64;
-        while i < m {
-            let resid = *y.add(i) - (a + b * i as f64);
-            if resid > 0.0 {
-                sum += i as i64;
-            } else if resid < 0.0 {
-                sum -= i as i64;
-            }
-            i += 1;
-        }
-        sum
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod arch {
-    use super::VectorToken;
-    use std::arch::x86_64::*;
-
-    #[inline]
-    pub(super) unsafe fn residuals(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        out: *mut f64,
-    ) {
-        residuals_avx2(y, m, b, out)
-    }
-
-    #[inline]
-    pub(super) unsafe fn residuals_counted(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        lo: f64,
-        hi: f64,
-        out: *mut f64,
-    ) -> (usize, usize) {
-        residuals_counted_avx2(y, m, b, lo, hi, out)
-    }
-
-    #[inline]
-    pub(super) unsafe fn sign_sum(_t: VectorToken, y: *const f64, m: usize, a: f64, b: f64) -> i64 {
-        sign_sum_avx2(y, m, a, b)
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn hsum_epi64(v: __m256i) -> i64 {
-        let mut lanes = [0i64; 4];
-        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, v);
-        lanes[0]
-            .wrapping_add(lanes[1])
-            .wrapping_add(lanes[2])
-            .wrapping_add(lanes[3])
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn residuals_avx2(y: *const f64, m: usize, b: f64, out: *mut f64) {
-        let vb = _mm256_set1_pd(b);
-        let four = _mm256_set1_pd(4.0);
-        let mut x = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), _mm256_mul_pd(vb, x));
-            _mm256_storeu_pd(out.add(i), r);
-            x = _mm256_add_pd(x, four);
-            i += 4;
-        }
-        while i < m {
-            *out.add(i) = *y.add(i) - b * i as f64;
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn residuals_counted_avx2(
-        y: *const f64,
-        m: usize,
-        b: f64,
-        lo: f64,
-        hi: f64,
-        out: *mut f64,
-    ) -> (usize, usize) {
-        let vb = _mm256_set1_pd(b);
-        let vlo = _mm256_set1_pd(lo);
-        let vhi = _mm256_set1_pd(hi);
-        let four = _mm256_set1_pd(4.0);
-        let mut x = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-        // An all-ones lane is −1: subtracting the mask adds one per hit.
-        let mut below = _mm256_setzero_si256();
-        let mut le = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r = _mm256_sub_pd(_mm256_loadu_pd(y.add(i)), _mm256_mul_pd(vb, x));
-            _mm256_storeu_pd(out.add(i), r);
-            below = _mm256_sub_epi64(
-                below,
-                _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(r, vlo)),
-            );
-            le = _mm256_sub_epi64(le, _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LE_OQ>(r, vhi)));
-            x = _mm256_add_pd(x, four);
-            i += 4;
-        }
-        let mut below = hsum_epi64(below) as usize;
-        let mut le = hsum_epi64(le) as usize;
-        while i < m {
-            let r = *y.add(i) - b * i as f64;
-            *out.add(i) = r;
-            below += (r < lo) as usize;
-            le += (r <= hi) as usize;
-            i += 1;
-        }
-        (below, le)
-    }
-
-    #[target_feature(enable = "avx2")]
-    unsafe fn sign_sum_avx2(y: *const f64, m: usize, a: f64, b: f64) -> i64 {
-        let va = _mm256_set1_pd(a);
-        let vb = _mm256_set1_pd(b);
-        let zero = _mm256_setzero_pd();
-        let four = _mm256_set1_pd(4.0);
-        let four_i = _mm256_set1_epi64x(4);
-        let mut x = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-        let mut k = _mm256_setr_epi64x(0, 1, 2, 3);
-        let mut pos = _mm256_setzero_si256();
-        let mut neg = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 4 <= m {
-            let r = _mm256_sub_pd(
-                _mm256_loadu_pd(y.add(i)),
-                _mm256_add_pd(va, _mm256_mul_pd(vb, x)),
-            );
-            let gt = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_GT_OQ>(r, zero));
-            let lt = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(r, zero));
-            pos = _mm256_add_epi64(pos, _mm256_and_si256(gt, k));
-            neg = _mm256_add_epi64(neg, _mm256_and_si256(lt, k));
-            x = _mm256_add_pd(x, four);
-            k = _mm256_add_epi64(k, four_i);
-            i += 4;
-        }
-        let mut sum = hsum_epi64(pos) - hsum_epi64(neg);
-        while i < m {
-            let resid = *y.add(i) - (a + b * i as f64);
-            if resid > 0.0 {
-                sum += i as i64;
-            } else if resid < 0.0 {
-                sum -= i as i64;
-            }
-            i += 1;
-        }
-        sum
-    }
-}
-
-/// No vector unit: a [`VectorToken`] cannot exist, so these are never
-/// reached; they keep the module compiling with the same expressions.
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64"
-)))]
-mod arch {
-    use super::VectorToken;
-
-    pub(super) unsafe fn residuals(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        out: *mut f64,
-    ) {
-        for i in 0..m {
-            *out.add(i) = *y.add(i) - b * i as f64;
-        }
-    }
-
-    pub(super) unsafe fn residuals_counted(
-        _t: VectorToken,
-        y: *const f64,
-        m: usize,
-        b: f64,
-        lo: f64,
-        hi: f64,
-        out: *mut f64,
-    ) -> (usize, usize) {
-        let (mut below, mut le) = (0, 0);
-        for i in 0..m {
-            let r = *y.add(i) - b * i as f64;
-            *out.add(i) = r;
-            below += (r < lo) as usize;
-            le += (r <= hi) as usize;
-        }
-        (below, le)
-    }
-
-    pub(super) unsafe fn sign_sum(_t: VectorToken, y: *const f64, m: usize, a: f64, b: f64) -> i64 {
-        let mut sum = 0i64;
-        for i in 0..m {
-            let resid = *y.add(i) - (a + b * i as f64);
-            if resid > 0.0 {
-                sum += i as i64;
-            } else if resid < 0.0 {
-                sum -= i as i64;
-            }
-        }
-        sum
-    }
 }
 
 // ── Selection ───────────────────────────────────────────────────────────────
@@ -585,7 +175,7 @@ fn partition3(src: &[f64], p: f64, dst: &mut [f64]) -> (usize, usize) {
 /// A pivot drawn from `v`'s own elements (so it lands in the equal class and
 /// every round shrinks the set): the median of the first, middle and last.
 /// (Measured: picking the min / median / max of the three by the target
-/// rank instead costs 1.03–1.10× per `medfit_line` call.)
+/// rank instead costs 1.03–1.10× per call of the line fit this selection first served.)
 #[inline(always)]
 fn pivot(v: &[f64]) -> f64 {
     let n = v.len();

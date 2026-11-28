@@ -609,7 +609,7 @@ pub const SNR_GAIN_VERSION: u32 = 2;
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
 /// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19).
-pub const INTEGRATE_VERSION: u32 = 1;
+pub const INTEGRATE_VERSION: u32 = 2;
 
 /// The `reason` of the gain's and the master figure's warns names "under 20 paired"; the count it names is the module's.
 const _: () = assert!(COMMON_MIN_STARS == 20);
@@ -2208,7 +2208,7 @@ pub fn integrate_group(
         .as_millis() as u64;
         // Perf tier A Task 0 (audit §3.3, item I11): the plane's total
         // pixel-stack count — every combine call, one per output pixel —
-        // is what `rejection_iters_total`/`medfit_evals_total` divide by
+        // is what `rejection_iters_total`/`lad_steps_total` divide by
         // for the means below.
         let plane_pixels = (out.base.width * out.base.height).max(1) as f64;
         debug!(
@@ -2219,7 +2219,7 @@ pub fn integrate_group(
             combine_ms = out.base.combine_duration.as_millis() as u64,
             combine_cpu_ms = out.base.combine_cpu_duration.as_millis() as u64,
             rejection_iters_mean = out.base.rejection_iters_total as f64 / plane_pixels,
-            medfit_evals_mean = out.base.medfit_evals_total as f64 / plane_pixels,
+            lad_steps_mean = out.base.lad_steps_total as f64 / plane_pixels,
             duration_ms = plane_duration_ms,
             "plane integrated"
         );
