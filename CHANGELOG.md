@@ -32,6 +32,8 @@ aarch64-macos rows run on the same numbers with solvemyastro 0.4.1 and rustafits
 - The README names the papers the methods come from, by stage, and says that every algorithm was written from scratch
   from them and from Athenaeum's design documents, with no code taken from another program. `CLAUDE.md` states that rule
   (no copied code, other programs used only to compare results) in place of the old ban on naming other programs.
+- `docs/methods-0.3.0.md` writes up the two rewritten rejection kernels: the methods, the measurements against the 0.2
+  routines, a 92-frame group stacked by both, and the literature searched.
 
 ### Changed
 
