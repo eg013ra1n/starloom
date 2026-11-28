@@ -23,6 +23,8 @@ row is unchanged (the aarch64-macos rows run on the same numbers with solvemyast
   toolchain pin.
 - The README says which of the command's files Athenaeum's scanner skips (the intermediates) and which it catalogs (the
   masters).
+- The README names the papers the methods come from, by stage, and says that every algorithm was written from scratch
+  from them and from Athenaeum's design documents, with no code taken from another program.
 
 ### Changed
 

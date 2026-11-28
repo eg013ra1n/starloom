@@ -14,6 +14,8 @@ Starloom is the astrophotography stacking kernel behind Athenaeum: geometry and 
 
 `default = ["stack", "ts"]`. The crate is standalone: its manifest has no `[workspace]` table. Licence: Apache-2.0.
 
+**Where the methods come from.** Every algorithm in this crate was written from scratch, from the published methods listed under [References](#references) and from derivations written down in Athenaeum's design documents (the [stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md) is the main one). No code was taken or ported from any other program. Other programs were used only to compare results. A few methods have no journal paper (the PSF-signal frame weight, local normalization, the hot-pixel map, the Bayer drizzle); they follow the derivations in that reference, and the References section says which.
+
 ## The `starloom` command
 
 The `cli` feature builds a program, `starloom`, that calibrates, measures, registers, normalizes and stacks FITS and XISF frames from raw files, with no catalog and no application around it. On the same frames, masters and config it writes the same bytes as Athenaeum's own run, stage by stage (checked on two real sets, one mono and one OSC). It is a do-it-yourself tool: each stage is a command, and you decide what to run and what to clean between them.
@@ -155,7 +157,7 @@ starloom stack --drizzle -w work
 - **Releases** come from `main` only: `CHANGELOG.md` gets a section covering every commit since the last tag, `Cargo.toml` the version, and the tag `vX.Y.Z` must equal it. The release workflow checks that and takes the notes from the changelog.
 - **crates.io:** every dependency resolves from crates.io (rustafits and solvemyastro by version), so the crate publishes: the release workflow runs `cargo publish --locked`, and the CI job `publish-dry-run` runs `cargo publish --dry-run --locked` on every push.
 - **Athenaeum** builds starloom in its own workspace and patches rustafits and solvemyastro back to its own submodules, so it builds one copy of each.
-- **Citations.** Comments cite "spec §N", "math reference §N", ruling IDs (`R-…`), plans and tasks, and modules such as `stacking::run`: those are Athenaeum's design documents, its core and its history, where this crate was written. The two most cited: [the extraction spec](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/specs/2026-11-22-starloom-extraction-design.md) and [the stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md).
+- **Citations.** Comments cite "spec §N", "math reference §N", ruling IDs (`R-…`), plans and tasks, and modules such as `stacking::run`: those are Athenaeum's design documents, its core and its history, where this crate was written. The two most cited: [the extraction spec](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/specs/2026-11-22-starloom-extraction-design.md) and [the stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md). The papers behind the methods are under [References](#references).
 
 ## Versions
 
@@ -194,3 +196,81 @@ A change that moves a stage's bytes bumps the stage's version in the same change
 ## Writers
 
 Every writer family that reaches the XISF `CreatorApplication` has plain forms with defaults, which write the default creator `starloom <version>`, and one `_full` form that takes every parameter, the creator string last (`write_image_f32_full`, `write_xisf_f32_full`, `write_xisf_f32_to_full`).
+
+## References
+
+The papers the methods come from, by stage. Each was checked against its publisher's record (DOI) or, for the two without a DOI, the NASA ADS and Caltech library records. Starloom's own code implements the methods under calibration (hot pixels), registration, resampling, normalization, rejection, weighting and drizzle. Star measurement, the debayer and the noise and scale estimators are called from `rustafits`, and the quad hashing from `solvemyastro`; the code of those methods lives in those crates, and the lines say so ("through `rustafits`", "through `solvemyastro`").
+
+### Calibration
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The variable-number-of-gradients debayer of an OSC light (through `rustafits`) | Chang, E., Cheung, S., Pan, D. Y. (1999). Color filter array recovery using a threshold-based variable number of gradients. Proc. SPIE 3650, 36. [doi:10.1117/12.342861](https://doi.org/10.1117/12.342861) |
+
+The hot-pixel map (a threshold of `median + k · 1.4826 · MAD` over a master dark, a colour-aware median replacement) and the master-frame recipes have no paper; they follow the derivation in the math reference.
+
+### Star measurement (through `rustafits`)
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The Moffat star profile that is fitted to every star | Moffat, A. F. J. (1969). A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and Application to Photographic Photometry. Astronomy and Astrophysics 3, 455. [ADS 1969A&A.....3..455M](https://ui.adsabs.harvard.edu/abs/1969A&A.....3..455M) |
+| The damped least-squares step of the profile fit | Levenberg, K. (1944). A method for the solution of certain non-linear problems in least squares. Quarterly of Applied Mathematics 2, 164. [doi:10.1090/qam/10666](https://doi.org/10.1090/qam/10666) |
+| The same method, in the form that is implemented | Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. Journal of the Society for Industrial and Applied Mathematics 11, 431. [doi:10.1137/0111030](https://doi.org/10.1137/0111030) |
+| The frame noise from the multiresolution support (an iterated 3-sigma cut on the wavelet layers) | Starck, J.-L., Murtagh, F. (1998). Automatic Noise Estimation from the Multiresolution Support. Publications of the Astronomical Society of the Pacific 110, 193. [doi:10.1086/316124](https://doi.org/10.1086/316124) |
+
+The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow math reference §1, and the weight reads the frame-common star set described in `src/stacking/common_set.rs`.
+
+### Registration and resampling
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The quad hash of four stars (ratios of their six distances), which seeds the alignment (through `solvemyastro`) | Lang, D., Hogg, D. W., Mierle, K., Blanton, M., Roweis, S. (2010). Astrometry.net: Blind astrometric calibration of arbitrary astronomical images. The Astronomical Journal 139, 1782. [doi:10.1088/0004-6256/139/5/1782](https://doi.org/10.1088/0004-6256/139/5/1782), [arXiv:0910.2233](https://arxiv.org/abs/0910.2233) |
+| The random-sample consensus loop that fits a linear model to star pairs with outliers | Fischler, M. A., Bolles, R. C. (1981). Random sample consensus: a paradigm for model fitting with applications to image analysis and automated cartography. Communications of the ACM 24, 381. [doi:10.1145/358669.358692](https://doi.org/10.1145/358669.358692) |
+| The normalized direct linear transform for the homography (points shifted to their centroid and scaled to mean distance square root of 2) | Hartley, R. I. (1997). In defense of the eight-point algorithm. IEEE Transactions on Pattern Analysis and Machine Intelligence 19, 580. [doi:10.1109/34.601246](https://doi.org/10.1109/34.601246) |
+| The thin-plate spline (radial basis `r² ln r` with an affine part) of the distortion layer and of the local scale model | Bookstein, F. L. (1989). Principal warps: thin-plate splines and the decomposition of deformations. IEEE Transactions on Pattern Analysis and Machine Intelligence 11, 567. [doi:10.1109/34.24792](https://doi.org/10.1109/34.24792) |
+| The polynomial distortion layer, which uses the same terms and convention as the SIP header keywords | Shupe, D. L., Moshir, M., Li, J., Makovoz, D., Narron, R., Hook, R. N. (2005). The SIP Convention for Representing Distortion in FITS Image Headers. Astronomical Data Analysis Software and Systems XIV, ASP Conference Series 347, 491. [Caltech library record](https://authors.library.caltech.edu/records/fqnyw-qdw79) |
+| The 2-D tree that finds the nearest reference star of every star | Bentley, J. L. (1975). Multidimensional binary search trees used for associative searching. Communications of the ACM 18, 509. [doi:10.1145/361002.361007](https://doi.org/10.1145/361002.361007) |
+| The SplitMix64 generator that makes the RANSAC sampling deterministic | Steele, G. L., Lea, D., Flood, C. H. (2014). Fast splittable pseudorandom number generators. Proceedings of the 2014 ACM International Conference on Object Oriented Programming, Systems, Languages, and Applications, 453. [doi:10.1145/2660193.2660195](https://doi.org/10.1145/2660193.2660195) |
+| The cubic convolution kernel of the resampling (`BicubicSpline`, a = -0.5) | Keys, R. (1981). Cubic convolution interpolation for digital image processing. IEEE Transactions on Acoustics, Speech, and Signal Processing 29, 1153. [doi:10.1109/TASSP.1981.1163711](https://doi.org/10.1109/TASSP.1981.1163711) |
+| The two-parameter cubic filter family (`MitchellNetravali`, B = C = 1/3) | Mitchell, D. P., Netravali, A. N. (1988). Reconstruction filters in computer graphics. ACM SIGGRAPH Computer Graphics 22(4), 221. [doi:10.1145/378456.378514](https://doi.org/10.1145/378456.378514) |
+| The Lanczos window (`Lanczos3`, `Lanczos4`) | Duchon, C. E. (1979). Lanczos Filtering in One and Two Dimensions. Journal of Applied Meteorology 18, 1016. [doi:10.1175/1520-0450(1979)018<1016:LFIOAT>2.0.CO;2](https://doi.org/10.1175/1520-0450(1979)018%3C1016:LFIOAT%3E2.0.CO;2) |
+
+The deringing clamps of the cubic and Lanczos kernels, the bicubic B-spline evaluation of the normalization grids and the registration quality gates (inlier ratio, overlap, regularity, RMS) have no paper; they follow math reference §5.
+
+### Normalization
+
+Local normalization (a per-pixel scale and offset on a coarse grid, a robust background model per frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and uses the thin-plate spline and the robust Chauvenet location listed here.
+
+### Rejection
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The generalized extreme studentized deviate rejection | Rosner, B. (1983). Percentage Points for a Generalized ESD Many-Outlier Procedure. Technometrics 25, 165. [doi:10.1080/00401706.1983.10487848](https://doi.org/10.1080/00401706.1983.10487848) |
+| Robust Chauvenet rejection, and the robust location used for the flux ratios of local normalization | Maples, M. P., Reichart, D. E., Konz, N. C., Berger, T. A., Trotter, A. S., Martin, J. R., Dutton, D. A., Paggen, M. L., Joyner, R. E., Salemi, C. P. (2018). Robust Chauvenet Outlier Rejection. The Astrophysical Journal Supplement Series 238, 2. [doi:10.3847/1538-4365/aad23d](https://doi.org/10.3847/1538-4365/aad23d), [arXiv:1807.05276](https://arxiv.org/abs/1807.05276) |
+| Winsorizing (clamping the tails to a cut-off) in the winsorized sigma clip | Huber, P. J. (1981). Robust Statistics. Wiley. [doi:10.1002/0471725250](https://doi.org/10.1002/0471725250) |
+| The inverse error function behind the Chauvenet quantiles | Giles, M. (2012). Approximating the erfinv Function. In: GPU Computing Gems Jade Edition, 109. Elsevier. [doi:10.1016/B978-0-12-385963-1.00010-1](https://doi.org/10.1016/B978-0-12-385963-1.00010-1) |
+| The log-gamma approximation inside the Student's t quantile of the ESD test | Lanczos, C. (1964). A Precision Approximation of the Gamma Function. Journal of the Society for Industrial and Applied Mathematics, Series B: Numerical Analysis 1, 86. [doi:10.1137/0701008](https://doi.org/10.1137/0701008) |
+| The continued fraction for the incomplete beta function in the same quantile | Lentz, W. J. (1976). Generating Bessel functions in Mie scattering calculations using continued fractions. Applied Optics 15, 668. [doi:10.1364/AO.15.000668](https://doi.org/10.1364/AO.15.000668) |
+
+Min/max, percentile, sigma and linear-fit clipping have no paper. They are the usual clipping rules of the stacking literature, and the exact loops (the least-absolute-deviation line of the linear fit, the 1.134 winsorizing correction) are written down in math reference §3.4.
+
+### Integration and weighting
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The biweight midvariance, the default scale estimator of the normalization and the weights (through `rustafits`) | Beers, T. C., Flynn, K., Gebhardt, K. (1990). Measures of location and scale for velocities in clusters of galaxies - A robust approach. The Astronomical Journal 100, 32. [doi:10.1086/115487](https://doi.org/10.1086/115487) |
+| The same estimator in the form that is implemented (sigma-consistent, with the 9 MAD window) | Wilcox, R. R. (2012). Introduction to Robust Estimation and Hypothesis Testing, 3rd ed., section 3.12.1. Academic Press. [doi:10.1016/C2010-0-67044-1](https://doi.org/10.1016/C2010-0-67044-1) |
+
+The weighted average, the output normalization modes and the weight modes (PSF signal weight, PSF SNR, noise, exposure, keyword) have no paper; they follow math reference §3.6, §3.7 and §1.
+
+### Drizzle
+
+| What it gives us | Paper |
+| ---- | ---- |
+| The drizzle equations (`W' = a·w + W`, `I' = (d·a·w·s² + I·W) / W'`), the drop shrink and the square kernel | Fruchter, A. S., Hook, R. N. (2002). Drizzle: A Method for the Linear Reconstruction of Undersampled Images. Publications of the Astronomical Society of the Pacific 114, 144. [doi:10.1086/338393](https://doi.org/10.1086/338393), [arXiv:astro-ph/9808087](https://arxiv.org/abs/astro-ph/9808087) |
+
+The inverse-mapping form (one source pixel at a time, clipped to the output pixels), the circle and Gaussian kernel tables and the Bayer drizzle (a mosaic sample reaches only the plane of its own colour) have no paper; they follow math reference §6.
+
+### Statistics
+
+The median, the median absolute deviation (scaled by 1.4826 to a standard deviation) and the average deviation are textbook estimators and have no citation. The scale estimators of the previous sections are the ones that do.
