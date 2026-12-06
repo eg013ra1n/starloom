@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Registration of a frame with far fewer stars than the reference** (issue #4). The quad seed matched the whole star
+  lists only, and a quad is a star and its three nearest neighbours, so a frame of a bright night that keeps a few
+  hundred registration stars against a reference that keeps 2 000 matched 0–2 quads and failed with "quad seed failed"
+  (on the reporter's set, 174 of 556 lights). When the whole lists give no seed, the seed is now taken once more on the
+  brightest `min(n_subject, n_reference)` stars of each list; pairing, RANSAC, the refit and every gate still run on the
+  whole lists. The issue's two frames register at 0.155 and 0.148 px rms (240 and 89 inliers, coverage 1.00), and the
+  frame's result carries the warning "quad seed taken on the brightest N stars of each list". A frame whose whole lists
+  seed keeps its result bit for bit. `ALIGN_VERSION` rises to 2 (cached registrations are redone once); every golden
+  row keeps its checksum.
+
 ## [0.3.0] — 2026-11-29
 
 Prebuilt `starloom` binaries, crates.io publication, and two rejection kernels rewritten from the published methods with

@@ -93,8 +93,8 @@ const GOLDENS: &[Golden] = &[
     // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion), rows recorded at rustafits 1.9.0 (a8e6b79); `Cargo.lock` now locks rustafits 1.10.0 (`MEASURE_VERSION` 8 unchanged) and the rows hold unchanged.
     Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x15dfd60956642ce3 },
     Golden { stage: "pass1_artifact", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x312dae5cab562ff8 },
-    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
+    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
+    Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
@@ -112,13 +112,13 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xfafe9a98e9d255cb },
     Golden { stage: "pass1_artifact", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x69c33d9f0e6fb503 },
-    Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
+    Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
+    Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     Golden { stage: "integrate", platform: "x86_64-linux", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
     Golden { stage: "snr_gain", platform: "x86_64-linux", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x342c2a8eccd59bdb },
@@ -133,13 +133,13 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-windows, GitHub runner windows-2025-vs2026, image 20261116.315.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xc8c964648a697a64 },
     Golden { stage: "pass1_artifact", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x13055e5853f6c832 },
-    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
+    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
+    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
     Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe87910dd854b28d2 },
@@ -154,7 +154,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
 ];
 
 /// The live value of a named version constant.

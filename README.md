@@ -165,7 +165,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 
 | Constant | Value | Layer | Enters |
 | ---- | ---- | ---- | ---- |
-| `ALIGN_VERSION` (`stacking/register/align.rs`) | 1 | `stack` | the registration stage hash and the two-pass key (hash) |
+| `ALIGN_VERSION` (`stacking/register/align.rs`) | 2 | `stack` | the registration stage hash and the two-pass key (hash) |
 | `LN_MODEL_VERSION` (`stacking/ln/mod.rs`) | 5 | `stack` | the normalization stage hash and the seeds-calibration hash (hash) |
 | `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | the group statistics and the run summary |
 | `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |
@@ -225,6 +225,7 @@ The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the
 | What it gives us | Paper |
 | ---- | ---- |
 | The quad hash of four stars (ratios of their six distances), which seeds the alignment (through `solvemyastro`) | Lang, D., Hogg, D. W., Mierle, K., Blanton, M., Roweis, S. (2010). Astrometry.net: Blind astrometric calibration of arbitrary astronomical images. The Astronomical Journal 139, 1782. [doi:10.1088/0004-6256/139/5/1782](https://doi.org/10.1088/0004-6256/139/5/1782), [arXiv:0910.2233](https://arxiv.org/abs/0910.2233) |
+| The retry of the quad seed on the brightest stars of each list, in equal numbers, when the whole lists give no seed | Valdes, F. G., Campusano, L. E., Velásquez, J. D., Stetson, P. B. (1995). FOCAS Automatic Catalog Matching Algorithms. Publications of the Astronomical Society of the Pacific 107, 1119. [doi:10.1086/133667](https://doi.org/10.1086/133667) |
 | The random-sample consensus loop that fits a linear model to star pairs with outliers | Fischler, M. A., Bolles, R. C. (1981). Random sample consensus: a paradigm for model fitting with applications to image analysis and automated cartography. Communications of the ACM 24, 381. [doi:10.1145/358669.358692](https://doi.org/10.1145/358669.358692) |
 | The normalized direct linear transform for the homography (points shifted to their centroid and scaled to mean distance square root of 2) | Hartley, R. I. (1997). In defense of the eight-point algorithm. IEEE Transactions on Pattern Analysis and Machine Intelligence 19, 580. [doi:10.1109/34.601246](https://doi.org/10.1109/34.601246) |
 | The thin-plate spline (radial basis `r² ln r` with an affine part) of the distortion layer and of the local scale model | Bookstein, F. L. (1989). Principal warps: thin-plate splines and the decomposition of deformations. IEEE Transactions on Pattern Analysis and Machine Intelligence 11, 567. [doi:10.1109/34.24792](https://doi.org/10.1109/34.24792) |

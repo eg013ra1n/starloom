@@ -29,9 +29,12 @@ use crate::geometry::{
 /// no config field moves when the seed or the acceptance gate does. Policy:
 /// one bump per merged plan that changes what `align` returns for the same
 /// star lists, whatever the number of changes in it — the robust quad seed
-/// and the coverage gate share version 1. A bump re-registers every set once
-/// and re-normalizes and re-integrates what reads it.
-pub const ALIGN_VERSION: u32 = 1;
+/// and the coverage gate share version 1; version 2 is the quad seed's retry
+/// on the brightest stars of each list (issue #4), which registers frames
+/// whose whole lists gave no seed and leaves every other frame's bits. A bump
+/// re-registers every set once and re-normalizes and re-integrates what
+/// reads it.
+pub const ALIGN_VERSION: u32 = 2;
 /// Quad-ratio tolerance of the seed matcher (the plate solver's default).
 pub const QUAD_TOLERANCE: f64 = 0.007;
 /// RANSAC and the QA gates need at least this many inliers.
@@ -664,34 +667,121 @@ pub fn robust_quad_seed(
     })
 }
 
+/// A quad seed: the fitted affine as a [`Linear`] and the quad matches behind it.
+#[derive(Debug)]
+struct QuadSeedFound {
+    linear: Linear,
+    /// Quad matches the seed was fitted over (the brightest-star lists' when `brightest` is set).
+    matches: usize,
+    /// `Some((k, whole))` when the whole lists gave no seed and the brightest `k` stars of each list did (issue #4):
+    /// `whole` is the whole lists' quad matches.
+    brightest: Option<(usize, usize)>,
+}
+
+impl QuadSeedFound {
+    /// The warning a seed taken on the brightest stars leaves on the frame's result; `None` for a whole-list seed.
+    fn note(&self) -> Option<String> {
+        self.brightest.map(|(k, whole)| {
+            format!(
+                "quad seed taken on the brightest {k} stars of each list ({} quad matches; {whole} on the whole lists)",
+                self.matches
+            )
+        })
+    }
+}
+
+/// The affine of a quad seed as the [`Linear`] the aligner carries.
+fn affine_linear(a: &Affine) -> Linear {
+    Linear::from_flat(
+        LinearKind::Affine,
+        [a.a1, a.b1, a.c1, a.a2, a.b2, a.c2, 0.0, 0.0, 1.0],
+    )
+}
+
+/// The positions of the `k` brightest stars of `stars` by `flux`, brightest first (ties keep the list's order; a
+/// non-finite flux ranks last). A brightest-first list, which every detector here hands in, gives its own first `k`.
+fn brightest_points(stars: &[Star], k: usize) -> Vec<(f64, f64)> {
+    let key = |s: &Star| {
+        if s.flux.is_finite() {
+            s.flux
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let mut order: Vec<usize> = (0..stars.len()).collect();
+    order.sort_by(|&a, &b| key(&stars[b]).total_cmp(&key(&stars[a])));
+    order
+        .into_iter()
+        .take(k)
+        .map(|i| (stars[i].x, stars[i].y))
+        .collect()
+}
+
 /// Seed subject → reference from quad matching (subject plays "image",
 /// reference plays "catalog"; the fitted affine maps image → catalog).
+///
+/// The whole lists are matched first, and a seed they give is today's, bit
+/// for bit. When they give none, the brightest `k = min(n_subject,
+/// n_reference)` stars of each list are matched once more (issue #4). A quad
+/// is a star and its three nearest neighbours, so the two lists' quads agree
+/// only where the lists have the same density: a frame of a bright night
+/// that keeps a few hundred stars against a reference that keeps 2 000 has
+/// five to ten fainter reference stars between any two of its own, its
+/// stars' nearest neighbours differ between the lists, and 0–2 quads match.
+/// Cut to the same count, both lists hold about the same bright stars at the
+/// same density (both quad sides then also take the same group size). On the
+/// issue's two frames: 2 and 1 matches on the whole lists, 43 and 6 on the
+/// brightest 290 and 126, then registered at 0.155 / 0.148 px rms with 240 /
+/// 89 inliers and coverage 1.00. Smaller cuts, or a reference cut to twice the
+/// subject's count, matched fewer (the probe in this module's tests). Only the
+/// seed is taken on the cut lists: pairing, RANSAC, the refit and every gate
+/// run on the whole lists as before, so a wrong seed fails there. The method:
+/// matching starts from the brightest objects of both lists (Valdes et al.
+/// 1995; the README's References).
 ///
 /// `after_wcs` marks a run that only reached the quad matcher because a
 /// plate-solve seed was tried first and did not survive (M4b): the frame's
 /// stored reason is `AlignError`'s `Display`, so without the flag a
 /// failure here would read as though the WCS seed had never been offered.
+/// A frame both matchings fail reports the whole lists' quad matches.
 fn seed_affine(
+    subject: &[Star],
+    reference: &[Star],
     sub: &[(f64, f64)],
     refp: &[(f64, f64)],
     after_wcs: bool,
-) -> Result<(Linear, usize), AlignError> {
+) -> Result<QuadSeedFound, AlignError> {
     let sub_q = build_quads(sub, sub.len(), group_size_for(sub.len()));
     let ref_q = build_quads(refp, refp.len(), group_size_for(refp.len()));
     let matches = match_quads(&sub_q, &ref_q, QUAD_TOLERANCE);
-    let a = robust_quad_seed(&matches, &sub_q, &ref_q)
-        .ok_or(AlignError::NoSeed {
+    if let Some(seed) = robust_quad_seed(&matches, &sub_q, &ref_q) {
+        return Ok(QuadSeedFound {
+            linear: affine_linear(&seed.affine),
             matches: matches.len(),
-            after_wcs,
-        })?
-        .affine;
-    Ok((
-        Linear::from_flat(
-            LinearKind::Affine,
-            [a.a1, a.b1, a.c1, a.a2, a.b2, a.c2, 0.0, 0.0, 1.0],
-        ),
-        matches.len(),
-    ))
+            brightest: None,
+        });
+    }
+    // Lists of one length are the whole lists again: nothing to retry.
+    let k = sub.len().min(refp.len());
+    if k < sub.len().max(refp.len()) {
+        let group = group_size_for(k);
+        let sub_k = brightest_points(subject, k);
+        let ref_k = brightest_points(reference, k);
+        let sub_kq = build_quads(&sub_k, k, group);
+        let ref_kq = build_quads(&ref_k, k, group);
+        let matches_k = match_quads(&sub_kq, &ref_kq, QUAD_TOLERANCE);
+        if let Some(seed) = robust_quad_seed(&matches_k, &sub_kq, &ref_kq) {
+            return Ok(QuadSeedFound {
+                linear: affine_linear(&seed.affine),
+                matches: matches_k.len(),
+                brightest: Some((k, matches.len())),
+            });
+        }
+    }
+    Err(AlignError::NoSeed {
+        matches: matches.len(),
+        after_wcs,
+    })
 }
 
 /// The coverage index's grid over the overlap (RQ-10 (b)): 4 x 4 cells.
@@ -1608,19 +1698,21 @@ pub(crate) fn align_traced(
                     pairs: n,
                     reason: format!("{n} pairs"),
                 });
-                let (s, m) = seed_affine(&sub_pts, &ref_pts, true)?;
-                (s, m, SeedKind::Quads, Fallback::None)
+                let quad = seed_affine(subject, reference, &sub_pts, &ref_pts, true)?;
+                warnings.extend(quad.note());
+                (quad.linear, quad.matches, SeedKind::Quads, Fallback::None)
             }
         }
     } else {
-        match seed_affine(&sub_pts, &ref_pts, false) {
-            Ok((s, m)) => {
+        match seed_affine(subject, reference, &sub_pts, &ref_pts, false) {
+            Ok(quad) => {
                 let fallback = if hint.is_some() {
                     Fallback::ToWcs
                 } else {
                     Fallback::None
                 };
-                (s, m, SeedKind::Quads, fallback)
+                warnings.extend(quad.note());
+                (quad.linear, quad.matches, SeedKind::Quads, fallback)
             }
             // The quad matcher found nothing to match. With a confirmed
             // hint in hand that is not the end of the frame; without one
@@ -1681,11 +1773,12 @@ pub(crate) fn align_traced(
                     pairs: pairing.pairs.len(),
                     reason,
                 });
-                let (quad, matches) = seed_affine(&sub_pts, &ref_pts, true)?;
-                seed_matches = matches;
+                let quad = seed_affine(subject, reference, &sub_pts, &ref_pts, true)?;
+                warnings.extend(quad.note());
+                seed_matches = quad.matches;
                 seed_kind = SeedKind::Quads;
                 let retry = fit_from_seed(
-                    &quad,
+                    &quad.linear,
                     subject,
                     reference,
                     &sub_pts,
@@ -3888,7 +3981,9 @@ pub(super) mod tests {
         );
         let plain = fit_affine(&matches, &sub_q, &ref_q).expect("the plain fit exists");
 
-        let (seed, n) = seed_affine(&sub_pts, &ref_pts, false).unwrap();
+        let found = seed_affine(&sub, &refs, &sub_pts, &ref_pts, false).unwrap();
+        assert_eq!(found.brightest, None, "the whole lists seed: no retry");
+        let (seed, n) = (found.linear, found.matches);
         assert_eq!(n, matches.len());
         let m = seed.m;
         let got = Affine {
@@ -5404,5 +5499,190 @@ pub(super) mod tests {
             flipped_by_ge >= 1,
             "guard: no scene ended with the other group last at the top consensus"
         );
+    }
+
+    /// Issue #4's star lists (`tests/fixtures/sparse-subject-seed/`): `x, y, flux`, brightest first, on a 6224 x 4168
+    /// sensor. The reference keeps 2 000 registration stars (a 60 s L frame); the two subjects are H-alpha frames of a
+    /// bright night that keep 290 and 126.
+    fn sparse_fixture(text: &str) -> Vec<Star> {
+        text.lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let v: Vec<f64> = l.split(',').map(|c| c.trim().parse().unwrap()).collect();
+                Star {
+                    x: v[0],
+                    y: v[1],
+                    flux: v[2],
+                    sigma: None,
+                }
+            })
+            .collect()
+    }
+
+    const SPARSE_GEO: (usize, usize) = (6224, 4168);
+
+    fn sparse_reference() -> Vec<Star> {
+        sparse_fixture(include_str!(
+            "../../../tests/fixtures/sparse-subject-seed/reference.csv"
+        ))
+    }
+
+    fn sparse_subject(name: &str) -> Vec<Star> {
+        match name {
+            "0100" => sparse_fixture(include_str!(
+                "../../../tests/fixtures/sparse-subject-seed/subject_Ha_2026-10-25_0100.csv"
+            )),
+            "0123" => sparse_fixture(include_str!(
+                "../../../tests/fixtures/sparse-subject-seed/subject_Ha_2026-10-25_0123.csv"
+            )),
+            other => panic!("no fixture {other}"),
+        }
+    }
+
+    /// Issue #4: a subject that keeps 290 / 126 registration stars against a 2 000-star reference matches 2 / 1 quads
+    /// on the whole lists (no seed, the frame was excluded) and registers once the seed is taken on the brightest
+    /// `min(n_subject, n_reference)` stars of each list. 0100 is across a meridian flip from the reference, 0123 is not.
+    #[test]
+    fn a_sparse_subject_seeds_on_the_brightest_stars_of_each_list() {
+        let refs = sparse_reference();
+        let ref_pts: Vec<(f64, f64)> = refs.iter().map(|s| (s.x, s.y)).collect();
+        let cfg = RegistrationConfig::default();
+        // name, whole-list quad matches, retry matches, rotation (deg), translation (px)
+        for (name, whole, k_matches, rotation, translation) in [
+            ("0100", 2, 43, -179.668, (6381.2, 4274.2)),
+            ("0123", 1, 6, 0.013, (55.7, -57.1)),
+        ] {
+            let sub = sparse_subject(name);
+            let sub_pts: Vec<(f64, f64)> = sub.iter().map(|s| (s.x, s.y)).collect();
+            // Guard: the whole lists give no seed (the issue's verdict before the retry).
+            let sub_q = build_quads(&sub_pts, sub_pts.len(), group_size_for(sub_pts.len()));
+            let ref_q = build_quads(&ref_pts, ref_pts.len(), group_size_for(ref_pts.len()));
+            let m = match_quads(&sub_q, &ref_q, QUAD_TOLERANCE);
+            assert_eq!(m.len(), whole, "{name}: whole-list quad matches");
+            assert!(
+                robust_quad_seed(&m, &sub_q, &ref_q).is_none(),
+                "guard: {name}'s whole lists give no seed"
+            );
+
+            let found = seed_affine(&sub, &refs, &sub_pts, &ref_pts, false).expect("the retry seeds");
+            assert_eq!(found.brightest, Some((sub.len(), whole)), "{name}");
+            assert_eq!(found.matches, k_matches, "{name}: retry quad matches");
+
+            let a = align(
+                &sub,
+                &refs,
+                SPARSE_GEO,
+                SPARSE_GEO,
+                &cfg,
+                None,
+                SeedPolicy::QuadFirst,
+                SCALE_RANGE,
+            )
+            .unwrap_or_else(|e| panic!("{name} registers: {e}"));
+            assert_eq!(a.seed, SeedKind::Quads, "{name}");
+            assert_eq!(a.seed_matches, k_matches, "{name}");
+            assert!(a.rms_px < 0.2, "{name}: rms {}", a.rms_px);
+            assert!(a.inliers >= 80, "{name}: inliers {}", a.inliers);
+            assert!(a.coverage >= MIN_COVERAGE, "{name}: coverage {}", a.coverage);
+            assert!((a.rotation_deg - rotation).abs() < 0.01, "{name}: rotation {}", a.rotation_deg);
+            assert!(
+                (a.translation.0 - translation.0).abs() < 0.1
+                    && (a.translation.1 - translation.1).abs() < 0.1,
+                "{name}: translation {:?}",
+                a.translation
+            );
+            let note = format!(
+                "quad seed taken on the brightest {} stars of each list ({k_matches} quad matches; {whole} on the whole lists)",
+                sub.len()
+            );
+            assert!(a.warnings.contains(&note), "{name}: warnings {:?}", a.warnings);
+        }
+    }
+
+    /// The retry is symmetric (the reference may be the sparse list) and takes the brightest stars by flux, whatever
+    /// order the caller hands them in.
+    #[test]
+    fn the_brightest_star_retry_is_symmetric_and_ranks_by_flux() {
+        let refs = sparse_reference();
+        let sub = sparse_subject("0100");
+        // The roles swapped: a 2 000-star subject against a 290-star reference seeds on the brightest 290 of each.
+        let sub_pts: Vec<(f64, f64)> = refs.iter().map(|s| (s.x, s.y)).collect();
+        let ref_pts: Vec<(f64, f64)> = sub.iter().map(|s| (s.x, s.y)).collect();
+        let found = seed_affine(&refs, &sub, &sub_pts, &ref_pts, false).expect("the retry seeds");
+        assert_eq!(found.brightest.map(|b| b.0), Some(sub.len()));
+
+        // The same subject in reverse order: the whole lists are the same quads, the retry the same brightest stars.
+        let mut reversed = refs.clone();
+        reversed.reverse();
+        let rev_pts: Vec<(f64, f64)> = reversed.iter().map(|s| (s.x, s.y)).collect();
+        let again = seed_affine(&reversed, &sub, &rev_pts, &ref_pts, false).expect("the retry seeds");
+        assert_eq!(again.brightest, found.brightest);
+        assert_eq!(again.matches, found.matches);
+        assert_eq!(again.linear.m, found.linear.m);
+    }
+
+    /// Lists of one length are not matched twice: the frame reports the whole lists' verdict.
+    #[test]
+    fn lists_of_one_length_take_no_retry() {
+        let refs = sparse_reference();
+        let sub = sparse_subject("0123");
+        // Only the 126 faintest reference stars: as many as the subject, and none of its stars.
+        let faint: Vec<Star> = refs[refs.len() - sub.len()..].to_vec();
+        let sub_pts: Vec<(f64, f64)> = sub.iter().map(|s| (s.x, s.y)).collect();
+        let faint_pts: Vec<(f64, f64)> = faint.iter().map(|s| (s.x, s.y)).collect();
+        match seed_affine(&sub, &faint, &sub_pts, &faint_pts, true) {
+            Err(AlignError::NoSeed { after_wcs, .. }) => assert!(after_wcs),
+            other => panic!("expected NoSeed, got {other:?}"),
+        }
+    }
+
+    /// The probe behind the retry's design (issue #4): the seed per pair of cut lengths on the fixture, each seed then
+    /// handed to [`align`] as a hint. Equal cuts at `min(n_subject, n_reference)` match the most quads; a reference cut
+    /// to twice the subject's count, or smaller equal cuts, match fewer.
+    #[test]
+    #[ignore = "probe: prints the seed per cut length"]
+    fn probe_sparse_subject_cuts() {
+        let refs = sparse_reference();
+        let rp: Vec<(f64, f64)> = refs.iter().map(|s| (s.x, s.y)).collect();
+        let cfg = RegistrationConfig::default();
+        for name in ["0100", "0123"] {
+            let sub = sparse_subject(name);
+            let sp: Vec<(f64, f64)> = sub.iter().map(|s| (s.x, s.y)).collect();
+            for k in [sub.len(), 250, 200, 150, 100, 75, 50] {
+                let k = k.min(sub.len());
+                for kr in [k, 2 * k, rp.len()] {
+                    let kr = kr.min(rp.len());
+                    let group = group_size_for(k);
+                    let sq = build_quads(&sp[..k], k, group);
+                    let rq = build_quads(&rp[..kr], kr, group);
+                    let m = match_quads(&sq, &rq, QUAD_TOLERANCE);
+                    let seed = robust_quad_seed(&m, &sq, &rq);
+                    let verdict = match &seed {
+                        None => "no seed".to_string(),
+                        Some(seed) => match align(
+                            &sub,
+                            &refs,
+                            SPARSE_GEO,
+                            SPARSE_GEO,
+                            &cfg,
+                            Some(&affine_linear(&seed.affine)),
+                            SeedPolicy::WcsFirst,
+                            SCALE_RANGE,
+                        ) {
+                            Ok(a) => format!(
+                                "rms {:.3} inliers {} coverage {:.2} rotation {:.3}",
+                                a.rms_px, a.inliers, a.coverage, a.rotation_deg
+                            ),
+                            Err(e) => format!("{e}"),
+                        },
+                    };
+                    eprintln!(
+                        "{name} subject {k:4} reference {kr:4} matches {:3} -> {verdict}",
+                        m.len()
+                    );
+                }
+            }
+        }
     }
 }
