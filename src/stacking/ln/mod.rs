@@ -831,7 +831,7 @@ impl<'a> LnReferenceForDetection<'a> {
 /// ONE `warn!` for the whole frame (not one per plane) the first time any
 /// channel needs it, and none at all under
 /// [`LnScaleSeeds::ForcedDetection`], which asks for that path on purpose.
-/// There is no `group_beta` parameter: the reference's
+/// There is no group-β parameter: the reference's
 /// β (ruling C-1) is already baked into
 /// `reference_for_detection`'s own prepared channels by the caller
 /// (`stacking::run`'s `LnReferenceForDetection::build` call), and the

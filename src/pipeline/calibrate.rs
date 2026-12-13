@@ -61,6 +61,7 @@ use crate::pipeline::master::{
 };
 use crate::pipeline::{warn_user, Ctx, FrameKey, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
+use crate::stacking::run_helpers::keeps_mosaic_for_measure;
 
 /// What one calibrated frame came from and what was done to it.
 #[derive(Debug, Clone)]
@@ -765,12 +766,12 @@ fn remove_parts(parts: impl IntoIterator<Item = PathBuf>) {
 /// input position, across the calibrated lights of all groups), and its `sources` hold each raw light's facts, keyed by
 /// the product.
 ///
-/// With `opts.keep_mosaic`, an OSC light that is debayered also leaves its calibrated, hot-pixel-corrected CFA mosaic
-/// beside it as `c_<name>.fits` (the mono spelling of the same name, always plain FITS, the mosaic's cards, no
-/// `SLM_CDBM`), as Athenaeum's `execute_generation` does for a Bayer drizzle; the mosaic is no product of the entry.
-/// Without `keep_mosaic`, a `c_<name>.fits` an earlier calibrate left beside a debayered frame this call wrote is
-/// removed once the stage is committed: the Bayer drizzle ties a mosaic to its frame by file name, and that mosaic
-/// belongs to another calibration (the same command removes its own stale product, P2-R24).
+/// An OSC light that is debayered always leaves its calibrated, hot-pixel-corrected CFA mosaic beside it as
+/// `c_<name>.fits` ([`keeps_mosaic_for_measure`]: the mono spelling of the same name, always plain FITS, the mosaic's
+/// cards, no `SLM_CDBM`): Measure measures the frame's one star list on it, and a Bayer drizzle deposits from it. The
+/// mosaic is no product of the entry, and `opts.keep_mosaic` no longer decides (it was the drizzle's want, a subset of
+/// this one). A mosaic of an earlier calibration is replaced with the frame it belongs to; none is ever left beside a
+/// frame it does not describe, because the calibrate that writes a frame writes its mosaic.
 ///
 /// Lights are calibrated on the context's pool, as many at once as its memory budget allows; everything that decodes
 /// a pixel runs there (SL-9). A hot-pixel map is measured once per master dark and a flat-normalization divisor
@@ -820,8 +821,11 @@ pub fn calibrate(
         let debayer = opts.debayer_osc && cfa_of(&all_facts[i]).is_some();
         let stem = frame_stem(light);
         let file = format!("c_{stem}{}.{ext}", if debayer { "_d" } else { "" });
-        // The mosaic is the same stem under the mono spelling, always FITS; no other product may take its name.
-        let mosaic = (opts.keep_mosaic && debayer).then(|| format!("c_{stem}.{}", OutputFormat::Fits.extension()));
+        // The mosaic is the same stem under the mono spelling, always FITS; no other product may take its name. An OSC light
+        // being debayered always keeps it: Measure measures the frame's one star list on it (`opts.keep_mosaic` no longer
+        // decides, the Bayer drizzle's want is a subset of this one).
+        let mosaic = keeps_mosaic_for_measure(cfa_of(&all_facts[i]).is_some(), opts.debayer_osc)
+            .then(|| format!("c_{stem}.{}", OutputFormat::Fits.extension()));
         for name in std::iter::once(&file).chain(mosaic.as_ref()) {
             if let Some(first) = seen.insert(name.to_lowercase(), i) {
                 refuse!(
@@ -1020,33 +1024,6 @@ pub fn calibrate(
     if let Err(e) = commit_stage(ctx.work_dir, &moves, entry) {
         remove_parts(moves.iter().map(|(part, _)| part.clone()));
         return Err(e);
-    }
-    // A mosaic an earlier calibrate left beside a debayered frame this run wrote describes another calibration: a Bayer
-    // drizzle would deposit its pixels next to this run's frame by file name alone. The command that writes the frame
-    // removes the product it no longer makes, as `stack` does for its own outputs (P2-R24).
-    for (i, dest) in dests.iter().enumerate() {
-        let debayered = opts.debayer_osc && cfa_of(&all_facts[i]).is_some();
-        if !debayered || mosaics[i].is_some() {
-            continue;
-        }
-        let stale = out_dir.join(format!("c_{}.{}", frame_stem(&all_paths[i]), OutputFormat::Fits.extension()));
-        // A name another product of this run took is that product, not a stale mosaic.
-        let is_product = dests.iter().any(|d| d.to_string_lossy().to_lowercase() == stale.to_string_lossy().to_lowercase());
-        if is_product || !stale.is_file() {
-            continue;
-        }
-        match std::fs::remove_file(&stale) {
-            Ok(()) => tracing::info!(path = %stale.display(), frame = %dest.display(), "stale cfa mosaic removed"),
-            Err(e) => {
-                let message = format!(
-                    "{} is a calibrated CFA mosaic of an earlier calibration and could not be removed ({e}); a Bayer drizzle would deposit it beside {}",
-                    stale.display(),
-                    dest.display()
-                );
-                warn_user(ctx, &message);
-                report.warnings.push(message);
-            }
-        }
     }
     tracing::info!(frames = total, masters = report.masters.len(), "calibrate stage written");
     Ok(report)

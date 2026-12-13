@@ -43,6 +43,20 @@ pub fn wants_cfa_mosaic(
     drizzle.enabled && drizzle.bayer && calibration.debayer_osc && osc
 }
 
+/// Whether a frame keeps its calibrated CFA mosaic for Measure: an OSC frame (`osc`) being debayered (`debayer_osc`).
+/// Measure measures such a frame's one star list on the mosaic's green sites, so the mosaic must exist beside the
+/// debayered frame (`c_<stem>.fits` for `c_<stem>_d.fits`), whatever the drizzle does.
+///
+/// `debayer_osc` is load-bearing for the reason [`wants_cfa_mosaic`] gives: a generator writes a mosaic only for a frame
+/// it debayers, because an OSC frame left as a mosaic already is its own mosaic. This is THE one place the condition is
+/// spelled out: the cache gate, Calibrate, Prepare and the pipeline's `run` read it, so they cannot disagree about
+/// whether a mosaic should exist. [`wants_cfa_mosaic`] keeps its own meaning (drizzle's CFA deposit) and implies this
+/// predicate; it is no longer what decides whether the mosaic is kept. The per-FRAME half of the debayer decision (a
+/// `BAYERPAT` the caller cannot parse) is deliberately not folded in here.
+pub fn keeps_mosaic_for_measure(osc: bool, debayer_osc: bool) -> bool {
+    osc && debayer_osc
+}
+
 /// The result of one [`pick_ln_anchor`] call (ruling R-M3-17 v2 + its coverage addendum, fix round 1 Important 3):
 /// `idx` is always a valid index into the slices the pick was called with: a group with `>= 3` members always gets an
 /// anchor, restoring the guarantee [`best_by_weight`] gives a non-empty candidate set. `coverage_dropped` and
@@ -151,6 +165,30 @@ mod tests {
         assert!(!wants_cfa_mosaic(&drizzle, &calibration, false), "a mono group keeps no mosaic");
         calibration.debayer_osc = false;
         assert!(!wants_cfa_mosaic(&drizzle, &calibration, true), "no debayer, no mosaic beside it");
+    }
+
+    /// Task 11c: drizzle's CFA deposit keeps its meaning. With Bayer drizzle off no run asks for the deposit, whatever the
+    /// Measure predicate says about the mosaic.
+    #[test]
+    fn wants_cfa_mosaic_is_unchanged_for_drizzle() {
+        let mut drizzle = DrizzleConfig::default();
+        drizzle.enabled = true;
+        drizzle.bayer = false;
+        let calibration = CalibratedLightOptions::default();
+        assert!(calibration.debayer_osc);
+        assert!(!wants_cfa_mosaic(&drizzle, &calibration, true), "bayer off: no CFA deposit");
+        assert!(keeps_mosaic_for_measure(true, calibration.debayer_osc), "yet Measure still keeps the mosaic");
+        drizzle.bayer = true;
+        assert!(wants_cfa_mosaic(&drizzle, &calibration, true));
+    }
+
+    /// Task 11c: the one place of the Measure predicate: an OSC frame being debayered, nothing else.
+    #[test]
+    fn the_measure_mosaic_is_kept_for_an_osc_frame_that_is_debayered_only() {
+        assert!(keeps_mosaic_for_measure(true, true));
+        assert!(!keeps_mosaic_for_measure(true, false), "no debayer: the mosaic is the frame itself");
+        assert!(!keeps_mosaic_for_measure(false, true), "a mono frame has no mosaic");
+        assert!(!keeps_mosaic_for_measure(false, false));
     }
 
     #[test]

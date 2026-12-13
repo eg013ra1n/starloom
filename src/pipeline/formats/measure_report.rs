@@ -21,8 +21,9 @@ use crate::stacking::weights::FrameWeight;
 pub const MEASURE_REPORT_FILE: &str = "measure.json";
 /// The `format` tag.
 pub const MEASURE_REPORT_FORMAT: &str = "starloom-measure";
-/// The version. Another version is refused.
-pub const MEASURE_REPORT_VERSION: u32 = 1;
+/// The version. Another version is refused. Version 2 dropped `groupBeta` (the one yardstick has no group profile); a
+/// version 1 folder was measured by the two-pass model and is measured again.
+pub const MEASURE_REPORT_VERSION: u32 = 2;
 /// The columns of `measure.csv`, in order: one row per frame and channel, with the folded values.
 pub const MEASURE_CSV_COLUMNS: [&str; 18] = [
     "file",
@@ -101,9 +102,6 @@ pub struct MeasureReport {
     /// Every version of the build that made the report, by constant name
     /// ([`all_versions`](crate::pipeline::versions::all_versions)).
     pub versions: BTreeMap<String, u32>,
-    /// The group's Moffat β of the released two-pass model: always `None` since the one yardstick (Task 11a; Task 11c
-    /// drops the field with the report's version bump).
-    pub group_beta: Option<f64>,
     /// The aperture-correction inputs per plane.
     pub group_c: Vec<GroupC>,
     /// One row per frame, in the pipeline's frame order (P2-R10).
@@ -133,7 +131,6 @@ impl MeasureReport {
             version: MEASURE_REPORT_VERSION,
             config,
             versions,
-            group_beta: None,
             group_c: Vec::new(),
             frames: Vec::new(),
             folded: false,

@@ -198,23 +198,25 @@ fn facts_and_config_show_make_no_work_folder() {
 }
 
 #[test]
-fn psf_flag_is_accepted_and_ignored() {
+fn the_psf_flag_is_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let frames = calibrated_frames(&tmp.path().join("cal"), 3);
-    // Since the one yardstick (Task 11a) every star is fitted at its own profile: `--psf` of any value, even one the
-    // old bounds refused, is read, warned about and changes nothing.
-    let measure_with = |name: &str, psf: &str| -> Value {
+    // Since the one yardstick every star is fitted at its own profile: `--psf` is no flag of any command, whatever
+    // its value (clap's own usage error, code 2, before the working folder is made).
+    for (name, value) in [("w8", "moffat=8"), ("w4m", "moffat4"), ("w1", "auto")] {
         let work = tmp.path().join(name);
-        let mut args: Vec<std::ffi::OsString> = vec!["measure".into(), "--psf".into(), psf.into()];
+        let mut args: Vec<std::ffi::OsString> = vec!["measure".into(), "--psf".into(), value.into()];
         args.extend(frames.iter().map(|f| f.clone().into_os_string()));
-        ok(&in_work(&work, &args));
-        let report: Value = serde_json::from_str(&std::fs::read_to_string(work.join("measure").join("measure.json")).unwrap()).unwrap();
-        report["config"]["measurement"].clone()
-    };
-    let plain = measure_with("w8", "moffat=8");
-    assert!(plain.get("psfModel").is_none(), "the config has no psfModel: {plain}");
-    assert_eq!(measure_with("w4m", "moffat4"), plain);
-    assert_eq!(measure_with("w1", "moffat=1"), plain);
+        let out = in_work(&work, &args);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        assert!(stderr(&out).contains("--psf"), "{}", stderr(&out));
+        assert!(!work.exists(), "a usage error makes no working folder");
+    }
+    let out = in_work(&tmp.path().join("wr"), &["run", "--psf", "auto", "--plan", "x.toml"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("--psf"), "{}", stderr(&out));
+    let help = starloom(&["measure", "--help"]);
+    assert!(!stdout(&help).contains("psf"), "{}", stdout(&help));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

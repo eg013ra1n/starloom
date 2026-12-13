@@ -229,7 +229,6 @@ mod tests {
 
     fn measure_report(dir: &Path) -> MeasureReport {
         let mut report = MeasureReport::new(cfg(), recorded_versions());
-        report.group_beta = Some(0.1 + 0.2);
         report.group_c = vec![GroupC { plane: 0, planes: 5, count: 1, median: Some(1.0 / 3.0), min: Some(0.9), max: None }];
         report.frames = vec![MeasureFrame {
             file: dir.join("a.fit"),
@@ -354,13 +353,13 @@ mod tests {
         assert_eq!(report.fits_root(work), work.join("measure"));
         back.source_dir = None;
         assert_eq!(back, report);
-        assert_eq!(back.group_beta.unwrap().to_bits(), report.group_beta.unwrap().to_bits());
         assert_eq!(
             back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits),
             report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits)
         );
-        set_version(&path, 2);
-        assert_refuses_version(MeasureReport::read(&path).unwrap_err(), MEASURE_REPORT_FORMAT);
+        set_version(&path, 3);
+        let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
+        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads 2")), "{text}");
 
         // The transforms: the PixelMap of `to_json` comes back bit-equal.
         let report = transforms_report(work);
@@ -420,7 +419,6 @@ mod tests {
         plane.scale = f64::INFINITY;
         plane.psf_snr = f64::NEG_INFINITY;
         plane.aperture_correction = Some(f64::NAN);
-        report.group_beta = Some(f64::NAN);
         report.frames[0].weight.as_mut().unwrap().channels = vec![f64::NAN];
         let path = dir.path().join(MEASURE_REPORT_FILE);
         report.write(&path).unwrap();
@@ -437,7 +435,6 @@ mod tests {
         );
         assert!(b.location.is_nan() && !b.scale.is_finite() && !b.psf_snr.is_finite());
         assert_eq!(b.aperture_correction, None, "an option written as null is None");
-        assert_eq!(back.group_beta, None);
         assert!(back.frames[0].weight.as_ref().unwrap().channels[0].is_nan());
         // Every finite number is untouched.
         assert_eq!(b.fwhm_px.map(f64::to_bits), f.fwhm_px.map(f64::to_bits));

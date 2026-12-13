@@ -9,9 +9,10 @@
 //! The caller clears `<work>/.tmp/` ([`begin_writing`](crate::pipeline::begin_writing)) as it does for any writing
 //! command.
 //!
-//! `keep_mosaic` is set where Athenaeum's calibration stage sets it: when [`wants_cfa_mosaic`] says the group's drizzle
-//! deposits each colour's own samples, with `osc` true when a light's facts carry a CFA pattern. Without it a Bayer
-//! drizzle would find no mosaic.
+//! `keep_mosaic` is set where Athenaeum's calibration stage sets it: when [`keeps_mosaic_for_measure`] says an OSC frame
+//! is being debayered, with `osc` true when a light's facts carry a CFA pattern. Measure reads the mosaic of such a frame,
+//! and a Bayer drizzle (which [`wants_cfa_mosaic`](crate::stacking::run_helpers::wants_cfa_mosaic) asks for, a subset)
+//! deposits from it.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,7 @@ use crate::pipeline::register::{register, ReferenceChoice, RegisterReport};
 use crate::pipeline::stack::{stack, StackReport};
 use crate::pipeline::{ln_runs, Ctx};
 use crate::stacking::config::AlgorithmConfig;
-use crate::stacking::run_helpers::wants_cfa_mosaic;
+use crate::stacking::run_helpers::keeps_mosaic_for_measure;
 
 /// The folder under the working folder the calibrated frames (and their mosaics) go to.
 pub const CALIBRATED_DIR: &str = "calibrated";
@@ -53,11 +54,11 @@ pub fn calibrated_dir(work_dir: &Path) -> PathBuf {
     work_dir.join(CALIBRATED_DIR)
 }
 
-/// Whether the calibration keeps the calibrated CFA mosaic beside each debayered frame: [`wants_cfa_mosaic`] with `osc`
-/// true when a light's facts carry a CFA pattern. The lights' headers are read only when the other three terms already
-/// hold; a header that cannot be read is `calibrate`'s refusal to make, not this one's.
+/// Whether the calibration keeps the calibrated CFA mosaic beside each debayered frame: [`keeps_mosaic_for_measure`]
+/// with `osc` true when a light's facts carry a CFA pattern. The lights' headers are read only when the debayer is on;
+/// a header that cannot be read is `calibrate`'s refusal to make, not this one's.
 fn keep_mosaic(groups: &[CalGroup], cfg: &AlgorithmConfig) -> bool {
-    if !wants_cfa_mosaic(&cfg.drizzle, &cfg.calibration, true) {
+    if !keeps_mosaic_for_measure(true, cfg.calibration.debayer_osc) {
         return false;
     }
     let osc = groups.iter().flat_map(|g| &g.lights).any(|light| match frame_facts(light) {
@@ -67,7 +68,7 @@ fn keep_mosaic(groups: &[CalGroup], cfg: &AlgorithmConfig) -> bool {
             false
         }
     });
-    wants_cfa_mosaic(&cfg.drizzle, &cfg.calibration, osc)
+    keeps_mosaic_for_measure(osc, cfg.calibration.debayer_osc)
 }
 
 /// Runs master, calibrate, measure, register, normalize and stack over every group's lights ([module docs](self)).

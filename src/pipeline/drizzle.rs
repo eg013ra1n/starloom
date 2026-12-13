@@ -18,7 +18,7 @@
 //! - It reports its progress under its own label, `drizzle`, with its own counter (the integration's ends at 100%
 //!   under `stack` first).
 //! - Bayer drizzle (`drizzle.bayer`, three planes, the debayer on) deposits each colour from the frame's calibrated CFA
-//!   mosaic, `c_<stem>.fits` beside the debayered `c_<stem>_d.fits` that `calibrate --keep-mosaic` writes (a plain
+//!   mosaic, `c_<stem>.fits` beside the debayered `c_<stem>_d.fits` that `calibrate` writes (a plain
 //!   `calibrate` into the same folder removes the mosaics of the frames it writes, so none outlives its calibration; a
 //!   frame not named `c_…_d` has none; `mosaic_sources`). A frame with no mosaic is deposited from its debayered planes, with a warning; **a stack in
 //!   which no frame has one is refused before any pixel is read**, naming the flag (Athenaeum falls back for every frame

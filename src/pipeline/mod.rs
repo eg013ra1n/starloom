@@ -16,8 +16,8 @@
 //! - [`master`] and [`calibrate`](mod@calibrate): the first two stages. [`build_master`] integrates raw bias, dark or
 //!   flat frames into a master; [`calibrate()`](calibrate::calibrate) turns raw lights into calibrated frames, refusing
 //!   a mismatch from the headers before any pixel is read ([`preflight`]). Raw frames may be compressed.
-//! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (two passes under the
-//!   `auto` star profile, with a group β), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
+//! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (one pass: one star
+//!   list per frame), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
 //!   turns stored measurements into weights and a selection under any config.
 //! - [`register`](mod@register): the fourth stage. [`register()`](register::register) aligns every included frame onto one
 //!   reference (a file, or the best-weighted frame), writes `transforms.json`, then reweighs ([`current_weights`]) and

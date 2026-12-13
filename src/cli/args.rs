@@ -295,8 +295,9 @@ pub struct CalibrateArgs {
     /// A calibration plan (`.toml` or `.json`) with `[[group]]`s, in place of LIGHTS and the flags above.
     #[arg(long, value_name = "FILE")]
     pub plan: Option<PathBuf>,
-    /// Keep the calibrated CFA mosaic beside each debayered frame (what a Bayer drizzle reads).
-    #[arg(long)]
+    /// Accepted and implied: the calibrated CFA mosaic is always kept beside each debayered frame (what Measure and a
+    /// Bayer drizzle read).
+    #[arg(long, hide = true)]
     pub keep_mosaic: bool,
     /// Leave an OSC light as a mosaic (`--set calibration.debayerOsc=false`).
     #[arg(long)]
@@ -336,28 +337,9 @@ pub struct MeasureArgs {
     /// integer-sample file, per calibrated unit for a float file.
     #[arg(long, value_name = "E_PER_UNIT")]
     pub gain: Option<f64>,
-    /// Ignored: the one yardstick fits every star at its own profile, so there is no star profile to choose.
-    #[arg(long, value_name = "MODEL", hide = true)]
-    pub psf: Option<String>,
     /// Also write the stars: `measure/stars/<frame>.p<plane>.csv`, one row per measured star.
     #[arg(long)]
     pub stars: bool,
-}
-
-impl MeasureArgs {
-    /// The `--set`s the short flags stand for.
-    pub fn sugar(&self) -> Result<Vec<Set>> {
-        psf_sugar(self.psf.as_deref())
-    }
-}
-
-/// `--psf` is accepted and ignored since the one yardstick (spec §5, Task 11a): measurement fits every star at its own
-/// profile, so there is no `measurement.psfModel` to set. A value is named once on the log and no `--set` is made.
-pub fn psf_sugar(psf: Option<&str>) -> Result<Vec<Set>> {
-    if let Some(raw) = psf {
-        tracing::warn!(value = raw, "--psf is ignored: every star is fitted at its own profile");
-    }
-    Ok(Vec::new())
 }
 
 /// `starloom register`.
@@ -483,22 +465,12 @@ pub struct RunArgs {
     /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame).
     #[arg(long, value_name = "FILE|auto", default_value = "auto")]
     pub reference: String,
-    /// Ignored: the one yardstick fits every star at its own profile, so there is no star profile to choose.
-    #[arg(long, value_name = "MODEL", hide = true)]
-    pub psf: Option<String>,
     /// The folder of the master light; default `<work>/stack`.
     #[arg(short = 'o', long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// The container of the master.
     #[arg(long, value_enum, default_value = "fits")]
     pub format: FormatArg,
-}
-
-impl RunArgs {
-    /// The `--set`s the short flags stand for.
-    pub fn sugar(&self) -> Result<Vec<Set>> {
-        psf_sugar(self.psf.as_deref())
-    }
 }
 
 /// Splits `--set path=value` at the first `=`.
@@ -535,13 +507,6 @@ pub fn parse_memory(raw: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn psf_is_accepted_and_ignored() {
-        assert!(psf_sugar(Some("auto")).unwrap().is_empty());
-        assert!(psf_sugar(Some("moffat=8")).unwrap().is_empty());
-        assert!(psf_sugar(None).unwrap().is_empty());
-    }
 
     #[test]
     fn a_set_splits_at_the_first_equals_and_keeps_json_whole() {

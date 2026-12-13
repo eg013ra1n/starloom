@@ -373,7 +373,7 @@ fn run(
         if sources.iter().all(Option::is_none) {
             refuse!(
                 "Bayer drizzle needs each frame's calibrated CFA mosaic, and none of the {} frames has one beside it; \
-                 run `starloom calibrate --keep-mosaic` on the raw lights (with the debayer on), or turn drizzle.bayer off",
+                 run `starloom calibrate` on the raw lights (with the debayer on, it keeps the mosaic of every frame it debayers), or turn drizzle.bayer off",
                 members.len()
             );
         }

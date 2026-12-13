@@ -23,8 +23,7 @@
 //! - 1: the machine or the code failed: an I/O error, a thread pool that would not build, a stage that panicked (it is
 //!   caught, logged, summarised and recorded like any failure), a frame that would not decode;
 //! - 2: the input is at fault and the user must change it: a usage error (clap's own, which leaves no log and no
-//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a bound
-//!   (`--psf moffat=1`), a file named on the command line that is missing or not a frame, a product a stage needs that
+//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a file named on the command line that is missing or not a frame, a product a stage needs that
 //!   is not there, no frames to work on, a frame with no transform, a calibration that does not fit, a light that is
 //!   really a dark (a shell expanded a glob), fewer than three frames to stack. The pipeline marks these with a typed
 //!   [`Refusal`]; every other error it returns is a failure.
@@ -507,9 +506,7 @@ fn pool_and_memory(global: &Global) -> Result<(Arc<rayon::ThreadPool>, u64), Fai
 fn execute(cli: &Cli, work: &Path, hash: &mut String, gate: &Arc<LogGate>) -> Result<Outcome, Fail> {
     let sugar: Vec<Set> = match &cli.command {
         Command::Calibrate(a) => a.sugar(),
-        Command::Measure(a) => a.sugar().refuse()?,
         Command::Stack(a) => a.sugar(),
-        Command::Run(a) => a.sugar().refuse()?,
         _ => Vec::new(),
     };
     let cfg = build_config(cli, sugar).refuse()?;
