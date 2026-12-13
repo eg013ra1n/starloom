@@ -29,7 +29,7 @@
       "pedestal": 50.0
     },
     "keyword": "SSWEIGHT",
-    "detectionSigma": 6.0
+    "detectionThreshold": 6.0
   },
   "selection": {
     "minWeightFraction": 0.05,

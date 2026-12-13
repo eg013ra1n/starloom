@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::integration::stats::RejectionNormalization;
 use crate::pipeline::Stage;
 use crate::stacking::config::{
-    algorithm_preset, calibration_subtree, measurement_subtree, normalization_subtree, registration_subtree,
+    algorithm_preset, calibration_subtree, check_star_limit, measurement_subtree, normalization_subtree, registration_subtree,
     resolve_algorithm, AlgorithmConfig, StackingPreset,
 };
 
@@ -203,7 +203,16 @@ pub fn effective_config(
         ignored.sort();
     }
     for (path, raw) in sets {
-        set_path(&mut value, path, parse_set_value(raw)).with_context(|| format!("--set {path}={raw}"))?;
+        let parsed = parse_set_value(raw);
+        // A star limit a user types is input, not a stored document: outside its range it is refused with its error
+        // (a stored document's limit is clamped when the config decodes). Anything that is not a whole number is left to
+        // the decode, which logs and refuses it.
+        if path == "measurement.maxStars" {
+            if let Some(n) = parsed.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                check_star_limit(n).map_err(anyhow::Error::from).with_context(|| format!("--set {path}={raw}"))?;
+            }
+        }
+        set_path(&mut value, path, parsed).with_context(|| format!("--set {path}={raw}"))?;
     }
     let mut cfg: AlgorithmConfig =
         serde_json::from_value(value).context("the effective config is not a valid config")?;
@@ -234,14 +243,14 @@ mod tests {
     /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too (the
     /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5, which the subtree folds; the registration pins with
     /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
-    /// the one yardstick's measurement section: the six removed fields leave the subtree, the detection threshold
-    /// defaults to 6, Task 11b).
+    /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
+    /// defaults to 6, Task 11b, fix round 11bx).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "7f54284e7cc3f35a", "772ead4a2f6c9281", "07b328242c3bdc6b"),
-            ("FastPreview", "0f3177998fbce0da", "7f54284e7cc3f35a", "dbe520e6491223d7", "aa499bbf8ca36162"),
-            ("MaximumQuality", "0f3177998fbce0da", "7f54284e7cc3f35a", "d379718e41700f05", "5c9502d0cf56f25a"),
+            ("Default", "0f3177998fbce0da", "0d1b39260707c2cd", "772ead4a2f6c9281", "07b328242c3bdc6b"),
+            ("FastPreview", "0f3177998fbce0da", "0d1b39260707c2cd", "dbe520e6491223d7", "aa499bbf8ca36162"),
+            ("MaximumQuality", "0f3177998fbce0da", "0d1b39260707c2cd", "d379718e41700f05", "5c9502d0cf56f25a"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);
@@ -377,6 +386,23 @@ mod tests {
             effective_config(None, None, &[("measurement.maxStars".to_string(), "9".to_string())]).unwrap_err()
         );
         assert!(err.contains("maxStars 9") && err.contains("10 to 1000000"), "{err}");
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.maxStars".to_string(), "2000000".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("maxStars 2000000") && err.contains("10 to 1000000"), "{err}");
+
+        // A stored config file is not input: its star limit clamps with a warning, whole, and decodes.
+        let stored = dir.path().join("stored.json");
+        std::fs::write(&stored, "{\"measurement\":{\"maxStars\":5,\"detectionSigma\":20,\"seedThreshold\":4.5}}").unwrap();
+        let (cfg, _) = effective_config(None, Some(&stored), &[]).unwrap();
+        assert_eq!((cfg.measurement.max_stars, cfg.measurement.detection_threshold), (10, 4.5));
+        // The removed peak level is no key to set any more.
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.detectionSigma".to_string(), "20".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("unknown key `detectionSigma`") && err.contains("detectionThreshold"), "{err}");
 
         // A JSON file works the same.
         let json_path = dir.path().join("c.json");
@@ -405,8 +431,8 @@ mod tests {
     fn a_set_value_is_resolved_as_athenaeum_resolves_it() {
         let set = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
         // The detection threshold is brought into the matched filter's range (2 to 20).
-        let (cfg, _) = effective_config(None, None, &set("measurement.detectionSigma", "50")).unwrap();
-        assert_eq!(cfg.measurement.detection_sigma, crate::stacking::config::MAX_DETECTION_SIGMA);
+        let (cfg, _) = effective_config(None, None, &set("measurement.detectionThreshold", "50")).unwrap();
+        assert_eq!(cfg.measurement.detection_threshold, crate::stacking::config::MAX_DETECTION_THRESHOLD);
         // A fixed LN scale snaps to a supported size; a clamp brings a value into its range.
         let (cfg, _) = effective_config(
             None,

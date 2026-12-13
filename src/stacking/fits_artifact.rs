@@ -251,9 +251,11 @@ pub fn write_fits(path: &Path, whole: bool, fits: &[StarFit]) -> std::io::Result
 /// what [`write_fits`] would have produced (another version, a `whole` byte that is not 0 or 1, a short file).
 pub fn read_fits(path: &Path) -> Result<FitsArtifact, FitsArtifactError> {
     let mut file = std::fs::File::open(path)?;
+    // The magic and the version first: an older file can be shorter than this version's header (a version 3 file with no
+    // fits is 10 bytes), and it is to be called old, not truncated.
     let mut header = [0u8; HEADER_LEN];
-    file.read_exact(&mut header)
-        .map_err(|e| FitsArtifactError::Truncated(format!("header: {e}")))?;
+    file.read_exact(&mut header[..6])
+        .map_err(|e| FitsArtifactError::Truncated(format!("magic and version: {e}")))?;
 
     let mut magic = [0u8; 4];
     magic.copy_from_slice(&header[0..4]);
@@ -270,6 +272,8 @@ pub fn read_fits(path: &Path) -> Result<FitsArtifact, FitsArtifactError> {
             found: version,
         });
     }
+    file.read_exact(&mut header[6..])
+        .map_err(|e| FitsArtifactError::Truncated(format!("header: {e}")))?;
     let count = u32::from_le_bytes(header[6..10].try_into().expect("4-byte slice")) as usize;
     let whole = match header[10] {
         0 => false,
@@ -584,6 +588,26 @@ mod tests {
                 other => panic!("expected BadVersion for version {version}, got {other:?}"),
             }
         }
+    }
+
+    /// Review nit 3: the version is read before the rest of the header, so an EMPTY old file (a v3 file with no fits is
+    /// 10 bytes, shorter than the v4 header) is an old file, not a truncated one.
+    #[test]
+    fn an_empty_v3_file_is_a_bad_version_not_truncated() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("empty-v3.athf");
+        let buf = v3_bytes(0);
+        assert_eq!(buf.len(), 10);
+        std::fs::write(&p, &buf).unwrap();
+        match read_fits(&p) {
+            Err(FitsArtifactError::BadVersion { expected: 4, found: 3 }) => {}
+            other => panic!("expected BadVersion {{ expected: 4, found: 3 }}, got {other:?}"),
+        }
+        // A file that stops inside the magic and version is still truncated; a wrong magic still says so.
+        std::fs::write(&p, &MAGIC[..]).unwrap();
+        assert!(matches!(read_fits(&p), Err(FitsArtifactError::Truncated(_))));
+        std::fs::write(&p, b"NOPE\x04\x00").unwrap();
+        assert!(matches!(read_fits(&p), Err(FitsArtifactError::BadMagic { .. })));
     }
 
     /// Spec 5.2: version 4 stores per record the vote SNR (the fit's `snr`) and the weight beside the flags with the

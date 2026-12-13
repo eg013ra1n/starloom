@@ -51,8 +51,8 @@ pub struct MeasureOptions {
     /// Kept for the stored config's shape; the one path reads no flux-SNR floor (its screen is `star_measure`'s own).
     pub min_snr: f32,
     /// The detection threshold: the matched filter's, in σ of the filtered plane's noise (default
-    /// [`DEFAULT_DETECTION_SIGMA`] = [`sm::DEFAULT_THRESHOLD`], 6). The measurement hands it to the module's detection as is.
-    pub detection_sigma: f64,
+    /// [`DEFAULT_DETECTION_THRESHOLD`] = [`sm::DEFAULT_THRESHOLD`], 6). The measurement hands it to the module's detection as is.
+    pub detection_threshold: f64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -64,15 +64,15 @@ impl MeasureOptions {
             max_stars,
             scale_estimator: ScaleEstimator::Bwmv,
             min_snr: 5.0,
-            detection_sigma: DEFAULT_DETECTION_SIGMA,
+            detection_threshold: DEFAULT_DETECTION_THRESHOLD,
         }
     }
 }
 
-/// Default for [`MeasureOptions::detection_sigma`] and
-/// [`crate::stacking::config::MeasurementConfig::detection_sigma`]: the star-measurement module's own
+/// Default for [`MeasureOptions::detection_threshold`] and
+/// [`crate::stacking::config::MeasurementConfig::detection_threshold`]: the star-measurement module's own
 /// ([`sm::DEFAULT_THRESHOLD`], 6), the one yardstick's.
-pub const DEFAULT_DETECTION_SIGMA: f64 = sm::DEFAULT_THRESHOLD;
+pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 
 /// The version of starloom's own measure numerics: the adapter's mapping of the module's one list onto a
 /// [`PlaneMeasurement`]. rustafits' `MEASURE_VERSION` stays the version of the star fit.
@@ -572,7 +572,7 @@ fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNo
     let colour = n_planes == 3;
     sm::MeasureOptions {
         domain,
-        detection_threshold: opts.detection_sigma,
+        detection_threshold: opts.detection_threshold,
         scale_estimator: opts.scale_estimator,
         colour,
         pixel_noise,
@@ -2068,7 +2068,7 @@ mod tests {
     #[test]
     fn a_detection_threshold_set_in_the_config_reaches_the_measurement() {
         let mut cfg = crate::stacking::config::MeasurementConfig::default();
-        cfg.detection_sigma = 4.5;
+        cfg.detection_threshold = 4.5;
         let opts = cfg.measure_options(ScaleEstimator::Bwmv);
         let domain = sm::Domain::Calibrated { gain_e_per_unit: None };
         assert_eq!(star_options(&opts, 1, sm::PixelNoise::White, domain).detection_threshold, 4.5);
@@ -2080,7 +2080,7 @@ mod tests {
         let (data, w, h) = fixture_field(11, 0.03, 0.002);
         let detected = |sigma: f64| {
             let mut c = crate::stacking::config::MeasurementConfig::default();
-            c.detection_sigma = sigma;
+            c.detection_threshold = sigma;
             let o = c.measure_options(ScaleEstimator::Bwmv);
             measure_planes(&[&data], w, h, &o, sm::PixelNoise::White, None)[0].measurement.channel.stars_detected
         };
