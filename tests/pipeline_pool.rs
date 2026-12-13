@@ -135,16 +135,9 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
     let report = measure(&ctx, &cfg, &frames, None, false).unwrap();
     assert!(report.frames.iter().all(|f| f.included));
 
-    // `register` detects the reference's and the frames' stars (a single-plane frame reuses Measure's fits, so the
-    // reference outside the stack gets detection), fits the maps, warps the registered copies and reads the `.athf`
-    // files for the reweigh, all on the caller's pool.
-    let outside = stars.join("reference.fits");
-    {
-        let mut data = starloom::test_support::gaussian_field(768, 512, &layout, 1.8, 0.08);
-        starloom::test_support::add_noise(&mut data, 0.002, 999);
-        write_fits_f32(&outside, 768, 512, 1, &data, &[]).unwrap();
-    }
-    let registered = register(&ctx, &frames, &report, &ReferenceChoice::File(outside), &cfg, true).unwrap();
+    // `register` reads the frames' star lists, fits the maps, warps the registered copies and reads the `.athf` files
+    // for the reweigh, all on the caller's pool.
+    let registered = register(&ctx, &frames, &report, &ReferenceChoice::Auto, &cfg, true).unwrap();
     assert!(registered.transforms.frames.iter().all(|t| t.ok), "{:?}", registered.transforms.frames.iter().map(|t| t.error.clone()).collect::<Vec<_>>());
     assert_eq!(registered.registered.len(), 3);
     let in_stack = register(&ctx, &frames, &report, &ReferenceChoice::Auto, &cfg, false).unwrap();

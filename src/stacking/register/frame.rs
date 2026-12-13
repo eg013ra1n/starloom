@@ -1,10 +1,9 @@
-//! The per-frame registration driver: read a calibrated frame through
-//! `PlaneReader`, detect on its luminance, align onto the reference's stars,
-//! and turn the outcome into a `registration_results` row.
+//! The per-frame registration driver: read a calibrated frame's size through
+//! `PlaneReader`, take its registration stars from the frame's stored star list (spec 5.3; no detection runs
+//! here), align onto the reference's stars, and turn the outcome into a `registration_results` row.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::{debug, warn};
@@ -12,7 +11,7 @@ use tracing::{debug, warn};
 use super::align::{
     align_traced, model_name, AlignError, Alignment, DistortionFit, SeedKind, SeedPolicy, SeedTrail,
 };
-use super::detect::{detect_stars, luminance, stars_from_fits, Star};
+use super::detect::{stars_from_fits, Star};
 use super::RegistrationConfig;
 use crate::geometry::{Linear, LinearKind, PixelMap};
 use crate::integration::plane_reader::PlaneReader;
@@ -71,9 +70,9 @@ pub struct DetectedStars {
     pub width: usize,
     /// Frame height in pixels.
     pub height: usize,
-    /// Time spent reading the frame's planes, in milliseconds.
+    /// Time spent reading the frame's header (its size), in milliseconds.
     pub read_ms: u64,
-    /// Time spent detecting stars, in milliseconds.
+    /// Time spent turning the frame's star list into registration stars, in milliseconds.
     pub detect_ms: u64,
     /// The frame's file path (carried for log lines).
     pub path: PathBuf,
@@ -122,75 +121,29 @@ pub struct FrameRegistration {
     pub duration_ms: u64,
 }
 
-/// Every plane of a calibrated frame, read from disk but not yet combined
-/// to luminance (perf tier A Task 3). Kept separate — rather than folded
-/// straight into an owned `Vec<f32>` the way this used to work — so a
-/// caller can build the [`luminance`] slice itself and keep `planes` alive
-/// across its own [`detect_stars`] call: `luminance`'s single-plane case
-/// now borrows instead of copying (see its doc comment), and that borrow's
-/// lifetime is tied to `planes`, which would otherwise be dropped at the
-/// end of a `read_luminance`-shaped helper before `detect_stars` ever ran.
-fn read_planes(path: &Path) -> Result<(Vec<Vec<f32>>, usize, usize), IntegrationError> {
-    let reader = PlaneReader::open(path)?;
-    let (w, h) = (reader.width(), reader.height());
-    let planes: Vec<Vec<f32>> = (0..reader.channels())
-        .map(|p| reader.read_plane(p))
-        .collect::<Result<_, _>>()?;
-    Ok((planes, w, h))
-}
-
-/// `fits`: Tier C Task 3 (spec §7, ruling C-6) — the reference frame's own
-/// Measure-accepted PSF fits for plane 0, when the caller has already
-/// established the frame is single-plane AND a fresh `fits` artifact
-/// exists for it (`stacking::run` resolves both before calling this — this
-/// function has no DB access of its own). `Some` skips the read+detect
-/// entirely in favour of [`stars_from_fits`]; `None` is today's detection,
-/// unconditionally — an OSC reference (ruling C-6) or any frame the
-/// caller could not, or chose not to, resolve fits for.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
+/// The reference frame's registration stars, read from its stored star list (spec 5.3): `fits` is the frame's list
+/// and `whole` its stored flag. Every accepted fit of a whole list is read, the fits with the `BLOCK` bit of a list
+/// that is not whole (see [`stars_from_fits`]); a mono or an OSC frame alike, as the list's positions are native
+/// pixels. Only the file's header is read, for its size.
 pub fn reference_stars(
     path: &Path,
     cfg: &RegistrationConfig,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    fits: Option<&[StarFit]>,
+    fits: &[StarFit],
+    whole: bool,
 ) -> Result<ReferenceStars, IntegrationError> {
-    if let Some(fits) = fits {
-        let t = Instant::now();
-        let reader = PlaneReader::open(path)?;
-        let (width, height) = (reader.width(), reader.height());
-        let read_ms = t.elapsed().as_millis() as u64;
-        let t = Instant::now();
-        let stars = stars_from_fits(fits, &cfg.detection, cfg.max_stars);
-        let detect_ms = t.elapsed().as_millis() as u64;
-        debug!(
-            path = %path.display(),
-            detections = stars.len(),
-            read_ms,
-            detect_ms,
-            star_source = "fits",
-            "reference stars detected"
-        );
-        return Ok(ReferenceStars {
-            stars,
-            width,
-            height,
-        });
-    }
     let t = Instant::now();
-    let (planes, width, height) = read_planes(path)?;
-    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let lum = luminance(&refs);
+    let reader = PlaneReader::open(path)?;
+    let (width, height) = (reader.width(), reader.height());
     let read_ms = t.elapsed().as_millis() as u64;
     let t = Instant::now();
-    let stars = detect_stars(&lum, width, height, &cfg.detection, cfg.max_stars, pool);
+    let stars = stars_from_fits(fits, whole, &cfg.detection, cfg.max_stars);
     let detect_ms = t.elapsed().as_millis() as u64;
     debug!(
         path = %path.display(),
         detections = stars.len(),
         read_ms,
         detect_ms,
-        star_source = "detected",
+        star_source = "fits",
         "reference stars detected"
     );
     Ok(ReferenceStars {
@@ -200,82 +153,42 @@ pub fn reference_stars(
     })
 }
 
-/// Read one subject's plane(s) and detect its stars — the I/O+CPU half of
-/// [`register_frame`], split out (perf tier 1 Task 9) so a caller that
-/// already knows the frame will be registered more than once (the two-pass
-/// dry pass, then the persisting pass) can detect it exactly ONCE and reuse
-/// the result. Depends only on `path` and `cfg` — never on a reference —
-/// which is exactly what makes that reuse safe: the reference the caller
-/// eventually aligns against has no bearing on what stars this frame has.
+/// Read one subject's registration stars from its stored star list: the I/O half of [`register_frame`], split out
+/// (perf tier 1 Task 9) so a caller that already knows the frame will be registered more than once (the two-pass
+/// dry pass, then the persisting pass) reads it exactly ONCE and reuses the result. Depends only on `path`'s header,
+/// the list and `cfg` - never on a reference - which is what makes that reuse safe.
 ///
-/// Logs its own `"frame stars detected"` debug (path, detections, and the
-/// read/detect split) — the ONE place that timing is captured now, whether
-/// this is called directly by a caller wanting fresh detections, or once
-/// per frame from inside a caching pass. [`register_detected`]'s own log
-/// line no longer repeats it (see that function's doc comment).
+/// `fits` is the frame's list (the accepted fits of its one star list, a mono or an OSC frame alike) and `whole` its
+/// stored flag: every accepted fit of a whole list is read, the fits with the `BLOCK` bit of a list that is not whole
+/// (spec 5.3; [`stars_from_fits`]). No pixel is read, only the header for the frame's size. A list that gives too few
+/// stars returns them as they are and registration takes the too-few-stars outcome.
 ///
-/// `fits`: Tier C Task 3 (spec §7, ruling C-6) — this frame's own
-/// Measure-accepted PSF fits for plane 0, when the caller has already
-/// established the frame is single-plane AND a fresh `fits` artifact
-/// exists for it (`stacking::run` resolves both — this function has no DB
-/// access of its own, mirroring [`reference_stars`]'s own `fits`
-/// parameter). `Some` reads only the file's HEADER (`PlaneReader::open`,
-/// no pixel plane) and converts the fits via [`stars_from_fits`] instead
-/// of reading+detecting; `None` is today's full detection, unconditionally
-/// — an OSC frame (ruling C-6), a stale/missing artifact, or any other
-/// caller that has not resolved fits for this path.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
+/// Logs its own `"frame stars detected"` debug (path, detections, and the read/list split), the ONE place that timing
+/// is captured; [`register_detected`]'s own log line does not repeat it.
 pub fn detect_frame_stars(
     path: &Path,
     cfg: &RegistrationConfig,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    fits: Option<&[StarFit]>,
+    fits: &[StarFit],
+    whole: bool,
 ) -> Result<DetectedStars, IntegrationError> {
     #[cfg(any(test, feature = "test-support"))]
     DETECT_FRAME_STARS_LOG
         .lock()
         .unwrap()
         .push(path.to_path_buf());
-    if let Some(fits) = fits {
-        let t = Instant::now();
-        let reader = PlaneReader::open(path)?;
-        let (width, height) = (reader.width(), reader.height());
-        let read_ms = t.elapsed().as_millis() as u64;
-        let t = Instant::now();
-        let stars = stars_from_fits(fits, &cfg.detection, cfg.max_stars);
-        let detect_ms = t.elapsed().as_millis() as u64;
-        debug!(
-            path = %path.display(),
-            detections = stars.len(),
-            read_ms,
-            detect_ms,
-            star_source = "fits",
-            "frame stars detected"
-        );
-        return Ok(DetectedStars {
-            stars,
-            width,
-            height,
-            read_ms,
-            detect_ms,
-            path: path.to_path_buf(),
-        });
-    }
     let t = Instant::now();
-    let (planes, width, height) = read_planes(path)?;
-    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let lum = luminance(&refs);
+    let reader = PlaneReader::open(path)?;
+    let (width, height) = (reader.width(), reader.height());
     let read_ms = t.elapsed().as_millis() as u64;
     let t = Instant::now();
-    let stars = detect_stars(&lum, width, height, &cfg.detection, cfg.max_stars, pool);
+    let stars = stars_from_fits(fits, whole, &cfg.detection, cfg.max_stars);
     let detect_ms = t.elapsed().as_millis() as u64;
     debug!(
         path = %path.display(),
         detections = stars.len(),
         read_ms,
         detect_ms,
-        star_source = "detected",
+        star_source = "fits",
         "frame stars detected"
     );
     Ok(DetectedStars {
@@ -426,19 +339,16 @@ fn log_seed_trail(path: &Path, trail: &SeedTrail) {
 /// alignment failure is a successful measurement of a frame that cannot be
 /// registered (`outcome: Err(AlignError)`).
 ///
-/// Always detects (`fits: None` to [`detect_frame_stars`]) — this
-/// composition has no production caller in `stacking::run` (which needs
-/// the fits-resolution split below for its own caching), only tests and
-/// dev probes, so it carries no `fits` parameter of its own; a caller that
-/// wants Tier C Task 3's mono reuse calls [`detect_frame_stars`] directly.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
+/// `fits` and `whole` are the subject's stored star list, as [`detect_frame_stars`] reads them. This composition has
+/// no production caller in `stacking::run` (which needs the split below for its own caching), only tests and dev
+/// probes.
 #[allow(clippy::too_many_arguments)]
 pub fn register_frame(
     reference: &ReferenceStars,
     subject: &Path,
+    fits: &[StarFit],
+    whole: bool,
     cfg: &RegistrationConfig,
-    pool: Option<&Arc<rayon::ThreadPool>>,
     cancel: &AtomicBool,
     hint: Option<&Linear>,
     policy: SeedPolicy,
@@ -447,16 +357,15 @@ pub fn register_frame(
     if cancel.load(Ordering::Relaxed) {
         return Err(IntegrationError::Cancelled);
     }
-    let detected = detect_frame_stars(subject, cfg, pool, None)?;
+    let detected = detect_frame_stars(subject, cfg, fits, whole)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(IntegrationError::Cancelled);
     }
     let mut reg = register_detected(reference, &detected, cfg, hint, policy, scale_gate);
     // `register_detected`'s own `duration_ms` is align-only; add back the
-    // detect+read time `detect_frame_stars` already spent (and already
-    // logged on its own "frame stars detected" event) so this function's
-    // `FrameRegistration.duration_ms` still reports the whole frame's
-    // cost, exactly as before this split.
+    // read time `detect_frame_stars` already spent (and already logged on its
+    // own "frame stars detected" event) so this function's
+    // `FrameRegistration.duration_ms` still reports the whole frame's cost.
     reg.duration_ms += detected.read_ms + detected.detect_ms;
     Ok(reg)
 }
@@ -558,6 +467,21 @@ mod tests {
         (r, s, refs)
     }
 
+    /// The frame's own star list, measured the way the Measure stage measures it: the accepted fits and whether the
+    /// list is whole (a frame of several planes is read on plane 1, as `measure_frame_with_fits` does).
+    fn measured(path: &Path) -> (Vec<StarFit>, bool) {
+        let opts = crate::stacking::measure::MeasureOptions::for_test(9_000);
+        let (m, fits) =
+            crate::stacking::measure::measure_frame_with_fits(path, &opts, None, &AtomicBool::new(false)).unwrap();
+        (fits, m.channels[0].whole)
+    }
+
+    fn reference_of(path: &Path, cfg: &RegistrationConfig) -> ReferenceStars {
+        let (fits, whole) = measured(path);
+        assert!(!fits.is_empty(), "the fixture must measure stars");
+        reference_stars(path, cfg, &fits, whole).unwrap()
+    }
+
     /// Perf tier 1 Task 9: `register_frame` = `detect_frame_stars` +
     /// `register_detected`, byte-for-byte — the split must not change what
     /// gets detected or how it aligns, only how many times a caller who
@@ -567,20 +491,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (r, s, _) = pair(dir.path(), 25, 5.0, -3.0, 1.0, 1);
         let cfg = RegistrationConfig::default();
-        let reference = reference_stars(&r, &cfg, None, None).unwrap();
+        let reference = reference_of(&r, &cfg);
+        let (fits, whole) = measured(&s);
         let cancel = AtomicBool::new(false);
         let direct = register_frame(
             &reference,
             &s,
+            &fits,
+            whole,
             &cfg,
-            None,
             &cancel,
             None,
             SeedPolicy::QuadFirst,
             SCALE_RANGE,
         )
         .unwrap();
-        let detected = detect_frame_stars(&s, &cfg, None, None).unwrap();
+        let detected = detect_frame_stars(&s, &cfg, &fits, whole).unwrap();
         let split = register_detected(
             &reference,
             &detected,
@@ -722,16 +648,18 @@ mod tests {
     }
 
     #[test]
-    fn rgb_subject_uses_luminance_and_cancel_is_honoured() {
+    fn a_three_plane_subject_registers_from_its_list_and_cancel_is_honoured() {
         let dir = tempfile::tempdir().unwrap();
         let (r, s, _) = pair(dir.path(), 22, -3.0, 2.5, 0.0, 3);
         let cfg = RegistrationConfig::default();
-        let reference = reference_stars(&r, &cfg, None, None).unwrap();
+        let reference = reference_of(&r, &cfg);
+        let (fits, whole) = measured(&s);
         let reg = register_frame(
             &reference,
             &s,
+            &fits,
+            whole,
             &cfg,
-            None,
             &AtomicBool::new(false),
             None,
             SeedPolicy::QuadFirst,
@@ -748,8 +676,9 @@ mod tests {
             register_frame(
                 &reference,
                 &s,
+                &fits,
+                whole,
                 &cfg,
-                None,
                 &AtomicBool::new(true),
                 None,
                 SeedPolicy::QuadFirst,
@@ -763,8 +692,9 @@ mod tests {
             register_frame(
                 &reference,
                 &bad,
+                &fits,
+                whole,
                 &cfg,
-                None,
                 &AtomicBool::new(false),
                 None,
                 SeedPolicy::QuadFirst,
@@ -774,154 +704,219 @@ mod tests {
         ));
     }
 
-    /// Tier C Task 3 (spec §7, ruling C-6) — DELTA pin: on a mono frame,
-    /// aligning with the star list [`stars_from_fits`] builds from
-    /// Measure's own accepted PSF fits must land within the pipeline's own
-    /// tolerance of aligning with today's fresh detection — not
-    /// bit-identical (a different star LIST by design, spec §7), but close.
-    /// The subject's own fits come from
-    /// [`crate::stacking::measure::measure_frame_with_fits`] — the SAME
-    /// function stage 3 calls to produce what `stacking::run` persists as
-    /// the `fits` artifact `detect_frame_stars`'s new `fits` path reads
-    /// back, so this pin exercises the real Measure -> Register seam, not
-    /// a hand-built fixture.
+    /// The recovered geometry of a registered pair against the fixture's own truth: `pair()` builds the subject as
+    /// `subject = R(ROT_DEG)·(reference - centre) + centre + (DX, DY)`, so the recovered alignment (subject ->
+    /// reference, a plain similarity with no centre of its own) is a rotation of `-ROT_DEG` and the translation
+    /// `centre - R(-ROT_DEG)·(centre + (DX, DY))`, which is not simply `(-DX, -DY)` once the pivot is not the origin.
     #[test]
-    fn fit_derived_stars_align_within_tolerance_of_detected_stars() {
-        // The fixture's own known truth: `pair()` builds the subject as
-        // `subject = R(ROT_DEG)·(reference - centre) + centre + (DX, DY)`,
-        // so the RECOVERED alignment (subject -> reference, a plain
-        // similarity with NO centre of its own) is
-        // `reference = R(-ROT_DEG)·subject + [centre - R(-ROT_DEG)·(centre
-        // + (DX, DY))]` — a rotation of `-ROT_DEG` (pivot-independent, the
-        // SAME sign convention every other `pair()`-based test in this
-        // module pins, e.g. `registers_a_shifted_rotated_subject_onto_
-        // the_reference`), but a translation that is NOT simply
-        // `(-DX, -DY)` once the pivot (the frame's own centre) is not the
-        // origin — the naive `(-DX, -DY)` reading was fix round 1's own
-        // first attempt at this pin and measurably wrong (observed
-        // (-10.86, 10.89) against a claimed truth of (-6, 4) on this exact
-        // fixture); this derivation reproduces the observed value.
+    fn a_measured_list_registers_onto_the_known_truth() {
         const DX: f64 = 6.0;
         const DY: f64 = -4.0;
         const ROT_DEG: f64 = 1.2;
         let dir = tempfile::tempdir().unwrap();
         let (r, s, _) = pair(dir.path(), 31, DX, DY, ROT_DEG, 1);
         let cfg = RegistrationConfig::default();
-        let reference = reference_stars(&r, &cfg, None, None).unwrap();
+        let reference = reference_of(&r, &cfg);
         let true_rotation_deg = -ROT_DEG;
         let true_translation = {
             let (cx, cy) = (reference.width as f64 / 2.0, reference.height as f64 / 2.0);
-            let theta = true_rotation_deg.to_radians();
-            let (sin_t, cos_t) = theta.sin_cos();
+            let (sin_t, cos_t) = true_rotation_deg.to_radians().sin_cos();
             let (tx, ty) = (cx + DX, cy + DY);
             let rotated = (cos_t * tx - sin_t * ty, sin_t * tx + cos_t * ty);
             (cx - rotated.0, cy - rotated.1)
         };
-
-        let detected = detect_frame_stars(&s, &cfg, None, None).unwrap();
-        assert!(!detected.stars.is_empty(), "fixture must detect stars");
-        let detected_reg = register_detected(
-            &reference,
-            &detected,
-            &cfg,
-            None,
-            SeedPolicy::QuadFirst,
-            SCALE_RANGE,
-        );
-        let detected_align = detected_reg
+        let (fits, whole) = measured(&s);
+        let detected = detect_frame_stars(&s, &cfg, &fits, whole).unwrap();
+        assert!(!detected.stars.is_empty(), "the list must give stars");
+        let a = register_detected(&reference, &detected, &cfg, None, SeedPolicy::QuadFirst, SCALE_RANGE)
             .outcome
-            .expect("the detected-star list must register");
+            .expect("the measured list must register");
+        // The recovered geometry itself: rms and inliers alone are offset-blind.
+        assert!(
+            (a.translation.0 - true_translation.0).abs() < 0.15 && (a.translation.1 - true_translation.1).abs() < 0.15,
+            "translation {:?} vs truth {:?}",
+            a.translation,
+            true_translation
+        );
+        assert!((a.rotation_deg - true_rotation_deg).abs() < 0.05, "rotation {} vs {}", a.rotation_deg, true_rotation_deg);
+    }
 
-        let measure_opts = crate::stacking::measure::MeasureOptions::for_test(9_000);
-        let (_, fits) = crate::stacking::measure::measure_frame_with_fits(
-            &s,
-            &measure_opts,
+    /// A one-colour-sensor frame: the mosaic the star list is measured on (its green sites) and the three-plane frame
+    /// the registration reads its size from, both of the field `stars` on a Moffat profile (beta 4: a pure Gaussian
+    /// at this signal-to-noise does not vote), the planes of the frame the mosaic's value scaled per channel.
+    fn osc_frame(dir: &Path, name: &str, stars: &[(f64, f64, f64)], seed: u64) -> (PathBuf, Vec<StarFit>, bool) {
+        use crate::test_support::moffat_stars_field;
+        let (w, h) = (768usize, 512usize);
+        let mut mosaic = moffat_stars_field(w, h, stars, 4.24, 4.0, 0.08);
+        add_noise(&mut mosaic, 0.002, seed);
+        let planes: Vec<Vec<f32>> =
+            [1.0f32, 0.9, 0.7].iter().map(|k| mosaic.iter().map(|v| v * k).collect()).collect();
+        let all: Vec<f32> = planes.iter().flatten().copied().collect();
+        let path = dir.join(name);
+        write_fits_f32(&path, w, h, 3, &all, &[]).unwrap();
+        let opts = crate::stacking::measure::MeasureOptions::for_test(9_000);
+        let mut got = crate::stacking::measure::measure_planes_diagnosed(
+            3,
+            w,
+            h,
+            &opts,
             None,
-            &AtomicBool::new(false),
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            Some((&mosaic, astroimage::BayerPattern::Rggb)),
+            |p| Ok::<_, std::convert::Infallible>(std::borrow::Cow::Borrowed(planes[p].as_slice())),
         )
         .unwrap();
+        let m = got.remove(0).measurement;
+        (path, m.fits, m.channel.whole)
+    }
 
-        let fits_detected = detect_frame_stars(&s, &cfg, None, Some(&fits)).unwrap();
-        assert!(
-            !fits_detected.stars.is_empty(),
-            "the fit-derived list must not be empty"
-        );
-        let fits_reg = register_detected(
+    /// An OSC frame's list is read on the mosaic's green sites, so its positions are native mosaic pixels, the
+    /// debayered image's own: registration reads them as they are, with no luminance plane built or detected on.
+    /// The subject is the reference's stars moved by a known 3.25 px along x and 1.5 px along y.
+    #[test]
+    fn osc_registration_reads_the_list_in_native_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = SplitMix64(77);
+        let refs: Vec<(f64, f64, f64)> = (0..140)
+            .map(|_| (40.0 + rng.next_f64() * 640.0, 40.0 + rng.next_f64() * 430.0, 0.15 + rng.next_f64() * 0.3))
+            .collect();
+        let (dx, dy) = (3.25, -1.5);
+        let subs: Vec<(f64, f64, f64)> = refs.iter().map(|&(x, y, a)| (x + dx, y + dy, a)).collect();
+        let (r, rfits, rwhole) = osc_frame(dir.path(), "osc-ref.fits", &refs, 5);
+        let (s, sfits, swhole) = osc_frame(dir.path(), "osc-sub.fits", &subs, 6);
+        assert!(rfits.len() > 40 && sfits.len() > 40, "the lists hold stars: {} / {}", rfits.len(), sfits.len());
+        let cfg = RegistrationConfig::default();
+        let reference = reference_stars(&r, &cfg, &rfits, rwhole).unwrap();
+        let reg = register_frame(
             &reference,
-            &fits_detected,
+            &s,
+            &sfits,
+            swhole,
             &cfg,
+            &AtomicBool::new(false),
             None,
             SeedPolicy::QuadFirst,
             SCALE_RANGE,
-        );
-        let fits_align = fits_reg
-            .outcome
-            .expect("the fit-derived star list must register");
-
+        )
+        .unwrap();
+        let a = reg.outcome.as_ref().expect("the OSC pair registers from its lists");
         assert!(
-            (fits_align.rms_px - detected_align.rms_px).abs() <= 0.05,
-            "rms_px: detected {} vs fits {}",
-            detected_align.rms_px,
-            fits_align.rms_px
-        );
-        assert!(
-            fits_align.inliers as f64 >= 0.9 * detected_align.inliers as f64,
-            "inliers: detected {} vs fits {}",
-            detected_align.inliers,
-            fits_align.inliers
-        );
-
-        // Fix round 1 (ruling C-18, item 3): rms/inliers alone are
-        // offset-blind — a wrong translation or rotation that happens to
-        // land the same number of stars within the RANSAC tolerance would
-        // still pass those two checks. Assert the recovered geometry
-        // itself, both against the fixture's own known truth and against
-        // each other.
-        const TRANSLATION_TOL_PX: f64 = 0.15;
-        const ROTATION_TOL_DEG: f64 = 0.05;
-        for (source, a) in [("detected", &detected_align), ("fits", &fits_align)] {
-            assert!(
-                (a.translation.0 - true_translation.0).abs() < TRANSLATION_TOL_PX
-                    && (a.translation.1 - true_translation.1).abs() < TRANSLATION_TOL_PX,
-                "{source}: translation {:?} vs truth {:?}",
-                a.translation,
-                true_translation
-            );
-            assert!(
-                (a.rotation_deg - true_rotation_deg).abs() < ROTATION_TOL_DEG,
-                "{source}: rotation {} vs truth {}",
-                a.rotation_deg,
-                true_rotation_deg
-            );
-        }
-        assert!(
-            (fits_align.translation.0 - detected_align.translation.0).abs() < TRANSLATION_TOL_PX
-                && (fits_align.translation.1 - detected_align.translation.1).abs()
-                    < TRANSLATION_TOL_PX,
-            "translation must agree between the two star sources: detected {:?} vs fits {:?}",
-            detected_align.translation,
-            fits_align.translation
-        );
-        assert!(
-            (fits_align.rotation_deg - detected_align.rotation_deg).abs() < ROTATION_TOL_DEG,
-            "rotation must agree between the two star sources: detected {} vs fits {}",
-            detected_align.rotation_deg,
-            fits_align.rotation_deg
+            (a.translation.0 + dx).abs() < 0.05 && (a.translation.1 + dy).abs() < 0.05,
+            "the shift ({dx}, {dy}) is recovered within 0.05 px, got {:?}",
+            a.translation
         );
     }
 
-    /// The fits path is a genuine shortcut, not a slower detour dressed up
-    /// as one — pinned STRUCTURALLY (fix round 1, ruling C-18, item 4)
-    /// rather than by a timing bound (a `read_ms` threshold is inherently
-    /// flaky on a loaded CI runner and proves nothing about WHICH code ran,
-    /// only how long it took). The subject file here is FLAT — no stars at
-    /// all, confirmed by [`empty_and_flat_planes_yield_no_stars`] to detect
-    /// as an empty list — so a real detection could only return `[]`. If
-    /// [`detect_frame_stars`] instead returns EXACTLY [`stars_from_fits`]'s
-    /// own output for a synthetic fits list, the fits path is structurally
-    /// the only thing that could have produced it.
+    /// A frame whose list gives fewer usable stars than registration needs takes the too-few-stars outcome, as a
+    /// frame whose detection found too few did.
     #[test]
-    fn detect_frame_stars_with_fits_returns_exactly_the_fit_derived_list() {
+    fn a_frame_with_too_few_list_stars_takes_the_too_few_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, s, _) = pair(dir.path(), 25, 5.0, -3.0, 1.0, 1);
+        let cfg = RegistrationConfig::default();
+        let reference = reference_of(&r, &cfg);
+        let (mut fits, whole) = measured(&s);
+        fits.truncate(super::super::align::MIN_INLIERS - 1);
+        let reg = register_frame(
+            &reference,
+            &s,
+            &fits,
+            whole,
+            &cfg,
+            &AtomicBool::new(false),
+            None,
+            SeedPolicy::QuadFirst,
+            SCALE_RANGE,
+        )
+        .unwrap();
+        assert!(
+            matches!(reg.outcome, Err(AlignError::TooFewStars { subject, .. }) if subject == reg.detections),
+            "{:?}",
+            reg.outcome
+        );
+        // An empty list is the same outcome, not an error of the read.
+        let none = register_frame(
+            &reference,
+            &s,
+            &[],
+            true,
+            &cfg,
+            &AtomicBool::new(false),
+            None,
+            SeedPolicy::QuadFirst,
+            SCALE_RANGE,
+        )
+        .unwrap();
+        assert!(matches!(none.outcome, Err(AlignError::TooFewStars { subject: 0, .. })), "{:?}", none.outcome);
+    }
+
+    /// Issue #4's lists (`tests/fixtures/sparse-subject-seed/`: `x, y, flux`, brightest first, a 2 000-star reference
+    /// and two H-alpha subjects that keep 290 and 126 stars), now as the frames' stored star lists: the lists go
+    /// through registration's list reader and the quad seed's retry on the brightest stars of each list still
+    /// registers them (2d2823d). 0100 is across a meridian flip from the reference, 0123 is not.
+    #[test]
+    fn the_sparse_subject_retry_of_4_still_registers() {
+        use crate::stacking::measure::ADU_SCALE;
+        fn list(text: &str) -> Vec<StarFit> {
+            text.lines()
+                .skip(1)
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    let v: Vec<f64> = l.split(',').map(|c| c.trim().parse().unwrap()).collect();
+                    StarFit { x: v[0], y: v[1], signal: v[2] * ADU_SCALE as f64, ..super::super::detect::good_fit() }
+                })
+                .collect()
+        }
+        let reference_list = list(include_str!("../../../tests/fixtures/sparse-subject-seed/reference.csv"));
+        let geo = (6224usize, 4168usize);
+        let cfg = RegistrationConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let blank = dir.path().join("blank.fits");
+        // The reader only needs the frame's size from the file: a small stand-in, the lists carry the stars.
+        write_fits_f32(&blank, 16, 16, 1, &vec![0.1f32; 256], &[]).unwrap();
+        let reference = ReferenceStars {
+            stars: super::super::detect::stars_from_fits(&reference_list, true, &cfg.detection, cfg.max_stars),
+            width: geo.0,
+            height: geo.1,
+        };
+        assert_eq!(reference.stars.len(), 2000, "the reference list keeps its 2 000 stars through the cuts");
+        for (name, text, kept, rotation, translation) in [
+            (
+                "0100",
+                include_str!("../../../tests/fixtures/sparse-subject-seed/subject_Ha_2026-10-25_0100.csv"),
+                290,
+                -179.668,
+                (6381.2, 4274.2),
+            ),
+            (
+                "0123",
+                include_str!("../../../tests/fixtures/sparse-subject-seed/subject_Ha_2026-10-25_0123.csv"),
+                126,
+                0.013,
+                (55.7, -57.1),
+            ),
+        ] {
+            let subject_list = list(text);
+            let detected = detect_frame_stars(&blank, &cfg, &subject_list, true).unwrap();
+            assert_eq!(detected.stars.len(), kept, "{name}: the list's stars all read");
+            let sub = DetectedStars { width: geo.0, height: geo.1, ..detected };
+            let reg = register_detected(&reference, &sub, &cfg, None, SeedPolicy::QuadFirst, SCALE_RANGE);
+            let a = reg.outcome.unwrap_or_else(|e| panic!("{name} registers: {e}"));
+            assert!(a.rms_px < 0.2, "{name}: rms {}", a.rms_px);
+            assert!((a.rotation_deg - rotation).abs() < 0.01, "{name}: rotation {}", a.rotation_deg);
+            assert!(
+                (a.translation.0 - translation.0).abs() < 0.1 && (a.translation.1 - translation.1).abs() < 0.1,
+                "{name}: translation {:?}",
+                a.translation
+            );
+        }
+    }
+
+    /// The reader takes the frame's size from its header and the stars from the list alone: a flat frame, which a
+    /// detection could only have found empty, gives exactly [`stars_from_fits`]'s stars of the list.
+    #[test]
+    fn detect_frame_stars_returns_exactly_the_list_stars() {
         let dir = tempfile::tempdir().unwrap();
         let (w, h) = (64usize, 64usize);
         let flat = vec![0.05f32; w * h];
@@ -933,47 +928,14 @@ mod tests {
             .map(|i| StarFit {
                 x: 10.0 + i as f64 * 5.0,
                 y: 20.0 + i as f64 * 3.0,
-                background: 0.0,
-                amplitude: 5000.0,
-                fwhm_x: 3.0,
-                fwhm_y: 3.0,
-                fwtm_x: 6.0,
-                fwtm_y: 6.0,
-                theta: 0.0,
-                beta: 4.0,
-                residual: 0.01,
                 signal: 40000.0 + i as f64 * 1000.0,
-                area: 28.0,
-                peak5: f64::NAN,
-                sky_ring: f64::NAN,
-                sky_ring_sigma: f64::NAN,
-                sky_ring_n: 0,
-                ap_sum: f64::NAN,
-                snr: f64::NAN,
-                hfr: f64::NAN,
-                flags: crate::star_measure::StarFlags::default(),
-                fwhm_eff: None,
-                pre_snr: None,
-                sigma_d: None,
-                weight: 1.0,
+                ..super::super::detect::good_fit()
             })
             .collect();
-        let expected = stars_from_fits(&fits, &cfg.detection, cfg.max_stars);
-        assert!(!expected.is_empty(), "fixture fits must survive the cuts");
-
-        let out = detect_frame_stars(&path, &cfg, None, Some(&fits)).unwrap();
-        assert_eq!(
-            out.stars, expected,
-            "a flat field cannot have produced anything but the fit-derived list"
-        );
-        // `read_ms` is a report line only now (fix round 1, item 4) — not
-        // asserted. It should still be a header-only `PlaneReader::open`
-        // (microseconds), never a full-plane read, but timing is not a
-        // structural proof and the assertion above is.
-        eprintln!(
-            "detect_frame_stars_with_fits_returns_exactly_the_fit_derived_list: \
-             read_ms={} (report only)",
-            out.read_ms
-        );
+        let expected = stars_from_fits(&fits, true, &cfg.detection, cfg.max_stars);
+        assert_eq!(expected.len(), 5, "the fixture fits survive the cuts");
+        let out = detect_frame_stars(&path, &cfg, &fits, true).unwrap();
+        assert_eq!(out.stars, expected);
+        assert_eq!((out.width, out.height), (w, h));
     }
 }

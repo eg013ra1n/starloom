@@ -1756,8 +1756,25 @@ fn register_recovers_the_injected_shifts() {
     assert_eq!(again, report.weights);
 }
 
+/// A reference outside the frames has no star list of its own in the working folder: registration runs no detection
+/// (spec 5.3), so it refuses the frame with the reason, and measuring the reference first (its list copied beside the
+/// frames', as a user who ran `measure` on it would have) is what lets it register.
 #[test]
-fn register_accepts_a_reference_outside_the_frames() {
+fn register_refuses_a_reference_outside_the_frames_that_has_no_star_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
+    let outside = field_frame(&tmp.path().join("elsewhere").join("reference.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &[]);
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let err = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside), &c, false).unwrap_err();
+    assert!(format!("{err:#}").contains("no readable star list"), "{err:#}");
+    assert!(!register_dir(&work).exists(), "a refused run leaves no stage folder");
+}
+
+#[test]
+fn register_accepts_a_reference_outside_the_frames_whose_star_list_is_there() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -1766,6 +1783,13 @@ fn register_accepts_a_reference_outside_the_frames() {
     let outside = field_frame(&tmp.path().join("elsewhere").join("reference.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &wcs);
     let c = cfg();
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    // The reference measured on its own, its list placed where `register` reads a frame's.
+    let other = tmp.path().join("work-reference");
+    measure(&env.ctx(&other), &c, &[outside.clone()], None, false).unwrap();
+    let list = athf_path(&other, &outside, 0);
+    let placed = athf_path(&work, &outside, 0);
+    std::fs::create_dir_all(placed.parent().unwrap()).unwrap();
+    std::fs::copy(&list, &placed).unwrap();
     let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside.clone()), &c, true).unwrap();
 
     assert_eq!(report.transforms.reference, outside);
@@ -2009,7 +2033,7 @@ fn doctor_fits(work: &Path, frame: &Path) {
 }
 
 #[test]
-fn registration_reads_measures_fits_for_a_one_plane_group_and_detects_for_any_other() {
+fn registration_reads_every_frames_stored_list_whatever_the_plane_count() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -2038,19 +2062,34 @@ fn registration_reads_measures_fits_for_a_one_plane_group_and_detects_for_any_ot
     let d = moved(clean[1], ref_doctored[1]);
     assert!((0.3..0.7).contains(&d), "frame 1 moved {d} px against a doctored reference");
 
-    // One frame of the group with a second plane switches the whole group to detection (Athenaeum reuses the fits only
-    // when the group's stage-one planes are 1): the doctored fits are not read, though frame 3 is still one plane.
+    // A frame of the group with a second plane does not switch the group to anything: every frame's stars are its
+    // stored list (an OSC frame carries the one list on every plane), so the doctored lists are read as before.
     let _ = std::fs::remove_dir_all(measure_dir(&work));
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    doctor_fits(&work, &frames[3]);
     doctor_fits(&work, &frames[0]);
     let mut mixed = measured.clone();
     let extra = mixed.frames[5].measurement.as_ref().unwrap().channels[0].clone();
     mixed.frames[5].measurement.as_mut().unwrap().channels.push(extra);
-    let by_detection = centre_maps(&register(&env.ctx(&work), &frames, &mixed, &reference, &c, false).unwrap());
-    for k in 1..5 {
-        assert!(moved(clean[k], by_detection[k]) < 0.05, "frame {k} moved {} px", moved(clean[k], by_detection[k]));
-    }
+    let by_list = centre_maps(&register(&env.ctx(&work), &frames, &mixed, &reference, &c, false).unwrap());
+    let d = moved(clean[1], by_list[1]);
+    assert!((0.3..0.7).contains(&d), "frame 1 moved {d} px against a doctored reference list, a second plane or not");
+}
+
+#[test]
+fn a_frame_without_its_star_list_cannot_be_registered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"));
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let reference = ReferenceChoice::File(frames[0].clone());
+    // No detection stands in for a missing list: the frame's row says why, the reference is still registered.
+    std::fs::remove_file(athf_path(&work, &frames[3], 0)).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &reference, &c, false).unwrap();
+    let row = &report.transforms.frames[3];
+    assert!(!row.ok && row.error.as_deref().unwrap_or("").contains("no readable star list"), "{row:?}");
+    assert!(report.transforms.frames.iter().enumerate().all(|(k, t)| k == 3 || t.ok));
 }
 
 #[test]

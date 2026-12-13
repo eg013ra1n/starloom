@@ -3,9 +3,9 @@
 //! This mirrors Athenaeum's Register stage (`register_group_pass`, then `reweigh_groups`) for one group, without the
 //! catalog, the two-pass reference pick, the plate-solve seed and the project grid (P2-R3). The reference is a file
 //! the user names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]).
-//! Each included frame's stars are detected (a single-plane frame reuses Measure's `.athf` fits instead of detecting
-//! again, as Athenaeum's mono path does) and aligned onto the reference's; the reference itself, when it is one of the
-//! frames, gets the identity.
+//! Each included frame's stars are read from its star list, Measure's `.p0.athf` (a mono frame and an OSC frame alike;
+//! no detection runs here) and aligned onto the reference's; the reference itself, when it is one of the frames, gets
+//! the identity.
 //!
 //! Products, under `<work>/register/`:
 //! - `transforms.json`: one row per frame, with its map ([`TransformsReport`]);
@@ -20,7 +20,7 @@
 //! A frame that fails to register is excluded when `selection.exclude_on_registration_failure` is set (its row says
 //! why) and refuses the run otherwise, as Athenaeum's run does. A frame that Measure's selection left out is not
 //! registered; its row says so, and a later command that includes it under another config asks for this command again
-//! (P2-R24). Everything that decodes a pixel or detects a star runs on the context's pool (SL-9).
+//! (P2-R24). Everything that decodes a pixel runs on the context's pool (SL-9).
 
 use std::path::{Path, PathBuf};
 
@@ -42,10 +42,8 @@ use crate::pipeline::measure::athf_in;
 use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage, SLM_CFG, SLM_PLV, SLM_VER};
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
-use crate::stacking::fits_artifact::read_fits;
-use crate::stacking::psf_signal::StarFit;
-use crate::stacking::register::align::{model_name, Alignment, SeedPolicy, MIN_INLIERS};
-use crate::stacking::register::detect::stars_from_fits;
+use crate::stacking::fits_artifact::{read_fits, FitsArtifact};
+use crate::stacking::register::align::{model_name, Alignment, SeedPolicy};
 use crate::stacking::register::frame::{
     detect_frame_stars, identity_registration, reference_stars, register_detected, FrameRegistration, ReferenceStars,
 };
@@ -136,25 +134,15 @@ fn pick_auto(finished: &MeasureReport) -> Result<usize> {
         .ok_or_else(|| anyhow!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE"))
 }
 
-/// A single-plane frame's own Measure fits, for detection to reuse (`resolve_register_fits`): `None` when the file is
-/// missing or unreadable, or when the cuts leave too few stars to align on (detection then runs, as in Athenaeum).
-fn frame_fits(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> Option<Vec<StarFit>> {
+/// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
+/// every plane). A missing or unreadable list is an error, logged here and returned: registration runs no detection
+/// of its own, so a frame without its list cannot be registered (spec 5.3).
+fn frame_list(fits_root: &Path, file: &Path) -> Result<FitsArtifact> {
     let path = athf_in(fits_root, frame_stem(file), 0);
-    let fits = match read_fits(&path) {
-        Ok(artifact) => artifact.fits,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "register: no readable fits artifact; detecting");
-            return None;
-        }
-    };
-    // The same cut and truncation detection's own fits branch will run, judged here rather than discovered after
-    // RANSAC.
-    let usable = stars_from_fits(&fits, &cfg.registration.detection, cfg.registration.max_stars).len();
-    if usable < MIN_INLIERS {
-        tracing::warn!(path = %file.display(), count = usable, "register: fits artifact has too few usable stars after cuts; detecting");
-        return None;
-    }
-    Some(fits)
+    read_fits(&path).map_err(|e| {
+        tracing::error!(path = %path.display(), frame = %file.display(), error = %e, "register: the frame's star list cannot be read");
+        anyhow!("no readable star list for {} at {} ({e}); run measure first", file.display(), path.display())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -394,15 +382,12 @@ fn run(
     };
     // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
     keep_named_reference(ctx, &mut finished, ref_idx.filter(|_| pinned).map(|i| files[i].as_path()))?;
-    // Measure's fits seed a frame's stars only when every frame of the group is one plane (Athenaeum reuses them when
-    // the group's stage-one planes are 1); a reference outside the stack gets fresh detection and supplies stars and
-    // grid only (P2-R3).
-    let reuse_fits = finished.frames.iter().filter_map(|f| f.measurement.as_ref()).all(|m| m.channels.len() == 1);
-    let ref_planes = ref_idx.and_then(|i| finished.frames[i].measurement.as_ref()).map(|m| m.channels.len());
+    // Every frame's stars, the reference's too, come from its stored star list (spec 5.3); a reference outside the stack
+    // supplies stars and grid only (P2-R3) and needs its list like any frame.
     let fits_root = finished.fits_root(ctx.work_dir);
-    let ref_fits = if reuse_fits && ref_planes == Some(1) { frame_fits(&fits_root, &ref_file, cfg) } else { None };
-    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, Some(&ctx.pool), ref_fits.as_deref())
-        .map_err(|e| anyhow!("reference star detection failed for {}: {e}", ref_file.display()))?;
+    let ref_list = frame_list(&fits_root, &ref_file)?;
+    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_list.fits, ref_list.whole)
+        .map_err(|e| anyhow!("reference stars failed for {}: {e}", ref_file.display()))?;
     let (ref_w, ref_h) = (ref_stars.width, ref_stars.height);
     let ref_facts: Option<FrameFacts> = match ref_idx {
         Some(i) => sources.get(&files[i]).cloned(),
@@ -461,7 +446,6 @@ fn run(
                 &sources,
                 f,
                 Some(i) == ref_idx,
-                reuse_fits,
                 write_registered_files.then(|| RegisteredOut {
                     dir: part_dir.join(REGISTERED_DIR),
                     wcs: &reference_wcs,
@@ -558,7 +542,7 @@ fn run(
     Ok(RegisterReport { transforms, weights, registered })
 }
 
-/// Registers one frame: its stars (Measure's fits for a single-plane frame, else detection), the alignment onto the
+/// Registers one frame: its stars (its stored star list), the alignment onto the
 /// reference, and its registered copy when asked. The reference itself gets the identity.
 #[allow(clippy::too_many_arguments)]
 fn register_one(
@@ -570,7 +554,6 @@ fn register_one(
     sources: &FrameMap<FrameFacts>,
     frame: &MeasureFrame,
     is_reference: bool,
-    reuse_fits: bool,
     registered_out: Option<RegisteredOut<'_>>,
 ) -> Outcome {
     let registration = if is_reference {
@@ -582,9 +565,8 @@ fn register_one(
             // The gate and the order of Athenaeum's `registration_gate_and_hint`, with no plate-solve hint.
             let gate = scale_gate_for(frame_scale, ref_scale);
             let policy = if ratio_wants_seed(scale_ratio_for(frame_scale, ref_scale)) { SeedPolicy::WcsFirst } else { SeedPolicy::QuadFirst };
-            let planes = frame.measurement.as_ref().map_or(0, |m| m.channels.len());
-            let fits = if reuse_fits && planes == 1 { frame_fits(fits_root, &frame.file, cfg) } else { None };
-            let detected = detect_frame_stars(&frame.file, &cfg.registration, Some(&ctx.pool), fits.as_deref())
+            let list = frame_list(fits_root, &frame.file).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
+            let detected = detect_frame_stars(&frame.file, &cfg.registration, &list.fits, list.whole)
                 .map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
             if ctx.check_cancelled().is_err() {
                 return Err("registration cancelled".to_string());

@@ -399,13 +399,18 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let ref_path = write_mono(d, "reference.fits", 256, 256, &reference_plane);
     let sub_path = write_mono(d, "subject.fits", 256, 256, &subject_plane);
     let cfg = RegistrationConfig::default();
+    // Registration reads each frame's stored star list (spec 5.3), the list Measure writes: both frames are measured.
+    let reg_opts = MeasureOptions::for_test(9_000);
+    let (ref_m, ref_fits) = measure_frame_full(&ref_path, None, &reg_opts, Some(pool), &cancel, None).unwrap();
+    let (sub_m, sub_fits) = measure_frame_full(&sub_path, None, &reg_opts, Some(pool), &cancel, None).unwrap();
     let reg = pool.install(|| {
-        let reference = reference_stars(&ref_path, &cfg, Some(pool), None).unwrap();
+        let reference = reference_stars(&ref_path, &cfg, &ref_fits, ref_m.channels[0].whole).unwrap();
         register_frame(
             &reference,
             &sub_path,
+            &sub_fits,
+            sub_m.channels[0].whole,
             &cfg,
-            Some(pool),
             &cancel,
             None,
             SeedPolicy::QuadFirst,

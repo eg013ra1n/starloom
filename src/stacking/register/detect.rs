@@ -1,8 +1,8 @@
-//! Registration stars (spec §3.1): the detector with Moffat centroid
-//! refinement on a luminance plane, then the saturation / eccentricity /
-//! SNR cuts and the brightest-`maxStars` truncation.
+//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the saturation /
+//! eccentricity / SNR cuts and the brightest-`maxStars` truncation. Registration runs no detection of its own;
+//! [`detect_stars`] is what is left of the old detector, kept for local normalization's detection fallback until
+//! that goes (the one-yardstick port).
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use astroimage::ImageAnalyzer;
@@ -20,7 +20,7 @@ pub const SATURATION: f32 = 0.95;
 /// would fail the saturation cut after the `ADU_SCALE` multiply.
 pub const NATIVE_UNITS_MAX: f32 = 1.5;
 
-/// One registration star: a detected, centroid-refined point source on a luminance plane.
+/// One registration star: a point source of the frame's star list (a fit's centre, flux and widths).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Star {
     /// Centroid column in pixels: the detector's weighted mean of pixel column indices, so 0-based with integers at
@@ -36,48 +36,13 @@ pub struct Star {
     pub sigma: Option<(f64, f64)>,
 }
 
-/// `0.25 R + 0.5 G + 0.25 B` for three planes, the plane itself for one,
-/// the plain mean otherwise. Planes are row-major `width × height`.
-///
-/// A single plane needs no combination at all (perf tier A Task 3): the
-/// mono case borrows the caller's slice (`Cow::Borrowed`) instead of
-/// copying it into a fresh `Vec` via `to_vec()`. [`detect_stars`] — the
-/// only real reader of the result — only ever reads `lum`, never mutates
-/// or takes ownership of it (it builds its own ADU-scaled buffer instead),
-/// so the borrow is sound for as long as the caller keeps its own plane
-/// data alive; `register/frame.rs`'s `reference_stars`/`detect_frame_stars`
-/// keep the read planes in scope across both this call and the
-/// `detect_stars` call that follows it for exactly that reason.
-pub fn luminance<'a>(planes: &[&'a [f32]]) -> Cow<'a, [f32]> {
-    match planes {
-        [p] => Cow::Borrowed(*p),
-        [r, g, b] => Cow::Owned(
-            r.iter()
-                .zip(g.iter())
-                .zip(b.iter())
-                .map(|((r, g), b)| 0.25 * r + 0.5 * g + 0.25 * b)
-                .collect(),
-        ),
-        [] => Cow::Owned(Vec::new()),
-        _ => {
-            let k = 1.0 / planes.len() as f32;
-            let mut acc = vec![0.0f32; planes[0].len()];
-            for p in planes {
-                for (a, v) in acc.iter_mut().zip(p.iter()) {
-                    *a += k * v;
-                }
-            }
-            Cow::Owned(acc)
-        }
-    }
-}
-
-/// Detect registration stars on one luminance plane in native units. The
+/// Detect stars on one plane in native units. Registration no longer calls this (it reads the frame's star list,
+/// [`stars_from_fits`]); local normalization's detection fallback still does, and goes with it. The
 /// detector runs on an ADU-scaled copy (its thresholds are tuned for 16-bit
 /// data); results come back in pixel coordinates and native flux.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-pub fn detect_stars(
+pub(crate) fn detect_stars(
     lum: &[f32],
     w: usize,
     h: usize,
@@ -98,9 +63,7 @@ pub fn detect_stars(
     // `lum.iter().copied().filter(f32::is_finite).fold(0.0, f32::max)`, and
     // `scaled` is bit-identical to the old `lum.iter().map(|v| v *
     // ADU_SCALE).collect()`. `lum` is now the ONLY buffer this function
-    // reads and `scaled` the only one it allocates — `luminance`'s own
-    // single-plane case no longer allocates a second copy upstream (see its
-    // doc comment).
+    // reads and `scaled` the only one it allocates.
     let mut max = 0.0f32;
     let scaled: Vec<f32> = lum
         .iter()
@@ -213,36 +176,31 @@ pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool
 /// weighted pairing (`pair_projected`) to use identically either way.
 const FWHM_TO_SIGMA: f64 = 2.354_820_045_030_949_3;
 
-/// Turn one plane's accepted PSF fits (Tier C Task 3, spec §7, ruling C-6)
-/// into a registration star list, in the same shape [`detect_stars`]
-/// itself returns: `passes_register_cuts` applied per fit (this
-/// detector's own saturation/eccentricity/SNR cuts — Measure's own
-/// acceptance does not reject those the way this module always has),
-/// sorted brightest-first, truncated to `max_stars`. Mono frames only — a
-/// single-plane frame's luminance IS the measured plane, so the fitted
-/// centroid already IS the plane's own detection; an OSC (multi-plane)
-/// frame has no single luminance fit to reuse this way (the caller decides
-/// mono vs OSC — see [`crate::stacking::register::frame::detect_frame_stars`]).
+/// Turn the frame's star list into its registration stars (spec 5.3): the weight-1 fits chosen by the stored flags
+/// and never by testing a weight (F2 #8), [`passes_register_cuts`] applied per fit, sorted brightest-first and
+/// truncated to `max_stars`.
 ///
-/// Fix round 1 (ruling C-18, item 2): [`Star::flux`] is `fit.signal /
-/// ADU_SCALE`, NOT the raw `fit.signal` — [`StarFit`]'s fields are
-/// ADU-scaled (`measure::measure_plane_with_seeds` fits at exactly that
-/// scale, the same convention `passes_register_cuts`'s own saturation
-/// check above already uses), while [`detect_stars`] stores `s.flux /
-/// ADU_SCALE`, the NATIVE `[0, 1]`-ish domain. A fit-derived star that
-/// skipped the division would carry a flux ~65535× too large — silently
-/// wrong for any caller that reads `Star.flux` absolutely rather than as a
-/// same-list ranking key (`ln::scale::to_seed` does exactly that).
+/// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every accepted fit. A
+/// list that binds (is not whole) carries the block, the fits with the `BLOCK` bit: the fits visited until the
+/// brightest voters are counted, the same stars in every frame of a group. A rest fit is a per-frame sample and
+/// would match poorly across frames, so it is left out. A mono frame's list and an OSC frame's alike: an OSC list's
+/// positions are native mosaic pixels, which are the debayered image's own.
 ///
-/// `pub` for the star measurement lab's probe (Athenaeum's `star_probe` example); the
-/// run calls it from inside the crate.
+/// [`Star::flux`] is `fit.signal / ADU_SCALE` (ruling C-18, item 2): a [`StarFit`]'s fields are ADU-scaled
+/// (`measure` fits at exactly that scale), where a [`Star`] is in the native `[0, 1]`-ish domain, so a caller that
+/// reads `Star.flux` absolutely and not as a same-list ranking key gets the native figure.
+///
+/// `pub` for the star measurement lab's probe (Athenaeum's `star_probe` example); the run calls it from inside the
+/// crate.
 pub fn stars_from_fits(
     fits: &[StarFit],
+    whole: bool,
     cfg: &DetectionConfig,
     max_stars: usize,
 ) -> Vec<Star> {
     let mut stars: Vec<Star> = fits
         .iter()
+        .filter(|fit| whole || fit.flags.block())
         .filter(|fit| passes_register_cuts(fit, cfg))
         .map(|fit| {
             let (sx, sy) = (fit.fwhm_x / FWHM_TO_SIGMA, fit.fwhm_y / FWHM_TO_SIGMA);
@@ -260,43 +218,48 @@ pub fn stars_from_fits(
 }
 
 #[cfg(test)]
+/// A [`StarFit`] with every field defaulted to a "good" value — the
+/// tests below flip exactly one field per case.
+pub(crate) fn good_fit() -> StarFit {
+    StarFit {
+        x: 100.0,
+        y: 100.0,
+        background: 100.0,
+        amplitude: 5000.0,
+        fwhm_x: 3.0,
+        fwhm_y: 3.0,
+        fwtm_x: 6.0,
+        fwtm_y: 6.0,
+        theta: 0.0,
+        beta: 4.0,
+        residual: 0.02,
+        signal: 40000.0,
+        area: 28.0,
+        peak5: f64::NAN,
+        sky_ring: f64::NAN,
+        sky_ring_sigma: f64::NAN,
+        sky_ring_n: 0,
+        ap_sum: f64::NAN,
+        snr: f64::NAN,
+        hfr: f64::NAN,
+        flags: crate::star_measure::StarFlags::default(),
+        fwhm_eff: None,
+        pre_snr: None,
+        sigma_d: None,
+        weight: 1.0,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::star_measure::StarFlags;
     use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
 
     fn near(stars: &[Star], x: f64, y: f64, r: f64) -> Option<&Star> {
         stars
             .iter()
             .find(|s| (s.x - x).abs() <= r && (s.y - y).abs() <= r)
-    }
-
-    #[test]
-    fn luminance_weights_and_passthrough() {
-        let r = [1.0f32, 0.0, 0.0];
-        let g = [0.0f32, 1.0, 0.0];
-        let b = [0.0f32, 0.0, 1.0];
-        let rgb = luminance(&[&r, &g, &b]);
-        assert_eq!(&*rgb, [0.25, 0.5, 0.25].as_slice());
-        assert!(
-            matches!(rgb, Cow::Owned(_)),
-            "the 3-plane combination must allocate"
-        );
-        let mono = luminance(&[&r]);
-        assert_eq!(&*mono, r.as_slice());
-        assert!(
-            matches!(mono, Cow::Borrowed(_)),
-            "a single plane must not allocate"
-        );
-    }
-
-    /// Perf tier A Task 3: the single-plane case must not copy — the
-    /// returned slice's data pointer is the ORIGINAL plane's, not a fresh
-    /// allocation with equal (but distinct) contents.
-    #[test]
-    fn luminance_borrows_the_single_plane_zero_copy() {
-        let p = [1.0f32, 2.0, 3.0, 4.0];
-        let lum = luminance(&[&p]);
-        assert_eq!(lum.as_ref().as_ptr(), p.as_ptr());
     }
 
     #[test]
@@ -389,9 +352,8 @@ mod tests {
         .is_empty());
     }
 
-    /// Perf tier A Task 3: `detect_stars` on a one-plane luminance must
-    /// keep returning exactly the same `Vec<Star>` after the `luminance`
-    /// borrow + fused max/ADU-scale pass. The expected values were captured
+    /// Perf tier A Task 3: `detect_stars` on one plane must keep returning
+    /// exactly the same `Vec<Star>` after the fused max/ADU-scale pass. The expected values were captured
     /// from this SAME field/seed run through the pre-refactor implementation
     /// (Athenaeum commit `df219c49`, `crates/athenaeum-core/src/stacking/register/
     /// detect.rs`, before this task's own commit). A change to detection, the ADU scale, or the
@@ -532,38 +494,6 @@ mod tests {
         );
     }
 
-    /// A [`StarFit`] with every field defaulted to a "good" value — the
-    /// tests below flip exactly one field per case.
-    fn good_fit() -> StarFit {
-        StarFit {
-            x: 100.0,
-            y: 100.0,
-            background: 100.0,
-            amplitude: 5000.0,
-            fwhm_x: 3.0,
-            fwhm_y: 3.0,
-            fwtm_x: 6.0,
-            fwtm_y: 6.0,
-            theta: 0.0,
-            beta: 4.0,
-            residual: 0.02,
-            signal: 40000.0,
-            area: 28.0,
-            peak5: f64::NAN,
-            sky_ring: f64::NAN,
-            sky_ring_sigma: f64::NAN,
-            sky_ring_n: 0,
-            ap_sum: f64::NAN,
-            snr: f64::NAN,
-            hfr: f64::NAN,
-            flags: crate::star_measure::StarFlags::default(),
-            fwhm_eff: None,
-            pre_snr: None,
-            sigma_d: None,
-            weight: 1.0,
-        }
-    }
-
     #[test]
     fn passes_register_cuts_keeps_a_good_fit() {
         assert!(passes_register_cuts(
@@ -614,7 +544,7 @@ mod tests {
     #[test]
     fn stars_from_fits_converts_position_flux_and_sigma() {
         let fit = good_fit();
-        let stars = stars_from_fits(&[fit], &DetectionConfig::default(), 10);
+        let stars = stars_from_fits(&[fit], true, &DetectionConfig::default(), 10);
         assert_eq!(stars.len(), 1);
         let s = &stars[0];
         assert_eq!((s.x, s.y), (fit.x, fit.y));
@@ -649,6 +579,7 @@ mod tests {
         };
         let stars = stars_from_fits(
             &[good_fit(), saturated, elongated],
+            true,
             &DetectionConfig::default(),
             10,
         );
@@ -669,12 +600,64 @@ mod tests {
             signal: 50.0,
             ..good_fit()
         };
-        let stars = stars_from_fits(&[dim, bright, mid], &DetectionConfig::default(), 2);
+        let stars = stars_from_fits(&[dim, bright, mid], true, &DetectionConfig::default(), 2);
         assert_eq!(stars.len(), 2);
         // Native domain (ruling C-18, item 2) — divided by `ADU_SCALE`,
         // but the ORDER (and which two of the three survive truncation)
         // is unaffected by that positive monotonic rescale.
         assert_eq!(stars[0].flux, 90.0 / ADU_SCALE as f64);
         assert_eq!(stars[1].flux, 50.0 / ADU_SCALE as f64);
+    }
+
+    /// A fit of a list that binds, with the block bit set or not.
+    fn listed(x: f64, block: bool) -> StarFit {
+        let flags = if block { StarFlags::VOTER | StarFlags::BLOCK } else { StarFlags::VOTER };
+        StarFit { x, flags, ..good_fit() }
+    }
+
+    /// Spec 5.3: a list that is not whole carries a block, the same stars in every frame of a group, and registration
+    /// reads the block only: a rest fit is a per-frame sample and would match poorly across frames.
+    #[test]
+    fn a_binding_list_gives_registration_its_block_only() {
+        let fits = [listed(10.0, true), listed(20.0, false), listed(30.0, true), listed(40.0, false)];
+        let stars = stars_from_fits(&fits, false, &DetectionConfig::default(), 100);
+        let mut xs: Vec<f64> = stars.iter().map(|s| s.x).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, vec![10.0, 30.0], "only the BLOCK fits of a list that is not whole");
+    }
+
+    /// A whole list carries every weight 1 and no block bit is needed: every accepted fit is read, whatever its flags.
+    #[test]
+    fn a_whole_list_gives_registration_every_accepted_fit() {
+        let fits = [listed(10.0, true), listed(20.0, false), listed(30.0, true), listed(40.0, false)];
+        let stars = stars_from_fits(&fits, true, &DetectionConfig::default(), 100);
+        assert_eq!(stars.len(), 4);
+        // A fit that was never a voter is read too: the choice is the stored flags, never the weight's value.
+        let plain = StarFit { x: 50.0, flags: StarFlags::default(), weight: 1.0, ..good_fit() };
+        assert_eq!(stars_from_fits(&[plain], true, &DetectionConfig::default(), 100).len(), 1);
+    }
+
+    /// The choice is made by the stored `whole` flag and the `BLOCK` bit, never by testing a weight: a block fit
+    /// whose stored weight is not 1 is still in, a rest fit whose weight reads 1 is still out.
+    #[test]
+    fn the_block_is_chosen_by_the_flag_not_by_the_weight() {
+        let block_light = StarFit { weight: 0.37, ..listed(10.0, true) };
+        let rest_one = StarFit { weight: 1.0, ..listed(20.0, false) };
+        let stars = stars_from_fits(&[block_light, rest_one], false, &DetectionConfig::default(), 100);
+        assert_eq!(stars.len(), 1);
+        assert_eq!(stars[0].x, 10.0);
+    }
+
+    /// The eccentricity cut reads the fit's raw `StarFit::eccentricity()` against `max_eccentricity`; the Rice-debiased
+    /// figure of the shape statistic (which `sigma_d` feeds) never loosens it.
+    #[test]
+    fn registration_cuts_read_the_raw_eccentricity() {
+        let cfg = DetectionConfig::default();
+        let fit = StarFit { fwhm_x: 7.0, fwhm_y: 2.0, sigma_d: Some(0.6), ..good_fit() };
+        assert!(fit.eccentricity() > cfg.max_eccentricity as f64, "the raw figure is over the cut: {}", fit.eccentricity());
+        assert!(!passes_register_cuts(&fit, &cfg), "a large sigma_d, which a debias would read, changes nothing");
+        let round = StarFit { fwhm_x: 3.0, fwhm_y: 2.6, sigma_d: Some(0.6), ..good_fit() };
+        assert!(round.eccentricity() <= cfg.max_eccentricity as f64);
+        assert!(passes_register_cuts(&round, &cfg));
     }
 }
