@@ -142,6 +142,13 @@ impl<'de> MapAccess<'de> for Fields<'de> {
 /// Reads a tagged, versioned JSON file. It refuses a file that is not `tag` or whose version is not `version`
 /// ("made by another starloom: <tag> version N, this build reads M"). A `null` float reads as NaN (module docs).
 pub(crate) fn read_versioned<T: DeserializeOwned>(path: &Path, tag: &str, version: u32) -> Result<T> {
+    read_versioned_from(path, tag, version, version)
+}
+
+/// As [`read_versioned`], for a format whose versions `oldest` to `newest` all decode (a version that only dropped a
+/// key: the old file simply has it, and serde ignores it).
+pub(crate) fn read_versioned_from<T: DeserializeOwned>(path: &Path, tag: &str, oldest: u32, newest: u32) -> Result<T> {
+    let version = newest;
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let refused = |what: String, e: serde_json::Error| anyhow::Error::from(Refusal::new(format!("{} {what}: {e}", path.display())));
     let head: Head = serde_json::from_str(&text).map_err(|e| refused("is not a starloom file".to_string(), e))?;
@@ -149,7 +156,7 @@ pub(crate) fn read_versioned<T: DeserializeOwned>(path: &Path, tag: &str, versio
         refuse!("{} is not a {tag} file (format {:?})", path.display(), head.format.as_deref().unwrap_or("none"));
     }
     match head.version {
-        Some(v) if v == u64::from(version) => {}
+        Some(v) if (u64::from(oldest)..=u64::from(newest)).contains(&v) => {}
         found => refuse!(
             "{}: made by another starloom: {tag} version {}, this build reads {version}",
             path.display(),
@@ -211,9 +218,9 @@ mod tests {
     fn measurement() -> FrameMeasurement {
         let channel = ChannelMeasurement {
             stars_detected: 120,
-            stars_fitted: 100,
-            fwhm_px: 2.0 / 3.0,
-            eccentricity: 0.123_456_789_012_345_6,
+            stars_fitted: 100.0,
+            fwhm_px: Some(2.0 / 3.0),
+            eccentricity: Some(0.123_456_789_012_345_6),
             aperture_correction: Some(1.07),
             ..ChannelMeasurement::default()
         };
@@ -349,8 +356,8 @@ mod tests {
         assert_eq!(back, report);
         assert_eq!(back.group_beta.unwrap().to_bits(), report.group_beta.unwrap().to_bits());
         assert_eq!(
-            back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.to_bits(),
-            report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.to_bits()
+            back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits),
+            report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits)
         );
         set_version(&path, 2);
         assert_refuses_version(MeasureReport::read(&path).unwrap_err(), MEASURE_REPORT_FORMAT);
@@ -433,8 +440,8 @@ mod tests {
         assert_eq!(back.group_beta, None);
         assert!(back.frames[0].weight.as_ref().unwrap().channels[0].is_nan());
         // Every finite number is untouched.
-        assert_eq!(b.fwhm_px.to_bits(), f.fwhm_px.to_bits());
-        assert_eq!(b.eccentricity.to_bits(), f.eccentricity.to_bits());
+        assert_eq!(b.fwhm_px.map(f64::to_bits), f.fwhm_px.map(f64::to_bits));
+        assert_eq!(b.eccentricity.map(f64::to_bits), f.eccentricity.map(f64::to_bits));
         assert_eq!(back.frames[0].file, report.frames[0].file);
         assert_eq!(back.config, report.config);
         // A file written by serde_json itself reads the same way.

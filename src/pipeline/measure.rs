@@ -1,16 +1,13 @@
 //! The `measure` stage: stars, noise and background of every calibrated frame, then the weights and the selection.
 //!
-//! This mirrors Athenaeum's Measure stage (`stage_measure`) for one group, without the catalog. Under the default star
-//! profile (`psfModel = auto`) a frame is measured in two passes: pass 1 gives every frame its own Moffat β and is spilled
-//! to `<work>/measure/pass1/`; the group β is the lower median of every plane's own β; pass 2 fits every frame at that one
-//! β, so no frame's flux is compared across the group at a β of its own. A fixed profile (`moffat4`, `moffat=<β>`)
-//! measures a frame in one pass. Both leave the same products under `<work>/measure/`:
+//! This mirrors Athenaeum's Measure stage (`stage_measure`) for one group, without the catalog. A frame is measured
+//! in one pass: one star list per frame (a mono or three-plane frame on its plane, an OSC frame on its mosaic's green
+//! sites), shared by every channel. The stage leaves these products under `<work>/measure/`:
 //!
 //! - `measure.json`: the frames' measurements as the module made them (before the group's aperture-correction fold),
-//!   the weights, the selection and the group β ([`MeasureReport`]);
+//!   the weights and the selection ([`MeasureReport`]);
 //! - `measure.csv`: one row per frame and channel with the folded values ([`MEASURE_CSV_COLUMNS`]);
-//! - `fits/<stem>.p<plane>.athf`: every plane's accepted star fits, the file registration and normalization reuse;
-//! - `pass1/<stem>.athm`: the first-pass spills (the `auto` profile only);
+//! - `fits/<stem>.p<plane>.athf`: the frame's accepted star fits, the file registration and normalization reuse;
 //! - with `stars_csv`, `stars/<stem>.p<plane>.csv`: every [`StarFit`] field of every accepted star.
 //!
 //! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection, computed
@@ -34,7 +31,6 @@ use astroimage::header::{normalize_keyword, read_header_key_map, FrameFacts, Hea
 use crate::calibration_library::flat_cards::slm_cscl;
 use crate::geometry::header_pixel_scale_arcsec;
 use crate::integration::plane_reader::PlaneReader;
-use crate::integration::IntegrationError;
 use crate::pipeline::formats::{
     commit_stage, part_path, source_facts, Entry, GroupC, Manifest, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS,
     MEASURE_REPORT_FILE,
@@ -44,11 +40,10 @@ use crate::pipeline::{frame_stem, order_lights, warn_user, Ctx, FrameMap, Stage}
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::write_fits;
 use crate::stacking::measure::{
-    channel_c_inputs, channel_c_summary, measure_frame_full, measure_frame_pass1_gain, measure_frame_pass2,
-    substitute_group_c, ChannelMeasurement, FrameMeasurement, FramePass1, MeasureOptions, SeedOverride,
+    channel_c_inputs, channel_c_summary, measure_frame_full, substitute_group_c, ChannelMeasurement, FrameMeasurement,
+    MeasureOptions,
 };
-use crate::stacking::pass1_artifact::{read_pass1, write_pass1};
-use crate::stacking::psf_signal::{group_beta, PsfModel, StarFit};
+use crate::stacking::psf_signal::StarFit;
 use crate::stacking::weights::{
     compute_weights, defers_weight_gate, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
     WeightMode,
@@ -58,8 +53,6 @@ use crate::stacking::weights::{
 pub const MEASURE_DIR: &str = "measure";
 /// The folder of a stage's `.athf` star-fit files, under [`MEASURE_DIR`].
 const FITS_DIR: &str = "fits";
-/// The folder of the first-pass spills, under [`MEASURE_DIR`].
-const PASS1_DIR: &str = "pass1";
 /// The folder of the optional per-star CSVs, under [`MEASURE_DIR`].
 const STARS_DIR: &str = "stars";
 /// The `measure.csv` file name, under [`MEASURE_DIR`].
@@ -86,18 +79,8 @@ pub fn athf_path(work_dir: &Path, frame: &Path, plane: usize) -> PathBuf {
     athf_in(&measure_dir(work_dir), frame_stem(frame), plane)
 }
 
-/// Where `measure` leaves the first-pass spill of `frame`: `<work>/measure/pass1/<stem>.athm`. Only the `auto` profile
-/// writes one.
-pub fn pass1_path(work_dir: &Path, frame: &Path) -> PathBuf {
-    pass1_in(&measure_dir(work_dir), frame_stem(frame))
-}
-
 pub(crate) fn athf_in(dir: &Path, stem: &str, plane: usize) -> PathBuf {
     dir.join(FITS_DIR).join(format!("{stem}.p{plane}.athf"))
-}
-
-fn pass1_in(dir: &Path, stem: &str) -> PathBuf {
-    dir.join(PASS1_DIR).join(format!("{stem}.athm"))
 }
 
 fn stars_in(dir: &Path, stem: &str, plane: usize) -> PathBuf {
@@ -180,19 +163,6 @@ struct Measured {
     measurement: FrameMeasurement,
     files: Vec<PathBuf>,
     warnings: Vec<String>,
-}
-
-/// What a first-pass worker hands back: the frame's own β per plane, and whether the spill was written (the records
-/// themselves are dropped, so one frame's first pass is resident per worker).
-struct Pass1Done {
-    own: Vec<f64>,
-    written: bool,
-}
-
-/// The failure of a second pass: the text, and whether the worker had written the spill (it ran pass 1 here).
-struct Pass2Failed {
-    message: String,
-    written: bool,
 }
 
 /// Runs `work(0)`, `work(1)`, ... `work(jobs - 1)` on the current rayon pool, at most `concurrency` at once, and returns
@@ -336,29 +306,6 @@ fn persist(dir: &Path, stem: &str, fits: &[Vec<StarFit>], stars_csv: bool) -> (V
     (files, warnings)
 }
 
-/// The first pass of one frame, spilled to `spill` best-effort: a failed write is a warning (the first pass then re-runs
-/// when the second needs it).
-fn run_pass1_and_spill(
-    ctx: &Ctx<'_>,
-    member: &Member,
-    spill: &Path,
-    opts: &MeasureOptions,
-) -> Result<(FramePass1, bool), IntegrationError> {
-    let pass1 = measure_frame_pass1_gain(&member.file, opts, Some(&ctx.pool), ctx.cancel, member.gain)?;
-    let written = match write_pass1(spill, &pass1) {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(
-                path = %spill.display(),
-                error = %e,
-                "measure: first-pass artifact write failed; the first pass re-runs when it is needed"
-            );
-            false
-        }
-    };
-    Ok((pass1, written))
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // The stage
 // ---------------------------------------------------------------------------------------------------------------
@@ -448,7 +395,6 @@ fn run(
     let files: Vec<PathBuf> = order.iter().map(|&i| files[i].clone()).collect();
 
     let opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
-    let auto = matches!(cfg.measurement.psf_model, PsfModel::Auto);
 
     // What each frame is: its size and planes, and its gain.
     let mut members: Vec<Member> = Vec::with_capacity(files.len());
@@ -483,7 +429,7 @@ fn run(
     let part_dir = part_path(&final_dir);
     remove_dir_if_present(&part_dir)?;
     std::fs::create_dir_all(&part_dir).with_context(|| format!("cannot create {}", part_dir.display()))?;
-    let built = build(ctx, cfg, &opts, auto, &members, &measurable, &sources, &part_dir, stars_csv, &warn);
+    let built = build(ctx, cfg, &opts, &members, &measurable, &sources, &part_dir, stars_csv, &warn);
     let (report, csv, mut produced) = match built {
         Ok(v) => v,
         Err(e) => {
@@ -520,7 +466,6 @@ fn run(
     tracing::info!(
         frames = report.frames.len(),
         included = report.frames.iter().filter(|f| f.included).count(),
-        group_beta = report.group_beta,
         "measure stage written"
     );
     Ok(report)
@@ -542,7 +487,6 @@ fn build(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
     opts: &MeasureOptions,
-    auto: bool,
     members: &[Member],
     measurable: &[usize],
     sources: &FrameMap<FrameFacts>,
@@ -569,7 +513,7 @@ fn build(
     let concurrency = usize::try_from(ctx.memory_budget_bytes / working_set.max(1))
         .unwrap_or(usize::MAX)
         .clamp(1, ctx.pool.current_num_threads().max(1));
-    let total = measurable.len() * if auto { 2 } else { 1 };
+    let total = measurable.len();
     let done = AtomicUsize::new(0);
     let tick = |units: usize| {
         let n = done.fetch_add(units, Ordering::Relaxed) + units;
@@ -581,13 +525,15 @@ fn build(
         report.frames[i].reason = Some(reason);
     };
 
-    if !auto {
+    {
         let results = fan_out(ctx, measurable.len(), concurrency, |k| {
             let m = &members[measurable[k]];
-            let out = measure_frame_full(&m.file, opts, Some(&ctx.pool), ctx.cancel, SeedOverride::Fast, m.gain)
+            let out = measure_frame_full(&m.file, None, opts, Some(&ctx.pool), ctx.cancel, m.gain)
                 .map_err(|e| format!("{FAILED}: {e}"))
                 .map(|(measurement, fits)| {
-                    let (files, warnings) = persist(dir, &m.stem, &fits, stars_csv);
+                    // The frame's ONE list is written for every plane as before (Task 11c settles the files).
+                    let by_plane = vec![fits; measurement.channels.len()];
+                    let (files, warnings) = persist(dir, &m.stem, &by_plane, stars_csv);
                     Measured { measurement, files, warnings }
                 });
             tick(1);
@@ -599,103 +545,6 @@ fn build(
             match res.ok_or_else(|| anyhow!("cancelled"))? {
                 Ok(done) => take(&mut report, i, done, &mut produced, warn),
                 Err(message) => exclude(&mut report, i, message),
-            }
-        }
-    } else {
-        // Pass 1: every frame's own β, the first pass spilled and dropped.
-        let first = fan_out(ctx, measurable.len(), concurrency, |k| {
-            let m = &members[measurable[k]];
-            let out = run_pass1_and_spill(ctx, m, &pass1_in(dir, &m.stem), opts)
-                .map(|(pass1, written)| Pass1Done { own: pass1.beta_own().to_vec(), written })
-                .map_err(|e| format!("{FAILED}: {e}"));
-            tick(1);
-            out
-        });
-        ctx.check_cancelled()?;
-        let mut own: Vec<Option<Vec<f64>>> = vec![None; members.len()];
-        let mut spilled: Vec<bool> = vec![false; members.len()];
-        let mut failed = 0usize;
-        for (k, res) in first.into_iter().enumerate() {
-            let i = measurable[k];
-            match res.ok_or_else(|| anyhow!("cancelled"))? {
-                Ok(p1) => {
-                    own[i] = Some(p1.own);
-                    spilled[i] = p1.written;
-                }
-                Err(message) => {
-                    failed += 1;
-                    exclude(&mut report, i, message);
-                }
-            }
-        }
-        // A frame that failed pass 1 has no second half; the bar still lands on its total.
-        if failed > 0 {
-            tick(failed);
-        }
-
-        // The group β, once: the lower median of every measured plane's own β (a frame whose pass 2 then fails counts).
-        let own_all: Vec<f64> = own.iter().flatten().flatten().copied().collect();
-        if !own_all.is_empty() {
-            let gb = group_beta(&own_all);
-            let (lo, hi) = own_all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &b| (lo.min(b), hi.max(b)));
-            tracing::info!(beta = gb, count = own.iter().flatten().count(), beta_own_min = lo, beta_own_max = hi, "measure: group beta resolved; every member is fitted at it");
-            report.group_beta = Some(gb);
-
-            // Pass 2: every frame fitted at the group β, its first pass read back from the spill (or re-run here).
-            let second_jobs: Vec<usize> = measurable.iter().copied().filter(|&i| own[i].is_some()).collect();
-            let second = fan_out(ctx, second_jobs.len(), concurrency, |k| {
-                let i = second_jobs[k];
-                let m = &members[i];
-                let spill = pass1_in(dir, &m.stem);
-                let from_spill = if spilled[i] {
-                    match read_pass1(&spill, &m.file, opts) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            tracing::warn!(path = %spill.display(), error = %e, "measure: first-pass artifact refused on read; pass 1 re-runs");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let first = match from_spill {
-                    Some(p) => Ok((p, spilled[i])),
-                    None => run_pass1_and_spill(ctx, m, &spill, opts),
-                };
-                let out = match first {
-                    Err(e) => Err(Pass2Failed { message: format!("{FAILED}: {e}"), written: false }),
-                    Ok((p, written)) => {
-                        let betas = vec![gb; p.beta_own().len()];
-                        match measure_frame_pass2(&m.file, p, &betas, opts, Some(&ctx.pool), ctx.cancel) {
-                            Ok((measurement, fits)) => {
-                                let (files, warnings) = persist(dir, &m.stem, &fits, stars_csv);
-                                Ok((Measured { measurement, files, warnings }, written))
-                            }
-                            Err(e) => Err(Pass2Failed { message: format!("{FAILED}: {e}"), written }),
-                        }
-                    }
-                };
-                tick(1);
-                out
-            });
-            ctx.check_cancelled()?;
-            for (k, res) in second.into_iter().enumerate() {
-                let i = second_jobs[k];
-                match res.ok_or_else(|| anyhow!("cancelled"))? {
-                    Ok((done, written)) => {
-                        spilled[i] = spilled[i] || written;
-                        take(&mut report, i, done, &mut produced, warn);
-                    }
-                    Err(failure) => {
-                        spilled[i] = spilled[i] || failure.written;
-                        exclude(&mut report, i, failure.message);
-                    }
-                }
-            }
-        }
-        for &i in measurable {
-            if spilled[i] {
-                produced.push(PathBuf::from(PASS1_DIR).join(format!("{}.athm", members[i].stem)));
             }
         }
     }
@@ -910,9 +759,9 @@ fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> Stri
             let row = [
                 file.clone(),
                 ch.to_string(),
-                num(c.fwhm_px),
-                scale.map(|s| num(c.fwhm_px * s)).unwrap_or_default(),
-                num(c.eccentricity),
+                c.fwhm_px.map(num).unwrap_or_default(),
+                c.fwhm_px.and_then(|w| scale.map(|s| num(w * s))).unwrap_or_default(),
+                c.eccentricity.map(num).unwrap_or_default(),
                 c.stars_detected.to_string(),
                 c.stars_fitted.to_string(),
                 num(c.snr_weight),
@@ -949,5 +798,66 @@ mod tests {
         let (gain, logs) = crate::test_support::capture_logs(|| header_gain(&missing));
         assert_eq!(gain, None);
         assert!(logs.contains("snr: the header could not be read"), "{logs}");
+    }
+
+    /// Spec §11: the gain the host hands the measurement is `EGAIN x SLM_CSCL` e- per calibrated unit, and the module's
+    /// calibrated domain reads it as the record's `--egain-cal` gain, e- per working ADU: `EGAIN` itself when the
+    /// divisor is 65535.
+    #[test]
+    fn the_host_gain_equals_the_record_gain_on_a_calibrated_file() {
+        use crate::fits_writer::{Card, CardValue};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cal.fits");
+        let cards = vec![
+            Card::new("EGAIN", CardValue::Real(0.25)).unwrap(),
+            Card::new("SLM_CSCL", CardValue::Real(65535.0)).unwrap(),
+        ];
+        crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+        let host = header_gain(&path).expect("EGAIN and SLM_CSCL are in the header");
+        assert_eq!(host, 0.25 * 65535.0);
+        let domain = crate::star_measure::Domain::Calibrated { gain_e_per_unit: Some(host) };
+        assert_eq!(domain.gain_e_per_working_adu(), Some(0.25));
+    }
+
+    /// The host's gain on the corpus files whose gain the record read from the header (`gain_src` = `header`): the
+    /// function the measurement runs on a file, [`crate::stacking::measure::file_domain`] with no stated gain, gives the
+    /// record's `gain` column (e- per ADU, four decimals). The files are the camera's raw lights (`EGAIN`, no
+    /// `SLM_CSCL`), so the gain is the raw domain's; [`header_gain`] (a calibrated frame's `EGAIN x SLM_CSCL`) states
+    /// none on them and is asserted so. Dev Mac only: the corpus rows and files are skipped where they are absent.
+    #[test]
+    fn the_host_gain_is_pinned_on_the_corpus_files() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let tsv = Path::new(&home).join(".athenaeum-acc/detect-bench/port/ref3/N9000/corpus.tsv");
+        let Ok(text) = std::fs::read_to_string(&tsv) else {
+            eprintln!("corpus.tsv is absent; the corpus gain pin is skipped");
+            return;
+        };
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+        let col = |name: &str| head.iter().position(|c| *c == name);
+        let (Some(label), Some(gain), Some(src)) = (col("label"), col("gain"), col("gain_src")) else {
+            eprintln!("corpus.tsv has no label / gain / gain_src column; the corpus gain pin is skipped");
+            return;
+        };
+        let mut checked = 0;
+        for row in lines {
+            let cells: Vec<&str> = row.split('\t').collect();
+            if cells.get(src) != Some(&"header") || !Path::new(cells[label]).is_file() {
+                continue;
+            }
+            let path = Path::new(cells[label]);
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xisf")) {
+                continue; // the stage refuses an XISF frame with its reason (a FITS-only reader): no host gain to pin
+            }
+            assert_eq!(header_gain(path), None, "{}: a raw light has no SLM_CSCL", cells[label]);
+            let reader = crate::integration::plane_reader::PlaneReader::open(path).unwrap();
+            let (domain, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
+            let host = domain.gain_e_per_working_adu();
+            let want: f64 = cells[gain].parse().unwrap();
+            let got = host.unwrap_or_else(|| panic!("{}: the host states no gain", cells[label]));
+            assert!((got - want).abs() < 5e-5, "{}: host {got}, record {want}", cells[label]);
+            checked += 1;
+        }
+        eprintln!("corpus gain pin: {checked} files");
     }
 }

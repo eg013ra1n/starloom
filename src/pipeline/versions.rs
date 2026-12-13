@@ -18,7 +18,6 @@ use crate::stacking::integrate::{INTEGRATE_VERSION, SNR_GAIN_VERSION};
 use crate::stacking::ln::grid::LN_GRID_VERSION;
 use crate::stacking::ln::LN_MODEL_VERSION;
 use crate::stacking::measure::MEASURE_STAGE_VERSION;
-use crate::stacking::pass1_artifact::PASS1_ARTIFACT_VERSION;
 use crate::stacking::register::align::ALIGN_VERSION;
 use crate::star_measure::MEASURE_VERSION;
 
@@ -39,7 +38,6 @@ pub fn all_versions() -> BTreeMap<&'static str, u32> {
         ("MEASURE_STAGE_VERSION", MEASURE_STAGE_VERSION),
         ("MEASURE_VERSION", MEASURE_VERSION),
         ("NORMALIZE_REPORT_VERSION", NORMALIZE_REPORT_VERSION),
-        ("PASS1_ARTIFACT_VERSION", u32::from(PASS1_ARTIFACT_VERSION)),
         ("PIPELINE_VERSION", PIPELINE_VERSION),
         ("SNR_GAIN_VERSION", SNR_GAIN_VERSION),
         ("TRANSFORMS_VERSION", TRANSFORMS_VERSION),
@@ -70,7 +68,7 @@ mod tests {
 
     #[test]
     fn each_version_name_holds_its_constant_and_every_version_card_names_one() {
-        let expected: [(&str, u32); 18] = [
+        let expected: [(&str, u32); 17] = [
             ("ALIGN_VERSION", ALIGN_VERSION),
             ("DRIZZLE_KERNEL_VERSION", DRIZZLE_KERNEL_VERSION),
             ("ENGINE_VERSION", ENGINE_VERSION),
@@ -84,7 +82,6 @@ mod tests {
             ("MEASURE_STAGE_VERSION", MEASURE_STAGE_VERSION),
             ("MEASURE_VERSION", MEASURE_VERSION),
             ("NORMALIZE_REPORT_VERSION", NORMALIZE_REPORT_VERSION),
-            ("PASS1_ARTIFACT_VERSION", u32::from(PASS1_ARTIFACT_VERSION)),
             ("PIPELINE_VERSION", PIPELINE_VERSION),
             ("SNR_GAIN_VERSION", SNR_GAIN_VERSION),
             ("TRANSFORMS_VERSION", TRANSFORMS_VERSION),

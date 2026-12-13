@@ -48,9 +48,9 @@ use crate::geometry::{
 };
 use crate::stacking::groups::median_f64;
 use crate::stacking::integrate::{LnAperture, LnFluxEstimator, LnStarSelection};
-use crate::stacking::psf_signal::{FitOutcome, PsfModel, Seed, StarFit};
+use crate::stacking::psf_signal::{FitOutcome, Seed, StarFit};
 use crate::star_measure::fit::inside_half_max;
-use crate::star_measure::{correct_at_ring, fit_stars_at, fit_stars_with_model, FitStarsOptions};
+use crate::star_measure::{correct_at_ring, fit_stars_at, Domain, FitStarsOptions};
 use crate::stacking::register::detect::{detect_stars, Star, SATURATION};
 use crate::stacking::register::DetectionConfig;
 
@@ -72,6 +72,9 @@ const LN_PLANE_FULL_SCALE: f64 = 1.0;
 /// `c`; the fits themselves are what `FitParams::default()` gives.
 pub fn ln_fit_options(allowed: Option<&[bool]>) -> FitStarsOptions<'_> {
     FitStarsOptions {
+        // LN's planes are native [0, 1] calibrated planes. The host's gain is not threaded into LN yet: `None`
+        // (the fit omits its shot term and the SNR says so).
+        domain: Domain::Calibrated { gain_e_per_unit: None },
         full_scale: Some(LN_PLANE_FULL_SCALE),
         footprint: allowed,
         ..Default::default()
@@ -304,10 +307,6 @@ pub struct ScaleResult {
     /// L-23: pairs only the reference-frames saturation mask dropped (they
     /// passed both planes' own test) — `ln_ref_frames_saturated`.
     pub ref_frames_saturated: usize,
-    /// The Moffat β both planes were fitted with — whatever the reference
-    /// resolved (`psf::PsfModel::Moffat4`'s fixed 4.0, or `Auto`'s own
-    /// per-plane search run once, on the reference only).
-    pub beta: f64,
     /// Which matching pass the sample above came from (ruling R-M4c-9):
     /// `1` = the PSF-fit centroids, `2` = the detection barycentres. A tie
     /// keeps pass 1, so `2` means the barycentre pairing was strictly
@@ -374,7 +373,6 @@ impl PartialEq for ScaleResult {
             && self.selected == other.selected
             && self.selection == other.selection
             && self.ref_frames_saturated == other.ref_frames_saturated
-            && self.beta == other.beta
             && self.pass == other.pass
             && self.local == other.local
             && self.aperture_px == other.aperture_px
@@ -1070,16 +1068,10 @@ fn fit_local_scale(
 /// residual is a Moffat fit's `signal` not being warp-invariant — and
 /// ruling C-12 retired the flux comparison that needed per-β reference
 /// fits at all: [`relative_scale_from_seeds`] re-fits the target on the
-/// WARPED plane at this reference's OWN β, whatever β the seed source's
-/// fits carried. The map survived three rounds with no production caller
+/// WARPED plane (one β per fit, none carried between the two sides). The map survived three rounds with no production caller
 /// and an `#[allow(dead_code)]` lookup; it is gone.
 pub struct PreparedReferenceChannel {
-    /// The β both [`relative_scale_against`] (detection on the warped
-    /// frame) and [`relative_scale_from_seeds`] fit the target at —
-    /// `normalization.local.psfModel`'s resolution (ruling C-1: the group
-    /// β when `Auto`).
-    beta: f64,
-    /// The reference's own accepted fits at [`Self::beta`], plus the match
+    /// The reference's own accepted fits at the reference's plane, plus the match
     /// tree over their centroids (`fit_of_point` is the identity, kept
     /// explicit so pass 1 and pass 2 share one [`pair_positions`]).
     outcome: FitOutcome,
@@ -1114,7 +1106,6 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        psf: PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
     ) -> PreparedReferenceChannel {
@@ -1122,7 +1113,6 @@ impl PreparedReferenceChannel {
             reference,
             width,
             height,
-            psf,
             max_stars,
             pool,
             None,
@@ -1139,7 +1129,6 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        psf: PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: &[bool],
@@ -1148,7 +1137,6 @@ impl PreparedReferenceChannel {
             reference,
             width,
             height,
-            psf,
             max_stars,
             pool,
             Some(allowed),
@@ -1171,7 +1159,6 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        psf: PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: Option<&[bool]>,
@@ -1180,7 +1167,6 @@ impl PreparedReferenceChannel {
             reference,
             width,
             height,
-            psf,
             max_stars,
             pool,
             allowed,
@@ -1200,7 +1186,6 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        psf: PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: Option<&[bool]>,
@@ -1212,16 +1197,14 @@ impl PreparedReferenceChannel {
         }
         // F-5 round 4: `fit_stars` with LN's full scale and `allowed` as the
         // aperture correction's footprint (`ln_fit_options`).
-        let outcome = fit_stars_with_model(
+        let outcome = fit_stars_at(
             reference,
             width,
             height,
             &ref_seeds,
-            psf,
             &ln_fit_options(allowed),
             pool,
         );
-        let beta = outcome.beta;
 
         let barycentres = link_barycentres(&outcome.fits, &ref_seeds);
         let (barycentre_tree, barycentre_of_point) = tree_over(&barycentres);
@@ -1239,7 +1222,6 @@ impl PreparedReferenceChannel {
         });
 
         PreparedReferenceChannel {
-            beta,
             outcome,
             tree,
             fit_of_point,
@@ -1250,14 +1232,8 @@ impl PreparedReferenceChannel {
         }
     }
 
-    /// This channel's β — `normalization.local.psfModel`'s own resolution
-    /// (ruling C-1).
-    pub fn default_beta(&self) -> f64 {
-        self.beta
-    }
-
     /// The reference plane's own aperture correction `c` (`FitOutcome::aperture_correction`), as fitted at
-    /// [`Self::default_beta`]: `None` at floor (i). Read-only; a pair-common ring corrects a COPY of the reference's
+    /// the reference's plane: `None` at floor (i). Read-only; a pair-common ring corrects a COPY of the reference's
     /// fits per target and never changes this (Plan B B0, PB-2).
     pub fn aperture_correction(&self) -> Option<f64> {
         self.outcome.aperture_correction
@@ -1464,7 +1440,6 @@ fn relative_scale_against_core(
         width,
         height,
         &tgt_seeds,
-        prepared.beta,
         &ln_fit_options(allowed),
         pool,
     );
@@ -1550,7 +1525,6 @@ fn relative_scale_against_core(
             selected: sample.ratios.len(),
             selection: rule,
             ref_frames_saturated,
-            beta: prepared.beta,
             pass,
             local,
             aperture_px,
@@ -1992,7 +1966,6 @@ fn relative_scale_from_seeds_core(
         ref_width,
         ref_height,
         &seeds,
-        prepared.beta,
         &ln_fit_options(allowed),
         pool,
     );
@@ -2074,7 +2047,6 @@ fn relative_scale_from_seeds_core(
             selected: sample.ratios.len(),
             selection: rule,
             ref_frames_saturated,
-            beta: prepared.beta,
             pass,
             local,
             aperture_px,
@@ -2113,14 +2085,13 @@ pub fn relative_scale(
     target: &[f32],
     width: usize,
     height: usize,
-    psf: PsfModel,
     max_stars: usize,
     match_radius_px: f64,
     rcr_limit: f64,
     local_scale: bool,
     selection: LnStarSelection,
 ) -> Result<ScaleResult, LnError> {
-    let prepared = PreparedReferenceChannel::build(reference, width, height, psf, max_stars, None);
+    let prepared = PreparedReferenceChannel::build(reference, width, height, max_stars, None);
     let ref_noise =
         TileNoise::from_table(&TileTable::measure(reference, width, height, &CLEANING, None));
     let tgt_noise =
@@ -2168,10 +2139,9 @@ pub fn relative_scale(
 mod tests {
     use super::*;
     use crate::geometry::ransac::SplitMix64;
-    use crate::stacking::psf_signal::{fit_stars, fit_stars_with_beta, FitParams};
     use crate::test_support::synthetic_star_field;
     use crate::test_support::{
-        add_noise, integrated_field, moffat_field, IntegratedProfile, MoffatStar,
+        add_noise, moffat_field, MoffatStar,
     };
 
     /// P-13: the pre-existing pins run without a selection. Under
@@ -2257,7 +2227,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -2298,7 +2267,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -2312,7 +2280,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -2346,7 +2313,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -2400,7 +2366,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -2432,7 +2397,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -2506,30 +2470,6 @@ mod tests {
         (reference, target)
     }
 
-    /// [`seeing_difference_pair`] rendered PIXEL-INTEGRATED (each pixel the light it collects,
-    /// `test_support::integrated_field`): the frame β's sample is fitted with the pixel-integrated model (F-4, E5), so
-    /// only an integrated fixture has a Moffat-4 truth for it to read. Same stars, fluxes, seeing and noise seeds.
-    fn seeing_difference_pair_integrated() -> (Vec<f32>, Vec<f32>) {
-        let positions: Vec<(f64, f64)> = star_grid(4).iter().map(|&(x, y, _)| (x, y)).collect();
-        let beta = 4.0;
-        let field = |flux: f64, fwhm: f64, seed: u64| {
-            let alpha = moffat_alpha_for_fwhm(fwhm, beta);
-            let amp = flux * (beta - 1.0) / (PI * alpha * alpha);
-            let stars: Vec<(f64, f64, f64)> = positions.iter().map(|&(x, y)| (x, y, amp)).collect();
-            let mut data = integrated_field(
-                WIDTH,
-                HEIGHT,
-                &stars,
-                IntegratedProfile::Moffat { fwhm, beta },
-                15,
-                0.08,
-            );
-            add_noise(&mut data, NOISE, seed);
-            data
-        };
-        (field(1.8, 2.5, 41), field(1.8 * 0.8, 3.0, 42))
-    }
-
     #[test]
     fn seeing_difference_does_not_bias_the_scale() {
         let (reference, target) = seeing_difference_pair();
@@ -2540,7 +2480,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -2579,7 +2518,6 @@ mod tests {
                 reference,
                 WIDTH,
                 HEIGHT,
-                PsfModel::Moffat4,
                 200,
                 None,
             );
@@ -2587,7 +2525,6 @@ mod tests {
                 reference,
                 WIDTH,
                 HEIGHT,
-                PsfModel::Moffat4,
                 200,
                 None,
                 None,
@@ -2601,7 +2538,6 @@ mod tests {
                 WIDTH,
                 HEIGHT,
                 &tgt_seeds,
-                common.beta,
                 &ln_fit_options(None),
                 None,
             );
@@ -2622,12 +2558,11 @@ mod tests {
                 &common, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None,
             );
             let ref_seeds = detect_seeds(reference, WIDTH, HEIGHT, 200, None);
-            let ref_want = fit_stars_with_model(
+            let ref_want = fit_stars_at(
                 reference,
                 WIDTH,
                 HEIGHT,
                 &ref_seeds,
-                PsfModel::Moffat4,
                 &at(f),
                 None,
             );
@@ -2636,7 +2571,6 @@ mod tests {
                 WIDTH,
                 HEIGHT,
                 &tgt_seeds,
-                common.beta,
                 &at(f),
                 None,
             );
@@ -2654,68 +2588,6 @@ mod tests {
                 assert_ne!(ref_want.aperture_correction, common.outcome.aperture_correction);
             }
         }
-    }
-
-    #[test]
-    fn target_is_fitted_with_the_reference_beta() {
-        let (reference, target) = seeing_difference_pair_integrated();
-
-        let r = relative_scale(
-            &reference,
-            &target,
-            WIDTH,
-            HEIGHT,
-            PsfModel::Auto,
-            200,
-            4.0,
-            0.3,
-            false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            LnStarSelection::OFF,
-        )
-        .expect("Auto must resolve on this clean, purely-Moffat4 field");
-
-        // Independently resolve what `Auto` picks for the REFERENCE alone,
-        // the exact same way `relative_scale` does internally — the
-        // target must have been fitted at this same β, not its own.
-        let ref_seeds = detect_seeds(&reference, WIDTH, HEIGHT, 200, None);
-        let ref_out = fit_stars(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            &ref_seeds,
-            PsfModel::Auto,
-            &FitParams::default(),
-            None,
-        );
-
-        assert_eq!(r.beta, ref_out.beta);
-        // F-4 (Plan A Task 9, ruling R-OSP-6): `Auto` is a continuous β (the reference's own bounded free-β sample,
-        // Q7), fitted pixel-integrated since the owner's E5, on a fixture rendered pixel-integrated: Moffat 4 within
-        // 0.2 as before F-4. The equality above is the target-at-the-reference-β pin.
-        assert!((r.beta - 4.0).abs() < 0.2, "beta {}", r.beta);
-    }
-
-    #[test]
-    fn explicit_moffat4_pins_beta_four() {
-        let (reference, target) = seeing_difference_pair();
-
-        let r = relative_scale(
-            &reference,
-            &target,
-            WIDTH,
-            HEIGHT,
-            PsfModel::Moffat4,
-            200,
-            4.0,
-            0.3,
-            false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            LnStarSelection::OFF,
-        )
-        .expect("a clean field differing only in seeing must still match");
-
-        assert_eq!(r.beta, 4.0);
     }
 
     // ---- M4c ruling R-M4c-9: the barycentre second matching pass -------
@@ -2913,6 +2785,10 @@ mod tests {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: crate::star_measure::StarFlags::default(),
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
         }
     }
 
@@ -3061,7 +2937,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -3105,7 +2980,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -3149,7 +3023,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -3163,7 +3036,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -3238,7 +3110,6 @@ mod tests {
                 &target,
                 WIDTH,
                 HEIGHT,
-                PsfModel::Moffat4,
                 200,
                 4.0,
                 0.3,
@@ -3295,7 +3166,6 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             4.0,
             0.3,
@@ -3319,17 +3189,15 @@ mod tests {
     // ---- Tier C Task 2: LN from Measure's fits ---------------------------
 
     use crate::geometry::{Linear, LinearKind};
-    use crate::stacking::measure::ADU_SCALE;
 
     /// "Measure-like" fits for `target`: ADU-scaled `StarFit`s produced the
     /// same way `measure::measure_plane_with_seeds` would (detect on the
     /// NATIVE plane for positions, fit on an ADU-scaled copy for the actual
     /// amplitude/background/signal values) — a stand-in for a real `.athf`
     /// artifact this test module has no fixture run to produce one from.
-    fn measure_like_fits(target: &[f32], w: usize, h: usize, beta: f64) -> Vec<StarFit> {
+    fn measure_like_fits(target: &[f32], w: usize, h: usize) -> Vec<StarFit> {
         let seeds = detect_seeds(target, w, h, 200, None);
-        let scaled: Vec<f32> = target.iter().map(|&v| v * ADU_SCALE).collect();
-        fit_stars_with_beta(&scaled, w, h, &seeds, beta, &FitParams::default(), None).fits
+        fit_stars_at(target, w, h, &seeds, &ln_fit_options(None), None).fits
     }
 
     fn identity_map() -> PixelMap {
@@ -3476,7 +3344,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -3488,7 +3355,7 @@ mod tests {
         )
         .expect("the detection oracle must match a clean uniformly-scaled field");
 
-        let fits = measure_like_fits(&target, WIDTH, HEIGHT, prepared.default_beta());
+        let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let from_seeds = relative_scale_from_seeds(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
@@ -3529,11 +3396,10 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
-        let fits = measure_like_fits(&target, WIDTH, HEIGHT, prepared.default_beta());
+        let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let r = relative_scale_from_seeds(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
@@ -3563,82 +3429,6 @@ mod tests {
     /// review's M2) leaves this pin as the thing that guards the property
     /// that machinery existed for.
     #[test]
-    fn seeds_at_one_beta_are_immune_to_the_sources_own_beta() {
-        let stars = star_grid(34);
-        let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 91);
-        let target_stars = scale_stars(&stars, 0.8);
-        let target = synthetic_star_field(WIDTH, HEIGHT, &target_stars, FWHM, NOISE, 92);
-
-        let prepared = PreparedReferenceChannel::build(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            PsfModel::Fixed(10.0),
-            200,
-            None,
-        );
-
-        let identity = identity_map();
-        let seeds_at_10 = measure_like_fits(&target, WIDTH, HEIGHT, 10.0);
-        let seeds_at_4 = measure_like_fits(&target, WIDTH, HEIGHT, 4.0);
-
-        let from_10 = relative_scale_from_seeds(
-            &prepared,
-            &seeds_at_10,
-            &identity,
-            &target,
-            WIDTH,
-            HEIGHT,
-            200,
-            4.0,
-            0.3,
-            false,
-            None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
-        )
-        .expect("matched-beta seeds must succeed");
-        let from_4 = relative_scale_from_seeds(
-            &prepared,
-            &seeds_at_4,
-            &identity,
-            &target,
-            WIDTH,
-            HEIGHT,
-            200,
-            4.0,
-            0.3,
-            false,
-            None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
-        )
-        .expect("a source beta far from the default must no longer matter");
-
-        // Not `< 1e-6`: `measure_like_fits` at β 10 vs β 4 converge to
-        // slightly different CENTROIDS for the same pixel data (a
-        // different assumed profile shape shifts the least-squares
-        // optimum by a tiny amount), so the two seed lists this feeds
-        // `relative_scale_from_seeds` are not bit-identical positions —
-        // measured at ≈ 8.8e-5 relative on this fixture. `1e-3` is three
-        // orders of magnitude above that measurement and four below the
-        // several-percent bias ruling C-10 needed a per-β reference to
-        // fix, so it is still a real "the source beta no longer matters"
-        // pin, not a loosened one.
-        let rel = (from_4.scale - from_10.scale).abs() / from_10.scale.abs();
-        assert!(
-            rel < 1e-3,
-            "the source fits' own beta must be invisible to the seeds path: {:.9}",
-            rel
-        );
-        assert_eq!(
-            from_10.beta, 10.0,
-            "the fit always runs at the reference's own default beta"
-        );
-        assert_eq!(from_4.beta, 10.0);
-    }
-
-    #[test]
     fn relative_scale_from_seeds_is_too_few_matches_on_an_empty_list() {
         let stars = star_grid(33);
         let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 73);
@@ -3646,7 +3436,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -3686,7 +3475,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -3710,7 +3498,7 @@ mod tests {
             plain.selected - plain.rejected
         );
 
-        let fits = measure_like_fits(&target, WIDTH, HEIGHT, prepared.default_beta());
+        let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let plain_seeds = relative_scale_from_seeds(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
@@ -3747,11 +3535,10 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
-        let fits = measure_like_fits(&target, WIDTH, HEIGHT, prepared.default_beta());
+        let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let (plain, breakdown) = relative_scale_from_seeds_with_breakdown(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
@@ -3870,7 +3657,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -3955,7 +3741,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -3996,7 +3781,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4023,7 +3807,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4069,7 +3852,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4119,7 +3901,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4170,7 +3951,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4226,7 +4006,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );
@@ -4295,7 +4074,6 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            PsfModel::Moffat4,
             200,
             None,
         );

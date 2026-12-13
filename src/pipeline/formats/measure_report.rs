@@ -101,8 +101,8 @@ pub struct MeasureReport {
     /// Every version of the build that made the report, by constant name
     /// ([`all_versions`](crate::pipeline::versions::all_versions)).
     pub versions: BTreeMap<String, u32>,
-    /// The group's Moffat β under the two-pass `auto` model; `None` for a fixed profile (the profile's own β is the
-    /// config's: [`MeasureReport::resolved_group_beta`] reads both).
+    /// The group's Moffat β of the released two-pass model: always `None` since the one yardstick (Task 11a; Task 11c
+    /// drops the field with the report's version bump).
     pub group_beta: Option<f64>,
     /// The aperture-correction inputs per plane.
     pub group_c: Vec<GroupC>,
@@ -144,22 +144,6 @@ impl MeasureReport {
     /// The folder holding this report's `fits/` folder: where it was read from, else `<work>/measure/`.
     pub fn fits_root(&self, work_dir: &Path) -> PathBuf {
         self.source_dir.clone().unwrap_or_else(|| crate::pipeline::measure_dir(work_dir))
-    }
-
-    /// The β every member of the group was fitted at, as Athenaeum's `measure_group_finish` resolves it: the two-pass
-    /// group β under `auto`, else the lower median of the measured planes' own β (a fixed profile fits every plane at
-    /// its β). `None` when no plane was measured.
-    pub fn resolved_group_beta(&self) -> Option<f64> {
-        if let Some(beta) = self.group_beta {
-            return Some(beta);
-        }
-        let betas: Vec<f64> = self
-            .frames
-            .iter()
-            .filter_map(|f| f.measurement.as_ref())
-            .flat_map(|m| m.channels.iter().map(|c| c.beta))
-            .collect();
-        (!betas.is_empty()).then(|| crate::stacking::psf_signal::group_beta(&betas))
     }
 
     /// Reads a report; another version or another kind of file is refused.

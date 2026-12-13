@@ -3,8 +3,12 @@
 //! Nothing reads it back to compare (P2-R24); `stack` reads its per-frame statuses and its group status. It records what
 //! Athenaeum's local-normalization hashes fold: the anchor,
 //! the frames the LN reference was built from (ranked as the stage ranked them), the frames the seeds calibration was
-//! measured over and its factor `k` per plane, plus the β the reference was fitted at and the LN scale. A later command
-//! finds a frame's `.athln` by its name ([`athln_path`](crate::pipeline::athln_path)).
+//! measured over and its factor `k` per plane, plus the LN scale. A later command finds a frame's `.athln` by its name
+//! ([`athln_path`](crate::pipeline::athln_path)).
+//!
+//! Versions 1 and 2 are read. Version 1 also recorded `referenceBeta`, the β the reference was fitted at; version 2 does
+//! not (the one yardstick fits the reference at the native plane, with no chosen β), and a version 1 report decodes
+//! without it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,15 +16,19 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{read_versioned, write_json_atomic};
+use super::{read_versioned_from, write_json_atomic};
 use crate::stacking::config::AlgorithmConfig;
 
 /// The file name.
 pub const NORMALIZE_FILE: &str = "normalize.json";
 /// The `format` tag.
 pub const NORMALIZE_FORMAT: &str = "starloom-normalize";
-/// The version. Another version is refused.
-pub const NORMALIZE_REPORT_VERSION: u32 = 1;
+/// The version. Another version is refused, except the one before it ([`NORMALIZE_REPORT_OLDEST`]): version 2 dropped
+/// `referenceBeta` (the one yardstick fits the reference at the native plane, no β), and a version 1 report decodes
+/// without it.
+pub const NORMALIZE_REPORT_VERSION: u32 = 2;
+/// The oldest version [`NormalizeReport::read`] still reads.
+pub const NORMALIZE_REPORT_OLDEST: u32 = 1;
 
 /// What the stage did with the group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,8 +117,6 @@ pub struct NormalizeReport {
     pub calibration_frames: Vec<PathBuf>,
     /// The seeds calibration's factor per plane (1 for a plane that was not calibrated); empty when none was measured.
     pub k: Vec<f64>,
-    /// The β the LN reference was fitted at: the group β under `auto`, else the profile's own.
-    pub reference_beta: Option<f64>,
     /// The LN scale the grids were made at, in pixels.
     pub scale_px: Option<u32>,
     /// The LN reference (`<work>/ln/reference.fits`).
@@ -138,7 +144,6 @@ impl NormalizeReport {
             reference_members: Vec::new(),
             calibration_frames: Vec::new(),
             k: Vec::new(),
-            reference_beta: None,
             scale_px: None,
             reference: None,
             reference_saturation: None,
@@ -148,11 +153,43 @@ impl NormalizeReport {
 
     /// Reads a report; another version or another kind of file is refused.
     pub fn read(path: &Path) -> Result<NormalizeReport> {
-        read_versioned(path, NORMALIZE_FORMAT, NORMALIZE_REPORT_VERSION)
+        read_versioned_from(path, NORMALIZE_FORMAT, NORMALIZE_REPORT_OLDEST, NORMALIZE_REPORT_VERSION)
     }
 
     /// Writes the report atomically to `path` (staged beside it, then renamed).
     pub fn write(&self, path: &Path) -> Result<()> {
         write_json_atomic(path, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stacking::config::{algorithm_preset, StackingPreset};
+
+    fn report() -> NormalizeReport {
+        NormalizeReport::idle(
+            NormalizeStatus::Off,
+            "test".to_string(),
+            algorithm_preset(StackingPreset::Default),
+            BTreeMap::new(),
+        )
+    }
+
+    /// Task 11x A5: the report is version 2 (it lost `referenceBeta`); a version 1 report still decodes, another does not.
+    #[test]
+    fn version_two_reads_a_version_one_report_and_refuses_the_rest() {
+        assert_eq!(NORMALIZE_REPORT_VERSION, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("normalize.json");
+        report().write(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 2"), "{text}");
+        assert_eq!(NormalizeReport::read(&path).unwrap(), report());
+        let old = text.replace("\"version\": 2", "\"version\": 1").replace("\"scalePx\"", "\"referenceBeta\": 4.0,\n  \"scalePx\"");
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(NormalizeReport::read(&path).unwrap().version, 1, "an old report decodes and keeps its version");
+        std::fs::write(&path, text.replace("\"version\": 2", "\"version\": 3")).unwrap();
+        assert!(NormalizeReport::read(&path).is_err());
     }
 }

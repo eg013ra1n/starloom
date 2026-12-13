@@ -653,21 +653,13 @@ pub struct LnReferenceForDetection<'a> {
 }
 
 impl<'a> LnReferenceForDetection<'a> {
-    /// `psf`/`max_stars` are the group's own LN config — the SAME values
-    /// [`normalize_frame`]'s own `relative_scale_against` calls use, so the
-    /// prepared reference channel's beta matches what a direct (unhoisted)
-    /// `relative_scale` call on this reference would have produced.
-    /// (Ruling C-10's per-β reference fits, retired by ruling C-12 and
-    /// removed outright in fix round 4 — the review's M2 — used to take an
-    /// `extra_betas` slice here; every caller passed an empty one, since
-    /// [`scale::relative_scale_from_seeds`] always fits at the reference's
-    /// own beta regardless of what beta the seed source's fits carry.)
+    /// `max_stars` is the group's own LN config — the SAME value
+    /// [`normalize_frame`]'s own `relative_scale_against` calls use.
     /// `pool` (perf tier 1 Task 2 fix round 1, item 3) is threaded straight
     /// to [`scale::PreparedReferenceChannel::build`] — this runs once per
     /// group, not once per frame.
     pub fn build(
         reference: &'a LnReference,
-        psf: crate::stacking::psf_signal::PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
         ref_frames_saturation: Option<Vec<SaturationMask>>,
@@ -705,7 +697,6 @@ impl<'a> LnReferenceForDetection<'a> {
                     plane,
                     reference.width,
                     reference.height,
-                    psf,
                     max_stars,
                     pool,
                 )
@@ -731,7 +722,6 @@ impl<'a> LnReferenceForDetection<'a> {
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     pub fn build_masked(
         reference: &'a LnReference,
-        psf: crate::stacking::psf_signal::PsfModel,
         max_stars: usize,
         pool: Option<&Arc<rayon::ThreadPool>>,
         ref_frames_saturation: Option<Vec<SaturationMask>>,
@@ -762,7 +752,6 @@ impl<'a> LnReferenceForDetection<'a> {
                 &sanitized,
                 reference.width,
                 reference.height,
-                psf,
                 max_stars,
                 pool,
                 &allowed,
@@ -1450,7 +1439,6 @@ pub fn normalize_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stacking::psf_signal::PsfModel;
 
     /// Plan B B0 review fold (R-PB0-6): the pairs reading is the MINIMUM over the planes, so a plane at floor (ii)
     /// (`Some(0)`) shows on the frame; a mean (7) or a first-plane read (12) would fail.
@@ -1549,7 +1537,7 @@ mod tests {
         ];
         let reference = reference_with_planes(planes);
         let for_detection =
-            LnReferenceForDetection::build(&reference, PsfModel::default(), 50, None, None);
+            LnReferenceForDetection::build(&reference, 50, None, None);
         assert_eq!(for_detection.sanitized_planes.len(), 2);
         for (p, plane) in for_detection.sanitized_planes.iter().enumerate() {
             assert!(
@@ -1569,7 +1557,7 @@ mod tests {
         let location = median_of_finite(&plane);
 
         let for_detection =
-            LnReferenceForDetection::build(&reference, PsfModel::default(), 50, None, None);
+            LnReferenceForDetection::build(&reference, 50, None, None);
         assert_eq!(for_detection.sanitized_planes.len(), 1);
         match &for_detection.sanitized_planes[0] {
             Cow::Owned(v) => {
@@ -1975,14 +1963,9 @@ mod tests {
             scale: 256,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = LnReferenceForDetection::build(
             &reference,
-            PsfModel::Moffat4,
             measure.max_stars,
             None,
             None,
@@ -2114,7 +2097,6 @@ mod tests {
             );
             let _ = LnReferenceForDetection::build(
                 &reference,
-                PsfModel::Moffat4,
                 200,
                 Some(&pool),
                 None,
@@ -2199,14 +2181,9 @@ mod tests {
             scale: 256,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = LnReferenceForDetection::build(
             &reference,
-            PsfModel::Moffat4,
             measure.max_stars,
             None,
             None,
@@ -2356,14 +2333,9 @@ mod tests {
             scale: 256,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = LnReferenceForDetection::build(
             &reference,
-            PsfModel::Moffat4,
             measure.max_stars,
             None,
             None,
@@ -2456,7 +2428,7 @@ mod tests {
                 &for_detection,
                 &ref_bg,
                 &frame,
-                LnScaleSeeds::Measured(&target_fits),
+                LnScaleSeeds::Measured(std::slice::from_ref(&target_fits)),
                 &cfg,
                 cfg.scale,
                 &measure,
@@ -2603,14 +2575,9 @@ mod tests {
             star_selection: crate::stacking::integrate::LnStarSelection::OFF,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = LnReferenceForDetection::build_masked(
             &reference,
-            PsfModel::Moffat4,
             measure.max_stars,
             None,
             None,
@@ -2758,14 +2725,9 @@ mod tests {
             scale: 256,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = LnReferenceForDetection::build_masked(
             &reference,
-            PsfModel::Moffat4,
             measure.max_stars,
             None,
             None,
@@ -3029,22 +2991,16 @@ mod tests {
             aperture,
             ..LocalNormalizationConfig::default()
         };
-        let measure = crate::stacking::measure::MeasureOptions {
-            psf_model: PsfModel::Moffat4,
-            max_stars: 200,
-            ..Default::default()
-        };
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
         let for_detection = match mode {
             LnOverlap::Masked => LnReferenceForDetection::build_masked(
                 &reference,
-                PsfModel::Moffat4,
                 200,
                 None,
                 ref_frames_saturation,
             ),
             LnOverlap::Legacy => LnReferenceForDetection::build(
                 &reference,
-                PsfModel::Moffat4,
                 200,
                 None,
                 ref_frames_saturation,
@@ -3091,7 +3047,7 @@ mod tests {
             &ref_bg,
             &frame,
             match &fits {
-                Some(f) => LnScaleSeeds::Measured(f),
+                Some(f) => LnScaleSeeds::Measured(std::slice::from_ref(f)),
                 None => LnScaleSeeds::ForcedDetection,
             },
             &cfg,

@@ -198,26 +198,23 @@ fn facts_and_config_show_make_no_work_folder() {
 }
 
 #[test]
-fn psf_flag_sets_the_measurement_model() {
+fn psf_flag_is_accepted_and_ignored() {
     let tmp = tempfile::tempdir().unwrap();
     let frames = calibrated_frames(&tmp.path().join("cal"), 3);
+    // Since the one yardstick (Task 11a) every star is fitted at its own profile: `--psf` of any value, even one the
+    // old bounds refused, is read, warned about and changes nothing.
     let measure_with = |name: &str, psf: &str| -> Value {
         let work = tmp.path().join(name);
         let mut args: Vec<std::ffi::OsString> = vec!["measure".into(), "--psf".into(), psf.into()];
         args.extend(frames.iter().map(|f| f.clone().into_os_string()));
         ok(&in_work(&work, &args));
         let report: Value = serde_json::from_str(&std::fs::read_to_string(work.join("measure").join("measure.json")).unwrap()).unwrap();
-        report["config"]["measurement"]["psfModel"].clone()
+        report["config"]["measurement"].clone()
     };
-    assert_eq!(measure_with("w8", "moffat=8"), serde_json::json!({"moffat": 8.0}));
-    assert_eq!(measure_with("w4m", "moffat4"), serde_json::json!("moffat4"));
-    assert_eq!(measure_with("w4", "moffat=4"), serde_json::json!({"moffat": 4.0}));
-
-    let work = tmp.path().join("w1");
-    let bad = in_work(&work, &["measure".as_ref(), "--psf".as_ref(), "moffat=1".as_ref(), frames[0].as_os_str()]);
-    assert_eq!(code(&bad), 2);
-    assert!(stderr(&bad).contains("[1.5, 100]"), "the bounds are named:\n{}", stderr(&bad));
-    assert!(!work.join("measure").exists(), "nothing was measured");
+    let plain = measure_with("w8", "moffat=8");
+    assert!(plain.get("psfModel").is_none(), "the config has no psfModel: {plain}");
+    assert_eq!(measure_with("w4m", "moffat4"), plain);
+    assert_eq!(measure_with("w1", "moffat=1"), plain);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

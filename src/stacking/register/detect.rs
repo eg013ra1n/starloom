@@ -557,6 +557,10 @@ mod tests {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: crate::star_measure::StarFlags::default(),
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
         }
     }
 

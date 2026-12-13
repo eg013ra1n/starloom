@@ -655,7 +655,7 @@ mod tests {
             write_fits_f32(&path, W, H, 1, &d, &[]).unwrap();
             let measurement = measure_frame(
                 &path,
-                &MeasureOptions::default(),
+                &MeasureOptions::for_test(9_000),
                 None,
                 &AtomicBool::new(false),
             )

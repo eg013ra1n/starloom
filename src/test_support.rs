@@ -56,6 +56,45 @@ pub fn fixture_field(seed: u64, amp_scale: f64, noise: f32) -> (Vec<f32>, usize,
     (data, w, h)
 }
 
+/// Round Moffat stars `(x, y, amplitude)` of one `fwhm` and exponent `beta` on a flat `background`: the shape a real
+/// star has (wings), where [`gaussian_field`] has none. A pure Gaussian at the fixtures' signal-to-noise is refused by the
+/// fitter's vote rule (the free Moffat runs to its β bound), so a test that needs stars that vote draws these.
+pub fn moffat_stars_field(
+    w: usize,
+    h: usize,
+    stars: &[(f64, f64, f64)],
+    fwhm: f64,
+    beta: f64,
+    background: f32,
+) -> Vec<f32> {
+    let alpha = fwhm / (2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt());
+    let stars: Vec<MoffatStar> = stars
+        .iter()
+        .map(|&(x, y, amp)| MoffatStar { x, y, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 })
+        .collect();
+    moffat_field(w, h, &stars, beta, background)
+}
+
+/// [`fixture_field`]'s stars (the same 150-star jittered grid, positions and amplitudes for a seed) drawn as Moffat
+/// β 4 of FWHM 4.24 px (the Gaussian fixture's width), noise `noise` seeded by `seed + 100`. These stars vote.
+pub fn moffat_fixture_field(seed: u64, amp_scale: f64, noise: f32) -> (Vec<f32>, usize, usize) {
+    let (w, h) = (768, 512);
+    let mut rng = crate::geometry::ransac::SplitMix64(seed);
+    let mut stars = Vec::new();
+    for j in 0..10 {
+        for i in 0..15 {
+            let x = 40.0 + i as f64 * 48.0 + (rng.next_f64() - 0.5) * 16.0;
+            let y = 40.0 + j as f64 * 48.0 + (rng.next_f64() - 0.5) * 16.0;
+            stars.push((x, y, (0.1 + 0.2 * rng.next_f64()) * amp_scale));
+        }
+    }
+    let mut data = moffat_stars_field(w, h, &stars, 2.354_820_045_030_949_3 * 1.8, 4.0, 0.08);
+    if noise > 0.0 {
+        add_noise(&mut data, noise, seed + 100);
+    }
+    (data, w, h)
+}
+
 /// Background-subtracted intensity-weighted centroid in a `(2r+1)²` box
 /// around `(x0, y0)`. NaN samples are skipped.
 pub fn centroid(

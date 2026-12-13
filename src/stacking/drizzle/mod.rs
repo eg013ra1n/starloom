@@ -43,7 +43,7 @@ use crate::stacking::drizzle::phase_table::PhaseTable;
 use crate::stacking::integrate::MIN_STATS_RECT_PX;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::LnFrameGrids;
-use crate::stacking::measure::{measure_planes_diagnosed, MeasureOptions, SeedOverride};
+use crate::stacking::measure::{measure_planes_diagnosed, MeasureOptions};
 use crate::stacking::rej::RejBitmap;
 
 pub use crate::stacking::config::DrizzleKernel;
@@ -1340,10 +1340,9 @@ fn drizzle_group_impl(
             measure_h,
             input.measure,
             None,
-            SeedOverride::Fast,
-            false,
             // A master is integrated / drizzled: its pixels are mixed (ruling C-10).
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |c| {
                 // The run's cancel, as integrate's master measurement checks it: before each plane's read.
@@ -1361,8 +1360,9 @@ fn drizzle_group_impl(
     })?;
     for m in &measured {
         let cm = &m.measurement.channel;
-        fwhm_px.push(cm.fwhm_px);
-        eccentricity.push(cm.eccentricity);
+        // Task 11a's smallest repair: a figure the master did not measure is stored as today's 0 (Task 15 states it).
+        fwhm_px.push(cm.fwhm_px.unwrap_or(0.0));
+        eccentricity.push(cm.eccentricity.unwrap_or(0.0));
         noise.push(cm.noise);
     }
 
@@ -2003,7 +2003,7 @@ mod tests {
             frame(&p0, &m0, &weight, &pair),
             frame(&p1, &m1, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         crate::geometry::pixel_map::grid_counters::reset();
@@ -2048,7 +2048,7 @@ mod tests {
             frame(&p1, &map, &weight, &pair),
             frame(&p2, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = scale;
         input.drop_shrink = drop_shrink;
@@ -2109,7 +2109,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0;
@@ -2177,7 +2177,7 @@ mod tests {
         let w1 = [0.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &w0, &pair), frame(&p1, &map, &w1, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_weights = true;
 
@@ -2243,7 +2243,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f0, f1];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_rejection = true;
 
@@ -2291,13 +2291,7 @@ mod tests {
             .zip(maps.iter())
             .map(|(p, m)| frame(p, m, &weight, &pair))
             .collect();
-        // Plan A Task 7 (R-OSP-2): the product default seed source is the matched filter, which seeds nothing on a
-        // plane with no noise estimate by design (`star_measure::seeds::detect`); this fixture's registered output
-        // is noiseless (sigma 0, measured), so the test names the peak detector its readings below were made with.
-        let measure = MeasureOptions {
-            seed_source: crate::stacking::config::SeedSource::Peak,
-            ..MeasureOptions::default()
-        };
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = drop_shrink;
@@ -2314,13 +2308,12 @@ mod tests {
             "the lone, flagged star is out of the frame statistic"
         );
         let n = out.width * out.height;
-        let (pm, _) = crate::stacking::measure::measure_plane_detailed(
+        let pm = crate::stacking::measure::measure_plane_detailed(
             &out.data[..n],
             out.width,
             out.height,
             &measure,
             None,
-            crate::stacking::measure::SeedOverride::Fast,
         );
         assert_eq!(pm.fits.len(), 1, "the drizzled star is fitted");
         assert!(pm.fits[0].flags.saturated(), "and flagged");
@@ -2435,7 +2428,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_local_normalization = true;
 
@@ -2504,7 +2497,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 1; // output pixel == source pixel, exactly
         input.use_local_normalization = true;
@@ -2562,7 +2555,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
 
@@ -2663,7 +2656,7 @@ mod tests {
             let f0 = frame(&p0, &map0, &w0, &pair);
             let f1 = frame(&p1, &map1, &w1, &pair);
             let frames = [f0, f1];
-            let measure = MeasureOptions::default();
+            let measure = MeasureOptions::for_test(9_000);
             let mut input = base_input(&frames, &measure);
             input.scale = 2;
             input.drop_shrink = 0.7;
@@ -2799,7 +2792,7 @@ mod tests {
             frame(&p0, &map, &weight, &pair),
             frame(&p1, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         // The cancel flag is checked once per frame, before that frame's
@@ -2828,7 +2821,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let cancel = AtomicBool::new(false);
         let progress = DrizzleProgress {
@@ -2864,7 +2857,7 @@ mod tests {
             frame(&paths[1], &still, &weight, &pair),
             frame(&paths[2], &moved, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         let off = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         input.write_coverage = true;
@@ -2959,7 +2952,7 @@ mod tests {
             .collect();
         let weight = [1.0f64];
         let pair = identity_pair();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let moved = translation_map(20.0, 0.0);
         let frames: Vec<_> = paths
             .iter()
@@ -2977,7 +2970,7 @@ mod tests {
         assert_eq!(whole.stats.noise[0].to_bits(), whole_ref.noise.to_bits());
         assert_eq!(
             whole.stats.fwhm_px[0].to_bits(),
-            whole_ref.fwhm_px.to_bits()
+            whole_ref.fwhm_px.unwrap_or(0.0).to_bits() // Task 15 ends the None -> 0 mapping
         );
 
         // The master rectangle: the drizzle's covered rectangle in master
@@ -3006,10 +2999,11 @@ mod tests {
         let r = master_rect.scaled(2);
         let want = measure_plane(&sub, r.width, r.height, &measure, None);
         assert_eq!(grid.stats.noise[0].to_bits(), want.noise.to_bits());
-        assert_eq!(grid.stats.fwhm_px[0].to_bits(), want.fwhm_px.to_bits());
+        // Task 15 ends the None -> 0 mapping of the stats.
+        assert_eq!(grid.stats.fwhm_px[0].to_bits(), want.fwhm_px.unwrap_or(0.0).to_bits());
         assert_eq!(
             grid.stats.eccentricity[0].to_bits(),
-            want.eccentricity.to_bits()
+            want.eccentricity.unwrap_or(0.0).to_bits()
         );
         assert_ne!(
             grid.stats.noise[0].to_bits(),
@@ -3113,7 +3107,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = DrizzleInput {
             frames: &frames,
             width: 8,
@@ -3156,7 +3150,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = DrizzleInput {
             frames: &frames,
             width,
@@ -3247,7 +3241,7 @@ mod tests {
         let data = uniform(W, H, 0.2);
         let p0 = write_mono(dir.path(), "f0.fits", W, H, &data);
         let map = identity_map();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
 
         // A `weight` slice shorter than `channels`, with `use_weights` on.
         let short_weight: [f64; 0] = [];
@@ -3435,7 +3429,7 @@ mod tests {
             offset: 0.0,
         }];
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0;
@@ -3502,7 +3496,7 @@ mod tests {
             frame(&p1, &map, &weight, &pair),
             frame(&p2, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0; // exact 2x2 output block per source pixel
@@ -3613,7 +3607,7 @@ mod tests {
             let weight = [1.0f64];
             let pair = identity_pair();
             let frames = [frame(&p0, &map, &weight, &pair)];
-            let measure = MeasureOptions::default();
+            let measure = MeasureOptions::for_test(9_000);
             let input = DrizzleInput {
                 frames: &frames,
                 width: REF_W,
@@ -3733,7 +3727,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = DrizzleInput {
             frames: &frames,
             width: REF_W,
@@ -3878,7 +3872,7 @@ mod tests {
             [NormalizationPair::IDENTITY; 3],
         );
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         let n = W * H;
@@ -3888,9 +3882,8 @@ mod tests {
             H,
             &measure,
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |c| Ok::<_, DrizzleError>(Cow::Borrowed(&out.data[c * n..(c + 1) * n])),
         )
@@ -3905,12 +3898,12 @@ mod tests {
             );
             assert_eq!(
                 out.stats.fwhm_px[c].to_bits(),
-                cm.fwhm_px.to_bits(),
+                cm.fwhm_px.unwrap_or(0.0).to_bits(),
                 "plane {c}"
             );
             assert_eq!(
                 out.stats.eccentricity[c].to_bits(),
-                cm.eccentricity.to_bits(),
+                cm.eccentricity.unwrap_or(0.0).to_bits(),
                 "plane {c}"
             );
         }
@@ -3936,7 +3929,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -3989,7 +3982,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 2);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -4036,7 +4029,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -4079,7 +4072,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [cfa_frame(&mp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         match drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()) {
@@ -4508,7 +4501,7 @@ mod tests {
                 f
             })
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_rejection = true;
         input.write_coverage = true;
@@ -4541,7 +4534,7 @@ mod tests {
         let frames: Vec<DrizzleFrame<'_>> = (0..3)
             .map(|i| cfa_frame(&debayered[i], &mosaics[i], &map, &weights[i], &pair))
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 2);
         let no = AtomicBool::new(false);
         let serial = run_impl(&input, false, &no, &no_progress()).unwrap();
@@ -4566,7 +4559,7 @@ mod tests {
             frame(&missing, &map, &weight, &pair),
             frame(&p3, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let no = AtomicBool::new(false);
         let run = |prefetch: bool| {
@@ -4599,7 +4592,7 @@ mod tests {
             .iter()
             .map(|p| frame(p, &map, &weight, &pair))
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let cancel = AtomicBool::new(false);
         let on_frame = |n: usize, _t: usize| {
@@ -4631,7 +4624,7 @@ mod tests {
         let pair = identity_pair();
         let frames: Vec<DrizzleFrame<'_>> =
             (0..4).map(|i| frame(&paths[i], &maps[i], &weights[i], &pair)).collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let no = AtomicBool::new(false);
         let serial = run_impl(&input, false, &no, &no_progress()).unwrap();
@@ -4654,7 +4647,7 @@ mod tests {
         let pair = identity_pair();
         let frames: Vec<DrizzleFrame<'_>> =
             paths.iter().map(|p| frame(p, &map, &weight, &pair)).collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         let need = estimate_memory_bytes(
             input.width,

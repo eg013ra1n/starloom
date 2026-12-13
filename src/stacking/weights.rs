@@ -151,9 +151,9 @@ fn formula_ranges(inputs: &[WeightInput], excluded: &[bool], nch: usize) -> Vec<
             continue;
         }
         for (c, ch) in inp.measurement.channels.iter().enumerate().take(nch) {
-            if psf_measured(ch) {
-                out[c].fwhm.add(ch.fwhm_px);
-                out[c].ecc.add(ch.eccentricity);
+            if let Some((fwhm, ecc)) = psf_figures(ch) {
+                out[c].fwhm.add(fwhm);
+                out[c].ecc.add(ecc);
             }
             out[c].snr.add(ch.snr_weight);
             out[c].stars.add(ch.stars_fitted as f64);
@@ -162,11 +162,16 @@ fn formula_ranges(inputs: &[WeightInput], excluded: &[bool], nch: usize) -> Vec<
     out
 }
 
-/// A channel's FWHM and eccentricity were measured: it has at least one accepted fit not flagged saturated (Plan A
-/// Task 8 fix wave, review M-3). With none — no accepted fit, or every one flagged — `fwhm_px` and `eccentricity` read
-/// 0.0, which is no measurement.
-fn psf_measured(ch: &ChannelMeasurement) -> bool {
-    ch.stars_unsaturated > 0
+/// A channel's FWHM and eccentricity, when both were measured: the frame's star list gave both figures (a frame under
+/// [`crate::stacking::measure`]'s minimum voters has neither: `None`, Task 11x A1) and it has at least one accepted fit
+/// not flagged saturated (Plan A Task 8 fix wave, review M-3). Without them the channel is out of the formula's FWHM
+/// and eccentricity terms; a 0.0 is never read as the sharpest, roundest frame.
+fn psf_figures(ch: &ChannelMeasurement) -> Option<(f64, f64)> {
+    if ch.stars_unsaturated > 0.0 {
+        Some((ch.fwhm_px?, ch.eccentricity?))
+    } else {
+        None
+    }
 }
 
 /// `W = A·(1 − ΔFWHM) + B·(1 − ΔEcc) + C·ΔSNRW + D·ΔStars + P` with each Δ
@@ -178,13 +183,9 @@ fn psf_measured(ch: &ChannelMeasurement) -> bool {
 /// rule its 0.0 reads as the sharpest, roundest channel: full credit, and the group range stretched down to 0 (Task 8
 /// widened that case from "no fit" to "every fit flagged").
 fn formula_weight(ch: &ChannelMeasurement, f: &FormulaWeights, r: &FormulaRanges) -> f64 {
-    let (fwhm, ecc) = if psf_measured(ch) {
-        (
-            r.fwhm.credit_down(ch.fwhm_px),
-            r.ecc.credit_down(ch.eccentricity),
-        )
-    } else {
-        (0.0, 0.0)
+    let (fwhm, ecc) = match psf_figures(ch) {
+        Some((f, e)) => (r.fwhm.credit_down(f), r.ecc.credit_down(e)),
+        None => (0.0, 0.0),
     };
     f.fwhm * fwhm
         + f.eccentricity * ecc
@@ -625,26 +626,25 @@ mod tests {
                 .iter()
                 .map(|&w| ChannelMeasurement {
                     stars_detected: stars,
-                    stars_fitted: stars,
+                    stars_fitted: stars as f64,
                     stars_refused: 0,
                     refused_by_reason: Default::default(),
-                    stars_unsaturated: stars,
-                    beta: 4.0,
-                    beta_own: None,
-                    beta_own_at_cap: false,
-                    field_width_at_floor: false,
+                    stars_unsaturated: stars as f64,
+                    beta: Some(4.0),
                     aperture_correction: None,
+                    aperture_correction_reported_only: false,
                     aperture_se: None,
                     aperture_stars: None,
                     aperture_correction_group: None,
                     common_tflux: None,
                     common_tmean_flux: None,
                     common_stars: None,
-                    fwhm_px: fwhm,
-                    eccentricity: ecc,
+                    fwhm_px: Some(fwhm),
+                    eccentricity: Some(ecc),
                     tflux: 1.0,
                     tmean_flux: 1.0,
                     mean_flux_rejected: 0,
+                    whole: true,
                     m_star: 1.0,
                     n_star: 1.0,
                     noise: 0.01,
@@ -783,7 +783,7 @@ mod tests {
     fn a_frame_whose_every_fit_is_flagged_gets_no_fwhm_or_ecc_credit_and_does_not_stretch_the_range(
     ) {
         let mut flagged = meas(&[1.0], 0.0, 0.0, 200, 5.0);
-        flagged.channels[0].stars_unsaturated = 0;
+        flagged.channels[0].stars_unsaturated = 0.0;
         let ms = [
             meas(&[1.0], 2.0, 0.2, 300, 5.0),
             meas(&[1.0], 4.0, 0.4, 100, 5.0),
@@ -814,6 +814,33 @@ mod tests {
             "{}",
             w[2].channels[0]
         ); // no FWHM or ecc credit
+    }
+
+    /// Task 11x A1: a frame the star list did not measure (1-9 voters: figures `None`, yet its fits are unsaturated)
+    /// gets no FWHM or eccentricity credit and does not stretch the group's range to 0.
+    #[test]
+    fn a_frame_with_no_fwhm_figure_gets_no_fwhm_or_ecc_credit_and_does_not_stretch_the_range() {
+        let mut unmeasured = meas(&[1.0], 0.0, 0.0, 400, 5.0);
+        unmeasured.channels[0].fwhm_px = None;
+        unmeasured.channels[0].eccentricity = None;
+        assert!(unmeasured.channels[0].stars_unsaturated > 0.0);
+        let ms = [
+            meas(&[1.0], 2.0, 0.2, 300, 5.0),
+            meas(&[1.0], 4.0, 0.4, 100, 5.0),
+            unmeasured,
+        ];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let f = FormulaWeights {
+            fwhm: 15.0,
+            eccentricity: 15.0,
+            snr: 0.0,
+            stars: 0.0,
+            pedestal: 50.0,
+        };
+        let w = compute_weights(&inputs, WeightMode::Formula, &f, &[false; 3]);
+        assert!((w[0].channels[0] - 80.0).abs() < 1e-9, "{}", w[0].channels[0]);
+        assert!((w[1].channels[0] - 50.0).abs() < 1e-9, "{}", w[1].channels[0]);
+        assert!((w[2].channels[0] - 50.0).abs() < 1e-9, "{}", w[2].channels[0]);
     }
 
     #[test]

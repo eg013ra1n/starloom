@@ -138,7 +138,9 @@ fn plane_outcome(
         common_set::candidates(&common_set::MemberPlane {
             fits: &fits,
             map: maps[anchor],
-            fwhm_px: ch.fwhm_px,
+            // Task 13: a frame whose list gave no FWHM (`None`) reads 0.0 here, the common set's width of a star it did
+            // not measure; Task 13 makes the set say what an unmeasured member does.
+            fwhm_px: ch.fwhm_px.unwrap_or(0.0),
             noise: ch.noise,
             c_stand_in: ch.aperture_correction_group.unwrap_or(1.0),
             planes,
@@ -159,7 +161,8 @@ fn plane_outcome(
             &common_set::MemberPlane {
                 fits: &fits,
                 map: maps[k],
-                fwhm_px: ch.fwhm_px,
+                // Task 13: an unmeasured FWHM (`None`) reads 0.0 here, as for the anchor above.
+                fwhm_px: ch.fwhm_px.unwrap_or(0.0),
                 noise: ch.noise,
                 c_stand_in: ch.aperture_correction_group.unwrap_or(1.0),
                 planes,
@@ -323,7 +326,7 @@ fn reweigh(
         let n = members.len();
         let nch = (0..n).map(|k| meas(k).channels.len()).max().unwrap_or(0);
         let mean_fwhm: Vec<f64> = (0..n).map(|k| meas(k).mean_fwhm_px()).collect();
-        let unsaturated: Vec<usize> = (0..n).map(|k| meas(k).channels.iter().map(|c| c.stars_unsaturated).sum()).collect();
+        let unsaturated: Vec<usize> = (0..n).map(|k| meas(k).channels.iter().map(|c| c.stars_unsaturated.round() as usize).sum()).collect();
         // The frame's place in the pipeline's order stands for the catalog id the tie breaks on.
         let frame_ids: Vec<i64> = members.iter().map(|&i| i as i64).collect();
         let anchor = common_set::pick_anchor(&mean_fwhm, &unsaturated, &frame_ids);

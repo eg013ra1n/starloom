@@ -135,7 +135,7 @@ pub use drizzle::DrizzleReport;
 pub use run::{calibrated_dir, run, RunReport, CALIBRATED_DIR};
 pub use stack::{master_path, stack, stack_dir, StackReport, MASTER_STEM, MASTER_VERSION_CARDS, STACK_DIR};
 pub use weights::{current_weights, subset_measure};
-pub use measure::{athf_path, finish, measure, measure_dir, pass1_path, MEASURE_CSV_FILE, MEASURE_DIR};
+pub use measure::{athf_path, finish, measure, measure_dir, MEASURE_CSV_FILE, MEASURE_DIR};
 pub use versions::{all_versions, recorded_versions, VERSION_CARDS};
 
 /// The version of the pipeline as a whole: what the cards `SLM_PLV` records, and what a golden row of the whole

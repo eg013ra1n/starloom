@@ -34,8 +34,7 @@ use crate::stacking::common_set::{self, COMMON_MIN_STARS};
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
 use crate::stacking::measure::{
-    measure_planes_diagnosed, measure_planes_with_width_hints, ChannelMeasurement, FrameMeasurement,
-    MeasureOptions, PlaneMeasurement, SeedOverride,
+    measure_planes_diagnosed, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
 };
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
@@ -296,9 +295,6 @@ pub struct LocalNormalizationConfig {
     pub grid_size: u32,
     /// How many of the group's best frames build the local-normalization reference (a count of frames).
     pub reference_frames: u32,
-    /// The star profile the local-normalization fits use.
-    #[cfg_attr(feature = "ts", ts(as = "crate::stacking::psf_signal::PsfModelTs"))]
-    pub psf_model: crate::stacking::psf_signal::PsfModel,
     /// Whether the scale is a spline over the stride grid instead of one frame-global value (default off; only read
     /// while `enabled`).
     pub local_scale: bool,
@@ -318,7 +314,6 @@ impl Default for LocalNormalizationConfig {
             scale_mode: Some(LnScaleMode::Auto),
             grid_size: 4,
             reference_frames: 20,
-            psf_model: crate::stacking::psf_signal::PsfModel::Auto,
             local_scale: false,
             star_selection: LnStarSelection::default(),
             // 2026-10-06: F1 growth curve is the default (L-24).
@@ -1039,8 +1034,10 @@ fn paired_common_snr(
     let inside = positions_in_crop(positions, origin, (rect.width, rect.height));
     let (mc, sc) = (&master.channel, &sub.channel);
     let (master_c, sub_c) = paired_c_stand_ins(mc, sc, plane, frame_id);
-    let in_master = common_signals(&master.fits, &inside, origin, mc.fwhm_px, sc.fwhm_px, mc.noise, master_c, planes);
-    let in_sub = common_signals(&sub.fits, &inside, origin, sc.fwhm_px, mc.fwhm_px, sc.noise, sub_c, planes);
+    // Task 11a's smallest repair: a width the frame did not measure is today's 0 (Task 15 decides what a pair without one is).
+    let (mf, sf) = (mc.fwhm_px.unwrap_or(0.0), sc.fwhm_px.unwrap_or(0.0));
+    let in_master = common_signals(&master.fits, &inside, origin, mf, sf, mc.noise, master_c, planes);
+    let in_sub = common_signals(&sub.fits, &inside, origin, sf, mf, sc.noise, sub_c, planes);
     let (mut master_sum, mut sub_sum, mut paired) = (0.0, 0.0, 0usize);
     for (m, s) in in_master.iter().zip(&in_sub) {
         if let (Some(m), Some(s)) = (m, s) {
@@ -1057,50 +1054,6 @@ fn paired_common_snr(
         psf_signal::psf_snr(sub_sum, sc.noise),
         paired,
     ))
-}
-
-/// The field width (FWHM, px) the gain's re-read of the best sub may fall back on, per plane (Plan D D1 r2; a rescue since
-/// r3, [`crate::star_measure::seeds::detect_with`]): the sub's Measure-time
-/// `ChannelMeasurement::fwhm_px`, which is in the sub's own pixels, times the registration map's scale (`√|det|` of its
-/// linear part: 1 on one optical train, and the factor a resampled sub's stars are widened by when it is not) because the
-/// warped image lives in the delivered grid's pixels. `None` for a plane Measure left no finite positive width for (no
-/// star fitted): its own read stands. A scale far from 1 is logged, and a map with no usable scale gives no hint at all.
-fn best_sub_width_hints(best: &StackFrame, channels: usize) -> Vec<Option<f64>> {
-    let scale = best.map.linear.scale();
-    if !(scale.is_finite() && scale > 0.0) {
-        warn!(
-            frame_id = best.frame_id,
-            map_scale = scale,
-            "snr gain: the best sub's registration map has no usable scale; its field width is read from the warped image"
-        );
-        return vec![None; channels];
-    }
-    if (scale - 1.0).abs() > 0.05 {
-        debug!(
-            frame_id = best.frame_id,
-            map_scale = scale,
-            "snr gain: the best sub's registration map scale differs from 1; its Measure-time width is scaled by it"
-        );
-    }
-    (0..channels)
-        .map(|p| {
-            best.measurement
-                .channels
-                .get(p)
-                .map(|c| c.fwhm_px * scale)
-                .filter(|w| w.is_finite() && *w > 0.0)
-        })
-        .collect()
-}
-
-/// The hints the gain's re-read of the best sub is handed (Plan D D1 r3, review r2 n2): [`best_sub_width_hints`] when the
-/// group's seed source is the matched filter, the one detector that reads a field width; none for the peak detector and
-/// the structure map, which ignore it, so nothing is computed, logged or claimed for them.
-fn gain_width_hints(measure: &MeasureOptions, best: &StackFrame, channels: usize) -> Vec<Option<f64>> {
-    if measure.seed_source != crate::stacking::config::SeedSource::MatchedFilter {
-        return vec![None; channels];
-    }
-    best_sub_width_hints(best, channels)
 }
 
 /// The best sub registered into the delivered grid and cropped, plane by plane, to the largest rectangle it and the
@@ -1233,21 +1186,18 @@ fn paired_snr_gain(
         return Ok(vec![0.0; channels]);
     };
 
-    let hints = gain_width_hints(measure, best, channels);
-    let measure_pair = |planes: &(dyn Fn(usize) -> Vec<f32> + Sync), hints: &[Option<f64>]| {
+    let measure_pair = |planes: &(dyn Fn(usize) -> Vec<f32> + Sync)| {
         pool.install(|| {
-            measure_planes_with_width_hints(
+            measure_planes_diagnosed(
                 channels,
                 r.width,
                 r.height,
                 measure,
                 None,
-                SeedOverride::Fast,
-                false,
                 // Both images are resampled: mixed pixels (ruling C-10).
                 crate::star_measure::PixelNoise::Mixed,
                 None,
-                hints,
+                None,
                 |p| {
                     if cancel.load(Ordering::Relaxed) {
                         warn!(plane = p, "group integration cancelled");
@@ -1258,14 +1208,9 @@ fn paired_snr_gain(
             )
         })
     };
-    // The master keeps its own width estimate (no hint). The best sub is handed the width it had at Measure as a RESCUE
-    // only (r3): its detection takes it when its own pass-1 width read fails (nothing read, the clamp floor, or under
-    // the hint's envelope floor) and otherwise reads its own, bit for bit as without a hint.
-    let master_m = measure_pair(
-        &|p| crop_plane(&master[p * plane_len..(p + 1) * plane_len], w, r),
-        &[],
-    )?;
-    let sub_m = measure_pair(&|p| sub_planes[p].clone(), &hints)?;
+    // The master and the best sub are each measured on their own list (the one yardstick has no width hint).
+    let master_m = measure_pair(&|p| crop_plane(&master[p * plane_len..(p + 1) * plane_len], w, r))?;
+    let sub_m = measure_pair(&|p| sub_planes[p].clone())?;
 
     Ok(master_m
         .iter()
@@ -1301,7 +1246,6 @@ fn paired_snr_gain(
                 crop_y0 = r.y0,
                 crop_width = r.width,
                 crop_height = r.height,
-                width_hint_px = hints.get(p).copied().flatten(),
                 snr_gain = gain,
                 "snr gain measured"
             );
@@ -2258,12 +2202,8 @@ pub fn integrate_group(
     let plane_len = input.width * input.height;
     let crop = measure_rect.filter(|r| !r.is_full(input.width, input.height));
     let (measure_w, measure_h) = crop.map_or((input.width, input.height), |r| (r.width, r.height));
-    // FM-28: the master is always measured at All. `fitStars` is a per-frame speed control; the master is one
-    // high-SNR image, and its FWHM / eccentricity / star count must stay comparable across K.
-    let master_measure = MeasureOptions {
-        fit_stars: None,
-        ..measure.clone()
-    };
+    // The master is measured at the stacking star limit like every frame (the one yardstick has no `fitStars`).
+    let master_measure = measure.clone();
     let measured = pool.install(|| {
         measure_planes_diagnosed(
             input.channels,
@@ -2271,10 +2211,9 @@ pub fn integrate_group(
             measure_h,
             &master_measure,
             None,
-            SeedOverride::Fast,
-            false,
             // A master is integrated / drizzled: its pixels are mixed (ruling C-10).
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |p| {
                 if cancel.load(Ordering::Relaxed) {
@@ -2298,8 +2237,9 @@ pub fn integrate_group(
         master_noise.push(cm.noise);
         master_location.push(cm.location);
         master_scale.push(cm.scale);
-        master_fwhm_px.push(cm.fwhm_px);
-        master_eccentricity.push(cm.eccentricity);
+        // Task 11a's smallest repair: a figure the master did not measure is stored as today's 0 (Task 15).
+        master_fwhm_px.push(cm.fwhm_px.unwrap_or(0.0));
+        master_eccentricity.push(cm.eccentricity.unwrap_or(0.0));
         // Plan D D1b: over the frame-common stars when the plane has them (the stars the master matches, in the
         // crop's own pixels), else every star of the master.
         let master_snr = match common_positions(input, p) {
@@ -2308,7 +2248,7 @@ pub fn integrate_group(
                 let origin = crop.map_or((0, 0), |r| (r.x0, r.y0));
                 let inside = positions_in_crop(set, origin, (measure_w, measure_h));
                 let fits = &measured.measurement.fits;
-                match common_psf_snr(fits, &inside, origin, cm.noise, cm.fwhm_px, input.channels) {
+                match common_psf_snr(fits, &inside, origin, cm.noise, cm.fwhm_px.unwrap_or(0.0), input.channels) {
                     Ok((snr, _)) => snr,
                     Err(matched) => {
                         warn!(
@@ -2692,7 +2632,6 @@ mod tests {
         assert_eq!(nv["local"]["scaleMode"], "auto");
         assert_eq!(nv["local"]["gridSize"], 4);
         assert_eq!(nv["local"]["referenceFrames"], 20);
-        assert_eq!(nv["local"]["psfModel"], "auto");
         assert_eq!(nv["local"]["localScale"], false);
         let with_local: NormalizationConfig = serde_json::from_str(
             r#"{"local":{"enabled":true,"scale":512,"referenceFrames":8,"psfModel":"moffat4","localScale":true}}"#,
@@ -2708,7 +2647,6 @@ mod tests {
                 scale_mode: None,
                 grid_size: 4,
                 reference_frames: 8,
-                psf_model: crate::stacking::psf_signal::PsfModel::Moffat4,
                 local_scale: true,
                 star_selection: LnStarSelection::default(),
                 // 2026-10-06: F1 growth curve is the default (L-24).
@@ -2760,7 +2698,7 @@ mod tests {
         let measurements: Vec<_> = paths
             .iter()
             .map(|p| {
-                measure_frame(p, &MeasureOptions::default(), None, &AtomicBool::new(false)).unwrap()
+                measure_frame(p, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
             })
             .collect();
         let frames: Vec<StackFrame> = paths
@@ -2823,7 +2761,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -2963,7 +2901,7 @@ mod tests {
         let measurements: Vec<_> = paths
             .iter()
             .map(|p| {
-                measure_frame(p, &MeasureOptions::default(), None, &AtomicBool::new(false)).unwrap()
+                measure_frame(p, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
             })
             .collect();
 
@@ -3020,7 +2958,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -3039,7 +2977,7 @@ mod tests {
         };
         let err = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -3121,7 +3059,7 @@ mod tests {
                 };
                 let measurement = measure_frame(
                     &path,
-                    &MeasureOptions::default(),
+                    &MeasureOptions::for_test(9_000),
                     None,
                     &AtomicBool::new(false),
                 )
@@ -3169,7 +3107,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool(),
             &AtomicBool::new(false),
             &progress,
@@ -3340,7 +3278,7 @@ mod tests {
                 write_fits_f32(&path, GAIN_W, GAIN_H, 1, &data, &[]).unwrap();
                 let measurement = measure_frame(
                     &path,
-                    &MeasureOptions::default(),
+                    &MeasureOptions::for_test(9_000),
                     None,
                     &AtomicBool::new(false),
                 )
@@ -3396,7 +3334,7 @@ mod tests {
         let (out, log) = crate::test_support::capture_logs(|| {
             integrate_group(
                 &input,
-                &MeasureOptions::default(),
+                &MeasureOptions::for_test(9_000),
                 &pool,
                 &AtomicBool::new(false),
                 &progress,
@@ -3423,101 +3361,6 @@ mod tests {
             .collect::<String>()
             .parse()
             .expect("a count")
-    }
-
-    /// The two crops the gain's re-read measures (Plan D D1 r3): the best sub registered into the delivered grid and
-    /// cropped by [`registered_sub_crop`] - the very function `paired_snr_gain` uses, on `master` (a `gain_run` of the
-    /// same frames) - and the rectangle both share.
-    fn gain_crops(frames: &[StackFrame], master: &GroupOutput) -> (crate::stacking::crop::CropRect, Vec<Vec<f32>>) {
-        let integration = IntegrationConfig::default();
-        let normalization = NormalizationConfig::default();
-        let input = GroupInput {
-            frames,
-            reference: 0,
-            width: GAIN_W,
-            height: GAIN_H,
-            channels: 1,
-            interpolation: Interpolation::BicubicBSpline,
-            clamping: 0.3,
-            integration: &integration,
-            normalization: &normalization,
-            ln: None,
-            rej: None,
-            second_pass_bitmaps: false,
-            coverage_map: false,
-            stats_on_covered: false,
-            common_stars: None,
-        };
-        let pool = pool();
-        registered_sub_crop(
-            &input,
-            &frames[GAIN_BEST],
-            &master.data,
-            crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H),
-            &pool,
-            &AtomicBool::new(false),
-        )
-        .unwrap()
-        .expect("the sub and the master share a rectangle")
-    }
-
-    /// One crop of the gain's re-read measured Mixed with `hints` (empty = none), as `integrate_group` hands
-    /// `paired_snr_gain` its options (the master is always measured at All).
-    fn measure_gain_crop(
-        rect: crate::stacking::crop::CropRect,
-        plane: &[f32],
-        hints: &[Option<f64>],
-    ) -> crate::stacking::measure::MeasuredPlane {
-        let measure = MeasureOptions {
-            fit_stars: None,
-            ..MeasureOptions::default()
-        };
-        let mut read = pool().install(|| {
-            measure_planes_with_width_hints(
-                1,
-                rect.width,
-                rect.height,
-                &measure,
-                None,
-                SeedOverride::Fast,
-                false,
-                crate::star_measure::PixelNoise::Mixed,
-                None,
-                hints,
-                |_| Ok::<_, IntegrationError>(Cow::Borrowed(plane)),
-            )
-            .unwrap()
-        });
-        read.remove(0)
-    }
-
-    /// The best sub as the gain's re-read sees it (Plan D D1 r3): [`gain_crops`]' sub crop measured with `hints`. This
-    /// is how a test reads the MEASURED OUTCOME of the sub's pass-1 width: the detection's own log events come from the
-    /// rayon pool's workers, and `capture_logs` / `captured_logs` are thread-local, so they never reach a test's
-    /// capture.
-    fn read_best_sub(
-        frames: &[StackFrame],
-        master: &GroupOutput,
-        hints: &[Option<f64>],
-    ) -> crate::stacking::measure::MeasuredPlane {
-        let (rect, planes) = gain_crops(frames, master);
-        measure_gain_crop(rect, &planes[0], hints)
-    }
-
-    /// The master as the gain's re-read sees it (Plan D D1 r4): [`gain_crops`]' rectangle cut out of `master`, measured
-    /// with no hint - what `paired_snr_gain` reads, so a test reads the master's own aperture correction.
-    fn read_master_crop(frames: &[StackFrame], master: &GroupOutput) -> crate::stacking::measure::MeasuredPlane {
-        let (rect, _) = gain_crops(frames, master);
-        let crop = crate::stacking::crop::crop_plane(&master.data[..GAIN_W * GAIN_H], GAIN_W, rect);
-        measure_gain_crop(rect, &crop, &[])
-    }
-
-    /// The gain of `frames` with the best sub's Measure-time width set to `fwhm_px` (0.0 = a plane with no width: no
-    /// hint, the pool's own read, which is the path of 62d7017d bit for bit) and the log of the run.
-    fn gain_told(frames: &mut [StackFrame], fwhm_px: f64, set: &[Option<Vec<(f64, f64)>>]) -> (f64, String) {
-        frames[GAIN_BEST].measurement.channels[0].fwhm_px = fwhm_px;
-        let (out, log) = gain_run(frames, Some(set));
-        (out.stats.snr_gain[0], log)
     }
 
     /// The gain reads the set and nothing else: the best sub carries one more bright, clipped star that is not in the
@@ -3589,232 +3432,6 @@ mod tests {
             measured_lines(&log)
         );
         assert!((25..=30).contains(&paired_of(&log)), "{log}");
-    }
-
-    /// Plan D D1 r2/r3: the best sub's registered read is RESCUED by its Measure-time field width when its own fails.
-    /// The sub carries four times as many single-pixel defects as stars, at pixels the other seven frames do not share
-    /// (the master rejects them). Measure read the sub as a White plane, whose 3x3 detection median drops them; the
-    /// gain's re-read is Mixed (the warp mixes the pixels, ruling C-10), takes no median, and the warped defects - a
-    /// ~1.5 px blob each - outnumber the stars, so pass 1's width mode lands on them (the clamp floor) and every real
-    /// star is flagged extended: 0 paired, gain 0.0 (hc11 G, 2026-11-01). The measured outcome carries the whole
-    /// story (the logs of the detection are the pool workers', which a test's thread-local capture does not see): the
-    /// sub read with no hint is AT THE FLOOR (the condition the rescue answers), the same sub told its Measure-time
-    /// width reads at it and pairs the stars, and the clean sub's own read is not at the floor.
-    #[test]
-    fn the_gain_rescues_a_best_sub_whose_defects_outnumber_its_stars() {
-        let set = vec![Some(gain_set())];
-        let dir_clean = tempfile::tempdir().unwrap();
-        let clean_frames = gain_frames(dir_clean.path(), &GainSpec::default());
-        let dir = tempfile::tempdir().unwrap();
-        let spec = GainSpec {
-            best_hot_pixels: 4 * gain_set().len(),
-            ..GainSpec::default()
-        };
-        let frames = gain_frames(dir.path(), &spec);
-        // The premise: Measure read the sub properly (White plane, median on): its stars fitted, no floor flag.
-        let best = &frames[GAIN_BEST].measurement.channels[0];
-        assert!(best.stars_fitted >= 25 && !best.field_width_at_floor, "Measure: {best:?}");
-        let (clean_out, _) = gain_run(&clean_frames, Some(&set));
-        let (out, log) = gain_run(&frames, Some(&set));
-
-        // m1 (review r2): the condition, from the measurement and not from a log. No hint: the pool's width is at the
-        // floor (1.6 px against Measure's 4.2), the star pool is the defects'.
-        let hint = best_sub_width_hints(&frames[GAIN_BEST], 1);
-        let hint_px = hint[0].expect("Measure read a width on the sub");
-        let bare = read_best_sub(&frames, &out, &[]);
-        assert!(
-            bare.measurement.field_width.at_floor() && bare.measurement.channel.field_width_at_floor,
-            "the sub's own read: {:?} (Measure {hint_px})",
-            bare.measurement.field_width
-        );
-        // Told its width, it reads at it, off the floor.
-        let told = read_best_sub(&frames, &out, &hint);
-        assert_eq!(told.measurement.field_width.fwhm_px, hint_px, "{:?}", told.measurement.field_width);
-        assert!(!told.measurement.field_width.at_floor());
-        // The clean sub's own read is a width, not the floor: the hint is not taken (its pool stands over the hint's
-        // envelope floor), the read is the one without a hint.
-        let clean_hint = best_sub_width_hints(&clean_frames[GAIN_BEST], 1);
-        let clean_bare = read_best_sub(&clean_frames, &clean_out, &[]);
-        assert!(!clean_bare.measurement.field_width.at_floor(), "{:?}", clean_bare.measurement.field_width);
-        let clean_told = read_best_sub(&clean_frames, &clean_out, &clean_hint);
-        assert_eq!(clean_told.measurement.field_width, clean_bare.measurement.field_width);
-
-        // The gain pairs, off the rescue.
-        assert!(paired_of(&log) >= 20, "{log}");
-        assert!(measured_lines(&log).contains("width_hint_px="), "{log}");
-        let (gain, clean) = (out.stats.snr_gain[0], clean_out.stats.snr_gain[0]);
-
-        // m2 (review r2), I1 (review r3), r4: what the defects do to the gain beside the rescue. The rescued read fits
-        // the 100 defect blobs as stars beside the 30 real ones (130 fitted); the aperture correction - a median over
-        // isolated point sources - then has fewer than 5 qualifying ratios (observed, not derived), is None (floor
-        // (i)) and applies c = 1, so every star's signal is c short of the clean sub's. At r3 that read the sub's PSF
-        // SNR c^2 low and the gain c HIGH (x1.138): the two sides stood on different c. Since r4 the side at floor (i)
-        // takes the OTHER side's c (here the master's), so the gain differs from the clean one by the ratio of the
-        // clean sub's own c to that stand-in: c_s / c_m. The noise estimate is not what moves (the two subs' noise
-        // agree within 0.1 %).
-        let c_clean = clean_told.measurement.channel.aperture_correction.expect("the clean sub has a correction");
-        assert!(c_clean > 1.05 && c_clean < 1.25, "c {c_clean}");
-        assert!(told.measurement.channel.stars_fitted > 100, "{} fitted", told.measurement.channel.stars_fitted);
-        assert!(told.measurement.channel.aperture_correction.is_none(), "{:?}", told.measurement.channel.aperture_correction);
-        let (noise_d, noise_c) = (told.measurement.channel.noise, clean_told.measurement.channel.noise);
-        assert!((noise_d / noise_c - 1.0).abs() < 0.01, "noise {noise_d} vs {noise_c}");
-        // The master's own c, read on the crop as the gain reads it: the stand-in the floored sub takes.
-        let master_ch = read_master_crop(&frames, &out).measurement.channel;
-        assert!(!master_ch.at_floor(), "the premise: the master carries a correction, {master_ch:?}");
-        let c_m = master_ch.aperture_correction.expect("a master that is not at floor has a c");
-        assert!(told.measurement.channel.at_floor(), "the sub is at floor (i)");
-        assert!(
-            log.lines().any(|l| l.contains("WARN") && l.contains("best sub at floor (i)") && l.contains(&format!("c_stand_in={c_m}"))),
-            "the substitution is named: {log}"
-        );
-        // The CLEAN gain stands on the clean run's master c, not on this run's (the two masters' crops are not bit-equal,
-        // and the c's are medians over up to 64 ratios with standard errors near 1 %): the gain with the sub floored,
-        // sum(m c_m) / sum(s c_m), differs from the clean sum(m c_m') / sum(s c_s) by c_s / c_m', exactly that.
-        let clean_master_ch = read_master_crop(&clean_frames, &clean_out).measurement.channel;
-        let c_m_clean = clean_master_ch.aperture_correction.expect("the clean master has a correction");
-        // Tolerance +-5 %: what is left is the paired sets, which differ by a star between the two runs (29 against 28 of
-        // the 30). The r3 bias was x1.138 on a ratio expected at about 1: far outside it.
-        let expected = c_clean / c_m_clean;
-        let ratio = gain / clean;
-        assert!(
-            ratio > 0.95 * expected && ratio < 1.05 * expected,
-            "gain {gain} against the clean {clean}: x{ratio}, expected c_s {c_clean} / clean c_m {c_m_clean} = {expected}\n{}",
-            measured_lines(&log)
-        );
-    }
-
-    /// Plan D D1 r2: the hint is the best sub's Measure-time width in the DELIVERED grid's pixels (its own times the
-    /// registration map's scale), per plane; a plane Measure left no width for has none.
-    #[test]
-    fn the_hint_is_the_best_subs_measure_time_width_in_the_grids_pixels() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut frames = gain_frames(dir.path(), &GainSpec::default());
-        let best = &mut frames[GAIN_BEST];
-        let own = best.measurement.channels[0].fwhm_px;
-        assert!(own > 3.5 && own < 5.0, "the fixture's stars are 1.8 px sigma: {own}");
-        // A shift: scale 1.
-        assert_eq!(best_sub_width_hints(best, 1), vec![Some(own)]);
-        // A sub whose pixel is twice the grid's (map scale 2: one sub px spans 2 grid px): its stars are twice as wide
-        // in the grid's pixels.
-        best.map = PixelMap::linear(Linear {
-            kind: LinearKind::Similarity,
-            m: [[2.0, 0.0, 5.0], [0.0, 2.0, 7.0], [0.0, 0.0, 1.0]],
-        })
-        .unwrap();
-        let hints = best_sub_width_hints(best, 1);
-        assert!((hints[0].unwrap() / own - 2.0).abs() < 1e-12, "{hints:?}");
-        // A plane the measurement has no channel for, one with no fitted star, one with no number: its own read.
-        assert_eq!(best_sub_width_hints(best, 2)[1], None);
-        for bad in [0.0, f64::NAN, -1.0] {
-            best.measurement.channels[0].fwhm_px = bad;
-            assert_eq!(best_sub_width_hints(best, 1), vec![None], "{bad}");
-        }
-    }
-
-    /// Plan D D1 r2: a clean best sub's gain does not move with the hint. Recorded at 62d7017d (before the hint), same
-    /// frames, same seeds.
-    #[test]
-    fn the_hint_leaves_a_clean_best_subs_gain_where_it_was() {
-        const GAIN_AT_62D7017D: f64 = 2.5241172057203327;
-        let set = vec![Some(gain_set())];
-        let dir = tempfile::tempdir().unwrap();
-        let (out, log) = gain_run(&gain_frames(dir.path(), &GainSpec::default()), Some(&set));
-        let gain = out.stats.snr_gain[0];
-        assert!(
-            (gain - GAIN_AT_62D7017D).abs() < 1e-9,
-            "gain {gain:.12}, was {GAIN_AT_62D7017D:.12}\n{}",
-            measured_lines(&log)
-        );
-    }
-
-    /// Plan D D1 r3 (review r2, I1), case (a): a hint ABOVE the pool's healthy width does not replace it. The best sub's
-    /// Measure-time width is set 1.25 x and 1.4 x over its own (the pool reads about the width Measure did, so the
-    /// hint is above it and the pool is still over 0.715 x the hint): the gain is bit for bit the no-hint read, which
-    /// is 62d7017d's path, and the clean value recorded there.
-    #[test]
-    fn a_hint_over_a_healthy_pool_width_leaves_the_gain_where_it_was() {
-        const GAIN_AT_62D7017D: f64 = 2.5241172057203327;
-        let set = vec![Some(gain_set())];
-        let dir = tempfile::tempdir().unwrap();
-        let mut frames = gain_frames(dir.path(), &GainSpec::default());
-        let own = frames[GAIN_BEST].measurement.channels[0].fwhm_px;
-        let (none, _) = gain_told(&mut frames, 0.0, &set);
-        assert!((none - GAIN_AT_62D7017D).abs() < 1e-9, "no hint: {none:.12}");
-        let (out, _) = gain_run(&frames, Some(&set));
-        let pool_px = read_best_sub(&frames, &out, &[]).measurement.field_width.fwhm_px;
-        for factor in [1.0, 1.25, 1.4] {
-            let hint = factor * own;
-            assert!(
-                pool_px > crate::star_measure::seeds::envelope_floor_factor() * hint && (factor == 1.0 || hint > pool_px),
-                "the premise: the pool's {pool_px} is not under the hint's {hint} envelope floor"
-            );
-            let (gain, log) = gain_told(&mut frames, hint, &set);
-            assert!(measured_lines(&log).contains(&format!("width_hint_px={hint}")), "{log}");
-            assert_eq!(gain.to_bits(), none.to_bits(), "hint {hint}: gain {gain:.12} vs {none:.12}\n{log}");
-        }
-    }
-
-    /// Plan D D1 r3 (review r2, I1), case (b): an undersampled best sub (round Moffat stars, beta 2.5, Measure reads
-    /// them at 2.76 px) is read at its own width. The resampler widens the sub's stars on the way to the delivered grid,
-    /// so the pool on the warped crop reads wider (3.18 px) than the Measure-time hint - on runB / s204 the hint was
-    /// 0.74-0.78 of the pool's, and r2 took it all the same: at 0.74 (2.35 px) no star pairs and the gain read 0.0, at
-    /// 0.78 it moved 4 %. The pool is over 0.715 x the hint: no rescue, and the gain is bit for bit the no-hint read
-    /// (62d7017d's path), pinned.
-    #[test]
-    fn an_undersampled_best_sub_is_read_at_its_own_width() {
-        // The no-hint read of this fixture, recorded in the tree of r2 (`gain_told(.., 0.0, ..)`: no hint is the line
-        // 62d7017d ran, bit for bit).
-        const GAIN_WITHOUT_A_HINT: f64 = 2.524053999038896;
-        let set = vec![Some(gain_set())];
-        let dir = tempfile::tempdir().unwrap();
-        let spec = GainSpec {
-            field_width: 0.6,
-            moffat_beta: Some(2.5),
-            ..GainSpec::default()
-        };
-        let mut frames = gain_frames(dir.path(), &spec);
-        let own = frames[GAIN_BEST].measurement.channels[0].fwhm_px;
-        assert!(own > 2.5 && own < 3.0, "undersampled: Measure reads {own}");
-        let (none, log_none) = gain_told(&mut frames, 0.0, &set);
-        assert!(paired_of(&log_none) >= 20, "{log_none}");
-        assert!((none - GAIN_WITHOUT_A_HINT).abs() < 1e-9, "no hint: {none:.15}\n{log_none}");
-        let (out, _) = gain_run(&frames, Some(&set));
-        let pool = read_best_sub(&frames, &out, &[]).measurement.field_width;
-        assert!(
-            pool.fwhm_px > 1.1 * own && pool.fwhm_px < 1.3 * own && !pool.at_floor(),
-            "the resampler widens the sub's stars: Measure {own}, the warped pool {pool:?}"
-        );
-        for (what, hint) in [
-            ("Measure's own", own),
-            ("0.78 of the pool's", 0.78 * pool.fwhm_px),
-            ("0.74 of the pool's", 0.74 * pool.fwhm_px),
-        ] {
-            assert!(pool.fwhm_px >= crate::star_measure::seeds::envelope_floor_factor() * hint);
-            let (told, log) = gain_told(&mut frames, hint, &set);
-            assert!(paired_of(&log) >= 20, "{what} ({hint}):\n{log}");
-            assert_eq!(told.to_bits(), none.to_bits(), "{what} ({hint}): told {told:.15}, no hint {none:.15}\n{log}");
-        }
-    }
-
-    /// Plan D D1 r3 (review r2, n2): a seed source that never reads the field width (peak, structure) is not told one,
-    /// and the gain's line does not claim it.
-    #[test]
-    fn a_seed_source_that_ignores_the_width_hint_is_not_told_one() {
-        use crate::stacking::config::SeedSource;
-        let dir = tempfile::tempdir().unwrap();
-        let frames = gain_frames(dir.path(), &GainSpec::default());
-        let best = &frames[GAIN_BEST];
-        let own = best.measurement.channels[0].fwhm_px;
-        let told = |source| {
-            let measure = MeasureOptions {
-                seed_source: source,
-                ..MeasureOptions::default()
-            };
-            gain_width_hints(&measure, best, 1)
-        };
-        assert_eq!(told(SeedSource::MatchedFilter), vec![Some(own)]);
-        assert_eq!(told(SeedSource::Peak), vec![None]);
-        assert_eq!(told(SeedSource::Structure), vec![None]);
     }
 
     /// No set, a plane that fell back, or fewer than `COMMON_MIN_STARS` stars paired: the gain is 0.0, the master's PSF
@@ -3905,11 +3522,10 @@ mod tests {
             1,
             GAIN_W,
             GAIN_H,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
         )
@@ -3917,7 +3533,7 @@ mod tests {
         let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
         assert_eq!(fits.len(), 30);
         assert!(fits.iter().all(|f| f.flags.in_statistic()));
-        let (snr, n) = common_psf_snr(fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px, 1).expect("30 stars");
+        let (snr, n) = common_psf_snr(fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px.expect("measured"), 1).expect("30 stars");
         assert_eq!(n, 30);
         assert!(ch.psf_snr > 0.0 && ch.noise < 0.1, "noise {}", ch.noise);
         assert!(
@@ -3928,7 +3544,7 @@ mod tests {
     }
 
     /// Plan D D3 (PD-10): the master's own measurement refuses a resolved blend. The master is measured as
-    /// [`integrate_group`] builds it (`fit_stars: None`, the module's `Mode::All`, `PixelNoise::Mixed`): thirty set
+    /// [`integrate_group`] builds it (`PixelNoise::Mixed`): thirty set
     /// stars and a pair 1.7 F apart (amplitudes 0.25 and 0.15), both seeded by the detector. One fit of the pair is
     /// refused `Blend`, the other is kept, and every set star is still fitted.
     #[test]
@@ -3940,24 +3556,16 @@ mod tests {
         stars.push((72.0 + sep, 122.0, 0.15));
         let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, sigma, 0.08);
         add_noise(&mut data, 0.01, 4244);
-        let measure = MeasureOptions {
-            fit_stars: Some(5),
-            ..MeasureOptions::default()
-        };
         // The master's options, as `integrate_group` builds them.
-        let master_measure = MeasureOptions {
-            fit_stars: None,
-            ..measure.clone()
-        };
+        let master_measure = MeasureOptions::for_test(9_000);
         let m = measure_planes_diagnosed(
             1,
             GAIN_W,
             GAIN_H,
             &master_measure,
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
         )
@@ -3986,11 +3594,10 @@ mod tests {
             1,
             GAIN_W,
             GAIN_H,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
         )
@@ -4002,7 +3609,7 @@ mod tests {
             f.flags = crate::star_measure::StarFlags::EXTENDED | crate::star_measure::StarFlags::SIBLING_POINT;
         }
         let matched = |planes: usize| {
-            common_psf_snr(&fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px, planes)
+            common_psf_snr(&fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px.expect("measured"), planes)
                 .expect("26 stars at least")
                 .1
         };
@@ -4028,11 +3635,10 @@ mod tests {
             1,
             rect.width,
             rect.height,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(crop.as_slice())),
         )
@@ -4040,12 +3646,12 @@ mod tests {
         let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
         let inside = positions_in_crop(&gain_set(), (rect.x0, rect.y0), (rect.width, rect.height));
         assert_eq!(inside.len(), 30);
-        let (_, n) = common_psf_snr(fits, &inside, (rect.x0, rect.y0), ch.noise, ch.fwhm_px, 1)
+        let (_, n) = common_psf_snr(fits, &inside, (rect.x0, rect.y0), ch.noise, ch.fwhm_px.expect("measured"), 1)
             .expect("30 stars at the crop's origin");
         assert_eq!(n, 30);
         // At the wrong origin the positions are 17 and 11 px off: no star is matched.
         assert!(
-            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px, 1), Err(n) if n < COMMON_MIN_STARS),
+            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px.expect("measured"), 1), Err(n) if n < COMMON_MIN_STARS),
             "no star is matched at the wrong origin"
         );
         // A narrower crop leaves the stars outside it out of the request.
@@ -4068,19 +3674,18 @@ mod tests {
             1,
             GAIN_W,
             GAIN_H,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
         )
         .unwrap()
         .remove(0)
         .measurement;
-        assert!(base.channel.aperture_correction.is_some() && base.channel.stars_fitted >= 25);
-        let (own, n) = common_psf_snr(&base.fits, &gain_set(), (0, 0), base.channel.noise, base.channel.fwhm_px, 1)
+        assert!(base.channel.aperture_correction.is_some() && base.channel.stars_fitted >= 25.0);
+        let (own, n) = common_psf_snr(&base.fits, &gain_set(), (0, 0), base.channel.noise, base.channel.fwhm_px.expect("measured"), 1)
             .expect("30 stars");
         assert!(n >= 25);
         let rect = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
@@ -4180,7 +3785,7 @@ mod tests {
         let (p2, m2) = write_frame("s2.fits", -5.0, 3.0, 2.0, 503);
 
         let meas = |p: &PathBuf| {
-            measure_frame(p, &MeasureOptions::default(), None, &AtomicBool::new(false)).unwrap()
+            measure_frame(p, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
         };
         let (m0meas, m1meas, m2meas) = (meas(&p0), meas(&p1), meas(&p2));
 
@@ -4273,7 +3878,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -4385,7 +3990,7 @@ mod tests {
         let pool = pool();
         let off = integrate_group(
             &make_input(false),
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -4394,7 +3999,7 @@ mod tests {
         .unwrap();
         let on = integrate_group(
             &make_input(true),
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -4462,7 +4067,7 @@ mod tests {
         };
         integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool(),
             &AtomicBool::new(false),
             &progress,
@@ -4492,7 +4097,7 @@ mod tests {
             &sub,
             rect.width,
             rect.height,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
         );
         assert_eq!(out.stats.master_noise[0].to_bits(), expect.noise.to_bits());
@@ -4500,7 +4105,7 @@ mod tests {
             out.stats.master_psf_snr[0].to_bits(),
             expect.psf_snr.to_bits()
         );
-        let whole = measure_plane(&out.data, 400, 300, &MeasureOptions::default(), None);
+        let whole = measure_plane(&out.data, 400, 300, &MeasureOptions::for_test(9_000), None);
         assert_ne!(
             out.stats.master_noise[0].to_bits(),
             whole.noise.to_bits(),
@@ -4560,7 +4165,7 @@ mod tests {
         let logs = crate::test_support::captured_logs(|| {
             result = Some(integrate_group(
                 &input,
-                &MeasureOptions::default(),
+                &MeasureOptions::for_test(9_000),
                 &pool(),
                 &AtomicBool::new(false),
                 &progress,
@@ -4597,7 +4202,7 @@ mod tests {
             &sub,
             deep.width,
             deep.height,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
         );
         assert_eq!(out.stats.master_noise[0].to_bits(), expect.noise.to_bits());
@@ -4606,7 +4211,7 @@ mod tests {
             &sub_wide,
             wide.width,
             wide.height,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
         );
         assert_ne!(
@@ -4705,7 +4310,7 @@ mod tests {
             write_fits_f32(&path, W, H, 3, &data, &[]).unwrap();
             let measurement = measure_frame(
                 &path,
-                &MeasureOptions::default(),
+                &MeasureOptions::for_test(9_000),
                 None,
                 &AtomicBool::new(false),
             )
@@ -4755,7 +4360,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -4775,11 +4380,22 @@ mod tests {
     }
 
     /// Plan A Task 8 fix wave (owner ruling 2026-10-09, review I-1): a 3-plane master's statistics are the multi-plane
-    /// entry's — a star clipped on G alone is flagged on R and B too and leaves their master FWHM.
+    /// entry's. (One list per frame, Task 11a: the clipped-on-G cross flag the test once also pinned is gone with the
+    /// flag; the master reads the list the multi-plane entry reads.)
     #[test]
     fn a_three_plane_masters_statistics_go_through_the_multi_plane_entry() {
-        use crate::stacking::measure::{measure_plane_diagnosed, tests::cross_plane_fixture};
-        let (planes, w, h) = cross_plane_fixture();
+        // Three planes of 24 Gaussian stars (sigma 1.8 px) on a 6x4 grid of a 320x256 plane, background 0.08.
+        let (w, h) = (320usize, 256usize);
+        let grid: Vec<(f64, f64, f64)> = (0..4)
+            .flat_map(|j| (0..6).map(move |i| (35.0 + 50.0 * i as f64, 30.0 + 45.0 * j as f64, 0.2)))
+            .collect();
+        let planes: Vec<Vec<f32>> = (0..3u64)
+            .map(|p| {
+                let mut d = gaussian_field(w, h, &grid, 1.8, 0.08);
+                add_noise(&mut d, 0.002, 31 + p);
+                d
+            })
+            .collect();
         let dir = tempfile::tempdir().unwrap();
         let mut frames = Vec::new();
         for i in 0..3u64 {
@@ -4789,7 +4405,7 @@ mod tests {
             write_fits_f32(&path, w, h, 3, &data, &[]).unwrap();
             let measurement = measure_frame(
                 &path,
-                &MeasureOptions::default(),
+                &MeasureOptions::for_test(9_000),
                 None,
                 &AtomicBool::new(false),
             )
@@ -4835,7 +4451,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool(),
             &AtomicBool::new(false),
             &progress,
@@ -4848,11 +4464,10 @@ mod tests {
             3,
             w,
             h,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             None,
-            SeedOverride::Fast,
-            false,
             crate::star_measure::PixelNoise::Mixed,
+            None,
             None,
             |p| Ok::<_, std::convert::Infallible>(Cow::Borrowed(master(p))),
         )
@@ -4861,122 +4476,13 @@ mod tests {
             let c = &multi[p].measurement.channel;
             assert_eq!(
                 out.stats.master_fwhm_px[p].to_bits(),
-                c.fwhm_px.to_bits(),
+                c.fwhm_px.unwrap_or(0.0).to_bits(),
                 "plane {p}"
             );
             assert_eq!(
                 out.stats.master_eccentricity[p].to_bits(),
-                c.eccentricity.to_bits(),
+                c.eccentricity.unwrap_or(0.0).to_bits(),
                 "plane {p}"
-            );
-        }
-        for p in [0, 2] {
-            assert!(multi[p].measurement.cross_flags >= 1, "plane {p}");
-            let (alone, _, _) = measure_plane_diagnosed(
-                master(p),
-                w,
-                h,
-                &MeasureOptions::default(),
-                None,
-                SeedOverride::Fast,
-                false,
-                true,
-                crate::star_measure::PixelNoise::Mixed,
-                None,
-                None,
-            );
-            assert_ne!(
-                out.stats.master_fwhm_px[p].to_bits(),
-                alone.channel.fwhm_px.to_bits(),
-                "plane {p}: the cross flag moves the master's FWHM"
-            );
-        }
-    }
-
-    /// FM-28 (F1 review I1): the master's statistics are measured at All whatever `fitStars` the frames used.
-    #[test]
-    fn master_measurement_ignores_fit_stars() {
-        use crate::stacking::measure::tests::cross_plane_fixture;
-        let (planes, w, h) = cross_plane_fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let mut frames = Vec::new();
-        for i in 0..3u64 {
-            let mut data: Vec<f32> = planes.iter().flatten().copied().collect();
-            add_noise(&mut data, 0.0005, 910 + i);
-            let path = dir.path().join(format!("osc{i}.fits"));
-            write_fits_f32(&path, w, h, 3, &data, &[]).unwrap();
-            let measurement = measure_frame(
-                &path,
-                &MeasureOptions::default(),
-                None,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-            frames.push(StackFrame {
-                path,
-                map: identity_map(),
-                measurement,
-                weight: weight(1.0, 3),
-                exposure_s: 30.0,
-                date_obs: None,
-                frame_id: 900031 + i as i64,
-                registered_path: None,
-            });
-        }
-        let integration = IntegrationConfig::default();
-        let normalization = NormalizationConfig::default();
-        let input = GroupInput {
-            frames: &frames,
-            reference: 0,
-            width: w,
-            height: h,
-            channels: 3,
-            interpolation: Interpolation::Bilinear,
-            clamping: 0.3,
-            integration: &integration,
-            normalization: &normalization,
-            ln: None,
-            rej: None,
-            second_pass_bitmaps: false,
-            coverage_map: false,
-            stats_on_covered: false,
-            common_stars: None,
-        };
-        let run = |measure: &MeasureOptions| {
-            let on_plane = nop_plane();
-            let on_band = nop_band();
-            let progress = GroupProgress {
-                on_plane: &on_plane,
-                engine: EngineProgress {
-                    on_band: &on_band,
-                    on_combine: &on_band,
-                },
-            };
-            integrate_group(
-                &input,
-                measure,
-                &pool(),
-                &AtomicBool::new(false),
-                &progress,
-                io(1 << 24),
-            )
-            .unwrap()
-        };
-        let all = run(&MeasureOptions::default());
-        let k = run(&MeasureOptions {
-            fit_stars: Some(1),
-            ..MeasureOptions::default()
-        });
-        for p in 0..3 {
-            assert_eq!(
-                k.stats.master_fwhm_px[p].to_bits(),
-                all.stats.master_fwhm_px[p].to_bits(),
-                "plane {p} fwhm"
-            );
-            assert_eq!(
-                k.stats.master_eccentricity[p].to_bits(),
-                all.stats.master_eccentricity[p].to_bits(),
-                "plane {p} ecc"
             );
         }
     }
@@ -5012,7 +4518,7 @@ mod tests {
         let measurements: Vec<_> = paths
             .iter()
             .map(|p| {
-                measure_frame(p, &MeasureOptions::default(), None, &AtomicBool::new(false)).unwrap()
+                measure_frame(p, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
             })
             .collect();
         let frames: Vec<StackFrame> = paths
@@ -5111,7 +4617,7 @@ mod tests {
         };
         let out = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -5170,7 +4676,7 @@ mod tests {
         let measurements: Vec<_> = paths
             .iter()
             .map(|p| {
-                measure_frame(p, &MeasureOptions::default(), None, &AtomicBool::new(false)).unwrap()
+                measure_frame(p, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
             })
             .collect();
         let frames: Vec<StackFrame> = paths
@@ -5225,7 +4731,7 @@ mod tests {
         };
         let err = integrate_group(
             &input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -5251,7 +4757,7 @@ mod tests {
         };
         let err = integrate_group(
             &geom_input,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -5346,7 +4852,7 @@ mod tests {
                 map: identity_map(),
                 measurement: measure_frame(
                     p,
-                    &MeasureOptions::default(),
+                    &MeasureOptions::for_test(9_000),
                     None,
                     &AtomicBool::new(false),
                 )
@@ -5397,7 +4903,7 @@ mod tests {
 
         let off = integrate_group(
             &input_off,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,
@@ -5429,7 +4935,7 @@ mod tests {
         };
         let on = integrate_group(
             &input_on,
-            &MeasureOptions::default(),
+            &MeasureOptions::for_test(9_000),
             &pool,
             &AtomicBool::new(false),
             &progress,

@@ -10,8 +10,7 @@
 //! 2. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
 //!    square root of its sky ([`pick_ln_anchor`]); the LN reference is integrated from the best `referenceFrames`
 //!    members in that same order, with the anchor's measurement normalizing the others;
-//! 3. the reference's background model is built once per plane, its stars are detected and fitted once, at the group β
-//!    under `psfModel = auto` (Measure's fits were made at it) or at the profile's own β;
+//! 3. the reference's background model is built once per plane, its stars are detected and fitted once;
 //! 4. the seeds calibration `k` is measured over a stratified sample of the members, the registration reference first;
 //! 5. every member is normalized against the reference, with Measure's star fits as the seeds of its scale, and its
 //!    grids are written as `<work>/ln/<stem>.athln`.
@@ -68,7 +67,7 @@ use crate::stacking::ln::{
     LnError, LnFrameGrids, LnFrameOutcome, LnReference, LnReferenceForDetection, LnScaleSeeds, SeedsCalibration, TileTable,
     CLEANING, LN_MIN_OVERLAP, SEEDS_CALIBRATION_FRAMES,
 };
-use crate::stacking::psf_signal::{PsfModel, StarFit};
+use crate::stacking::psf_signal::StarFit;
 use crate::stacking::run_helpers::{pick_ln_anchor, AnchorPick};
 use crate::stacking::weights::{reference_coverage, sky_penalized_order, FrameWeight, MIN_REFERENCE_COVERAGE};
 
@@ -94,25 +93,6 @@ pub fn ln_dir(work_dir: &Path) -> PathBuf {
 /// normalized (it kept the global normalization, was excluded, or was not a member).
 pub fn athln_path(work_dir: &Path, frame: &Path) -> PathBuf {
     ln_dir(work_dir).join(format!("{}.athln", frame_stem(frame)))
-}
-
-/// The star profile the LN reference is fitted with: under `auto` the group's β (Measure's fits were made at it, so
-/// fitting the reference at anything else would bring back the β mismatch the group β removes), and any explicit
-/// profile as it is (`moffat4`, `{"moffat": β}`).
-fn reference_psf(model: PsfModel, group_beta: f64) -> PsfModel {
-    match model {
-        PsfModel::Auto => PsfModel::Fixed(group_beta),
-        other => other,
-    }
-}
-
-/// The β a profile fits at, for the report; `None` for `auto`, which [`reference_psf`] has already resolved.
-fn beta_of(model: PsfModel) -> Option<f64> {
-    match model {
-        PsfModel::Moffat4 => Some(4.0),
-        PsfModel::Fixed(beta) | PsfModel::Moffat(beta) => Some(beta),
-        PsfModel::Auto => None,
-    }
 }
 
 /// A member's measurements, as the anchor pick and the reference ranking read them (`stack` picks its anchor with it
@@ -396,7 +376,6 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         n,
         (ref_w, ref_h),
         scale_px,
-        sub.resolved_group_beta(),
         reference_file,
     );
     let outcome = match built {
@@ -480,7 +459,6 @@ fn build(
     n: usize,
     (ref_w, ref_h): (usize, usize),
     scale_px: u32,
-    group_beta: Option<f64>,
     registration_reference: &Path,
 ) -> Result<Built> {
     let ln_cfg = cfg.normalization.local.clone();
@@ -552,12 +530,10 @@ fn build(
         }
     }
 
-    // The reference's stars, detected and fitted once, at the group β under `auto`.
-    let beta = group_beta.unwrap_or(4.0);
-    let psf = reference_psf(ln_cfg.psf_model, beta);
+    // The reference's stars, detected and fitted once.
     let reference_for_detection = {
         let _span = tracing::debug_span!("ln_reference").entered();
-        LnReferenceForDetection::build(&ln_reference, psf, measure_opts.max_stars, Some(&ctx.pool), Some(masks))
+        LnReferenceForDetection::build(&ln_reference, measure_opts.max_stars, Some(&ctx.pool), Some(masks))
     };
     ctx.check_cancelled()?;
 
@@ -650,7 +626,6 @@ fn build(
         reference_members: Vec::new(),
         calibration_frames: calibration_indices.iter().map(|&i| stack_frames[i].path.clone()).collect(),
         k: seeds_calibration.as_ref().map(|c| c.k.clone()).unwrap_or_default(),
-        reference_beta: beta_of(psf),
         scale_px: Some(scale_px),
         reference: None,
         reference_saturation: None,

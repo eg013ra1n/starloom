@@ -11,13 +11,13 @@ use crate::resample::Interpolation;
 use crate::stacking::fits_artifact::FITS_ARTIFACT_VERSION;
 use crate::stacking::integrate::{IntegrationConfig, NormalizationConfig, RejectionChoice};
 use crate::stacking::measure::{MeasureOptions, MEASURE_STAGE_VERSION};
-use crate::stacking::prefilter::SeedPrefilter;
-use crate::stacking::psf_signal::PsfModel;
 use crate::stacking::register::align::ALIGN_VERSION;
 use crate::stacking::register::{DistortionChoice, RegistrationConfig};
-use crate::stacking::structure::SeedDetector;
 use crate::stacking::weights::{FormulaWeights, SelectionConfig, WeightMode};
 use crate::star_measure::MEASURE_VERSION;
+
+/// The detector sensitivity stored with [`MeasureOptions::min_snr`]; the one path reads none (Task 11a ruling b).
+const MIN_SNR_SHAPE: f32 = 5.0;
 
 /// The measurement settings of a stacking run, chosen once per run: how frames are weighted, which star profile is
 /// fitted and how stars are found (spec §9.2 `measurement:`).
@@ -27,9 +27,6 @@ use crate::star_measure::MEASURE_VERSION;
 pub struct MeasurementConfig {
     /// How a frame's measurement becomes its stacking weight.
     pub weight_mode: WeightMode,
-    /// The star profile fitted to each detected star.
-    #[cfg_attr(feature = "ts", ts(as = "crate::stacking::psf_signal::PsfModelTs"))]
-    pub psf_model: PsfModel,
     /// Detection cap: the most stars kept per frame (spec §9.2 `maxStars`; stars, not pixels).
     pub max_stars: usize,
     /// The coefficients of the user formula weight; read only by `WeightMode::Formula`.
@@ -43,16 +40,6 @@ pub struct MeasurementConfig {
     /// bright-pixel budget (M4a Task 2, ruling R-M4a-1). Peak only: the
     /// matched filter and the structure map do not read it.
     pub detection_sigma: f64,
-    /// What the seed detection runs on (math reference §5.1): the plane as
-    /// it is, or its 3×3 median. Everything downstream of detection always
-    /// measures the untouched plane. Read by the peak detector only.
-    pub seed_prefilter: SeedPrefilter,
-    /// Legacy mirror of [`Self::seed_source`] (peak vs structure, R-M4c-11),
-    /// kept so older readers of the stored document still find the field. It
-    /// steers nothing: the measurement stage reads `seed_source` only.
-    /// A stored config written before M4c Task 0 has no such field and
-    /// decodes to the shipped default.
-    pub seed_detector: SeedDetector,
     /// The seed source (spec §2.2): the star-measurement module's matched filter (default), the peak threshold
     /// (reads `detectionSigma` and `seedPrefilter`), or the structure map. A document without it is decoded by
     /// `legacy_seed_source`; one that carries it uses it as is.
@@ -97,37 +84,16 @@ impl SeedSource {
     }
 }
 
-/// The one decode for every stored document that has no `seedSource` (set, global, user preset — spec §2.2):
-/// Structure → Structure; otherwise `seedPrefilter = median3` or a `detectionSigma` other than the old default
-/// (20) → Peak; otherwise → MatchedFilter. A stored value is never reinterpreted in other units.
-fn legacy_seed_source(
-    detector: Option<SeedDetector>,
-    prefilter: Option<SeedPrefilter>,
-    sigma: Option<f64>,
-) -> SeedSource {
-    if detector == Some(SeedDetector::Structure) {
-        return SeedSource::Structure;
-    }
-    let old_sigma = crate::stacking::measure::DEFAULT_DETECTION_SIGMA as f64;
-    if prefilter == Some(SeedPrefilter::Median3) || sigma.is_some_and(|s| s != old_sigma) {
-        return SeedSource::Peak;
-    }
-    SeedSource::MatchedFilter
-}
-
 /// The wire shape of [`MeasurementConfig`]: every field optional so the decode can tell "absent" from "default"
 /// (the legacy decode needs it).
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct MeasurementConfigWire {
     weight_mode: Option<WeightMode>,
-    psf_model: Option<PsfModel>,
     max_stars: Option<usize>,
     formula: Option<FormulaWeights>,
     keyword: Option<String>,
     detection_sigma: Option<f64>,
-    seed_prefilter: Option<SeedPrefilter>,
-    seed_detector: Option<SeedDetector>,
     seed_source: Option<SeedSource>,
     seed_threshold: Option<f64>,
     fit_stars: Option<u32>,
@@ -137,23 +103,13 @@ impl<'de> Deserialize<'de> for MeasurementConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let w = MeasurementConfigWire::deserialize(d)?;
         let base = MeasurementConfig::default();
-        let seed_source = w.seed_source.unwrap_or_else(|| {
-            legacy_seed_source(w.seed_detector, w.seed_prefilter, w.detection_sigma)
-        });
+        let seed_source = w.seed_source.unwrap_or_default();
         Ok(MeasurementConfig {
             weight_mode: w.weight_mode.unwrap_or(base.weight_mode),
-            psf_model: w.psf_model.unwrap_or(base.psf_model),
             max_stars: w.max_stars.unwrap_or(base.max_stars),
             formula: w.formula.unwrap_or(base.formula),
             keyword: w.keyword.unwrap_or(base.keyword),
             detection_sigma: w.detection_sigma.unwrap_or(base.detection_sigma),
-            seed_prefilter: w.seed_prefilter.unwrap_or(base.seed_prefilter),
-            // Kept on the wire for round-trips; it mirrors the source (Structure <=> Structure, else Peak).
-            seed_detector: if seed_source == SeedSource::Structure {
-                SeedDetector::Structure
-            } else {
-                SeedDetector::Peak
-            },
             seed_source,
             seed_threshold: w.seed_threshold.unwrap_or(base.seed_threshold),
             fit_stars: w.fit_stars,
@@ -172,13 +128,10 @@ impl Default for MeasurementConfig {
     fn default() -> Self {
         MeasurementConfig {
             weight_mode: WeightMode::PsfSignalWeight,
-            psf_model: PsfModel::Auto,
             max_stars: 9_000,
             formula: FormulaWeights::default(),
             keyword: "SSWEIGHT".to_string(),
             detection_sigma: default_detection_sigma(),
-            seed_prefilter: crate::stacking::measure::DEFAULT_SEED_PREFILTER,
-            seed_detector: SeedDetector::Peak,
             seed_source: SeedSource::MatchedFilter,
             seed_threshold: crate::star_measure::seeds::DEFAULT_THRESHOLD,
             fit_stars: None,
@@ -194,23 +147,13 @@ impl MeasurementConfig {
     /// stored separately because normalization's estimator also drives
     /// stage 5, which never measures a frame). `min_snr` is not yet a
     /// `StackingConfig` field, so this takes the detector's own default
-    /// sensitivity (`MeasureOptions::default().min_snr`).
+    /// sensitivity (`MIN_SNR_SHAPE`, 5.0).
     pub fn measure_options(&self, scale_estimator: ScaleEstimator) -> MeasureOptions {
         MeasureOptions {
-            psf_model: self.psf_model,
             max_stars: self.max_stars,
             scale_estimator,
-            min_snr: MeasureOptions::default().min_snr,
+            min_snr: MIN_SNR_SHAPE,
             detection_sigma: self.detection_sigma as f32,
-            seed_prefilter: self.seed_prefilter,
-            seed_source: self.seed_source,
-            seed_threshold: self.seed_threshold,
-            // Not a config field: a run picks the detector, not its dials
-            // (M4c Task 0, ruling R-M4c-11).
-            structure: MeasureOptions::default().structure,
-            // The run fits every seed (route A); only the probes opt into the two populations.
-            population: None,
-            fit_stars: self.fit_stars.map(|k| k as usize),
         }
     }
 }
@@ -630,7 +573,6 @@ pub fn normalization_subtree_with_measure_version(
     serde_json::json!({
         "normalization": canonical_normalization(cfg),
         "measurement": {
-            "psfModel": cfg.measurement.psf_model,
             "maxStars": cfg.measurement.max_stars,
         },
         "measureVersion": measure_version,

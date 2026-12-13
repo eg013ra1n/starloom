@@ -332,11 +332,12 @@ pub struct MeasureArgs {
     /// Calibrated frames, folders or globs; default: the products of `calibrate`.
     #[arg(value_name = "FRAMES")]
     pub frames: Vec<OsString>,
-    /// The camera gain in e-/ADU, when the headers do not say.
-    #[arg(long, value_name = "E/ADU")]
+    /// The gain in electrons per unit of the measured file's samples, when the headers do not say: per ADU for an
+    /// integer-sample file, per calibrated unit for a float file.
+    #[arg(long, value_name = "E_PER_UNIT")]
     pub gain: Option<f64>,
-    /// The star profile: `auto`, `moffat4` or `moffat=<beta>` (`--set measurement.psfModel=...`).
-    #[arg(long, value_name = "MODEL")]
+    /// Ignored: the one yardstick fits every star at its own profile, so there is no star profile to choose.
+    #[arg(long, value_name = "MODEL", hide = true)]
     pub psf: Option<String>,
     /// Also write the stars: `measure/stars/<frame>.p<plane>.csv`, one row per measured star.
     #[arg(long)]
@@ -350,29 +351,13 @@ impl MeasureArgs {
     }
 }
 
-/// `--psf` as a `--set`, spelled as the config wire spells the model (P2-R18): `auto`, `moffat4`, `{"moffat":<beta>}`.
-/// The bounds on beta are the config's: a value outside them is refused by the config's own decoder.
+/// `--psf` is accepted and ignored since the one yardstick (spec §5, Task 11a): measurement fits every star at its own
+/// profile, so there is no `measurement.psfModel` to set. A value is named once on the log and no `--set` is made.
 pub fn psf_sugar(psf: Option<&str>) -> Result<Vec<Set>> {
-    let Some(raw) = psf else {
-        return Ok(Vec::new());
-    };
-    let value = match raw {
-        "auto" | "moffat4" => raw.to_string(),
-        _ => match raw.strip_prefix("moffat=") {
-            Some(beta) => {
-                let beta: f64 = beta
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("--psf moffat=<beta>: `{beta}` is not a number"))?;
-                if !beta.is_finite() {
-                    bail!("--psf moffat=<beta>: beta must be a finite number, got {beta}");
-                }
-                serde_json::json!({ "moffat": beta }).to_string()
-            }
-            None => bail!("--psf must be `auto`, `moffat4` or `moffat=<beta>`, got `{raw}`"),
-        },
-    };
-    Ok(vec![("measurement.psfModel".to_string(), value)])
+    if let Some(raw) = psf {
+        tracing::warn!(value = raw, "--psf is ignored: every star is fitted at its own profile");
+    }
+    Ok(Vec::new())
 }
 
 /// `starloom register`.
@@ -498,8 +483,8 @@ pub struct RunArgs {
     /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame).
     #[arg(long, value_name = "FILE|auto", default_value = "auto")]
     pub reference: String,
-    /// The star profile: `auto`, `moffat4` or `moffat=<beta>`.
-    #[arg(long, value_name = "MODEL")]
+    /// Ignored: the one yardstick fits every star at its own profile, so there is no star profile to choose.
+    #[arg(long, value_name = "MODEL", hide = true)]
     pub psf: Option<String>,
     /// The folder of the master light; default `<work>/stack`.
     #[arg(short = 'o', long, value_name = "DIR")]
@@ -552,15 +537,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn psf_is_spelled_as_the_config_wire_spells_it() {
-        let one = |p: &str| psf_sugar(Some(p)).unwrap().remove(0);
-        assert_eq!(one("auto").1, "auto");
-        assert_eq!(one("moffat4").1, "moffat4");
-        assert_eq!(one("moffat=8").1, r#"{"moffat":8.0}"#);
-        assert_eq!(one("moffat=4").1, r#"{"moffat":4.0}"#);
-        assert_eq!(one("moffat=2.5").1, r#"{"moffat":2.5}"#);
-        assert!(psf_sugar(Some("moffat=abc")).is_err());
-        assert!(psf_sugar(Some("gauss")).is_err());
+    fn psf_is_accepted_and_ignored() {
+        assert!(psf_sugar(Some("auto")).unwrap().is_empty());
+        assert!(psf_sugar(Some("moffat=8")).unwrap().is_empty());
         assert!(psf_sugar(None).unwrap().is_empty());
     }
 

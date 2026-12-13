@@ -832,17 +832,16 @@ mod tests {
             .outcome
             .expect("the detected-star list must register");
 
-        let measure_opts = crate::stacking::measure::MeasureOptions::default();
-        let (_, fits_by_plane) = crate::stacking::measure::measure_frame_with_fits(
+        let measure_opts = crate::stacking::measure::MeasureOptions::for_test(9_000);
+        let (_, fits) = crate::stacking::measure::measure_frame_with_fits(
             &s,
             &measure_opts,
             None,
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(fits_by_plane.len(), 1, "the fixture is single-plane");
 
-        let fits_detected = detect_frame_stars(&s, &cfg, None, Some(&fits_by_plane[0])).unwrap();
+        let fits_detected = detect_frame_stars(&s, &cfg, None, Some(&fits)).unwrap();
         assert!(
             !fits_detected.stars.is_empty(),
             "the fit-derived list must not be empty"
@@ -953,6 +952,10 @@ mod tests {
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags: crate::star_measure::StarFlags::default(),
+                fwhm_eff: None,
+                pre_snr: None,
+                sigma_d: None,
+                weight: 1.0,
             })
             .collect();
         let expected = stars_from_fits(&fits, &cfg.detection, cfg.max_stars);

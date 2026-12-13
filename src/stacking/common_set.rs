@@ -34,10 +34,17 @@
 use crate::geometry::{KdTree2, PixelMap};
 use crate::stacking::measure::ADU_SCALE;
 use crate::star_measure::photometry::{
-    CORRECTION_ISOLATION_PER_FIELD_FWHM, CORRECTION_MIN_SNR, POINT_SOURCE_MATCH_PER_FIELD_FWHM,
-    POINT_SOURCE_MATCH_PX,
+    CORRECTION_ISOLATION_PER_FIELD_FWHM, CORRECTION_MIN_SNR,
 };
 use crate::star_measure::StarFit;
+
+/// The floor of the match radius, px: the rustafits item `photometry::POINT_SOURCE_MATCH_PX` (1.5) the one yardstick
+/// removed with the point-source screen it served; the common set's own match keeps its rule (spec §5.4), so the value
+/// lives here now.
+const POINT_SOURCE_MATCH_PX: f64 = 1.5;
+/// The match radius's growth with the field FWHM (`max(POINT_SOURCE_MATCH_PX, this x max(F_anchor, F_member))`): the
+/// removed `photometry::POINT_SOURCE_MATCH_PER_FIELD_FWHM` (0.5), kept here as above.
+const POINT_SOURCE_MATCH_PER_FIELD_FWHM: f64 = 0.5;
 
 /// Fewer common stars than this: the (group, plane) has no common flux (PD-3, PD-6).
 pub const COMMON_MIN_STARS: usize = 20;
@@ -545,6 +552,19 @@ mod tests {
     use crate::geometry::{DistortionModel, Linear, LinearKind, ThinPlateSpline};
     use crate::star_measure::StarFlags;
 
+    /// R6-REVERT pin (Task 11a, ruling f): an extended voter is a voter by the module's rule (spec §4.5), yet today's
+    /// `in_common_set()` still drops an EXTENDED fit unless a sibling plane rescues it. This pins TODAY's rule; Task 13
+    /// replaces it with the plan's (candidates = the weight-1 voters by the stored flags, extended voters included),
+    /// and that task rewrites this test. A change of the rule anywhere else is a stop.
+    #[test]
+    fn an_extended_voter_in_the_common_set_is_decided_by_a_test() {
+        let voter = StarFlags::VOTER | StarFlags::BLOCK;
+        assert!(voter.in_common_set());
+        assert!(!(voter | StarFlags::EXTENDED).in_common_set(), "today an extended voter is out of the set");
+        assert!((voter | StarFlags::EXTENDED | StarFlags::SIBLING_POINT).in_common_set());
+        assert!(!(voter | StarFlags::SATURATED).in_common_set());
+    }
+
     const W: f64 = 2000.0;
     const H: f64 = 1500.0;
     const NOISE: f64 = 1e-3;
@@ -653,6 +673,10 @@ mod tests {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags,
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
         }
     }
 
@@ -1402,6 +1426,10 @@ mod tests {
         member.push(StarFit {
             x: f.x + 0.8,
             flags: StarFlags::SATURATED,
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
             ..f
         });
         let map = identity();

@@ -169,6 +169,11 @@ fn decode_fit(record: &[u8]) -> StarFit {
         hfr: f64::NAN,
         // Every bit as written (a file from before Plan A Task 4 holds 0).
         flags: StarFlags(record[FIELDS_PER_RECORD * 4]),
+        // Not persisted until `.athf` v4 (Task 11b): the effective width, the screen's SNR, σ_d and the list weight.
+        fwhm_eff: None,
+        pre_snr: None,
+        sigma_d: None,
+        weight: 1.0,
     }
 }
 
@@ -287,6 +292,10 @@ mod tests {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: StarFlags::default(),
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
         }
     }
 

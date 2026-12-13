@@ -20,7 +20,6 @@
   },
   "measurement": {
     "weightMode": "psfSignalWeight",
-    "psfModel": "auto",
     "maxStars": 9000,
     "formula": {
       "fwhm": 15.0,
@@ -31,8 +30,6 @@
     },
     "keyword": "SSWEIGHT",
     "detectionSigma": 20.0,
-    "seedPrefilter": "none",
-    "seedDetector": "peak",
     "seedSource": "matchedFilter",
     "seedThreshold": 6.0
   },
@@ -76,7 +73,6 @@
       "scaleMode": "auto",
       "gridSize": 4,
       "referenceFrames": 20,
-      "psfModel": "auto",
       "localScale": false,
       "starSelection": {
         "minPeakSnr": 40.0,

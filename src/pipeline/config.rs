@@ -356,20 +356,20 @@ mod tests {
         // A set wins over the file; a bare word is a string, anything else is JSON.
         let sets = vec![
             ("integration.minWeight".to_string(), "0.2".to_string()),
-            ("measurement.psfModel".to_string(), "moffat4".to_string()),
+            ("measurement.weightMode".to_string(), "psfSnr".to_string()),
             ("normalization.local.enabled".to_string(), "true".to_string()),
         ];
         let (cfg, _) = effective_config(Some(StackingPreset::FastPreview), Some(&toml_path), &sets).unwrap();
         assert_eq!(cfg.integration.min_weight, 0.2);
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!("moffat4"));
+        assert_eq!(cfg.measurement.weight_mode, crate::stacking::weights::WeightMode::PsfSnr);
         assert!(cfg.normalization.local.enabled);
         let (cfg, _) = effective_config(
             None,
             None,
-            &[("measurement.psfModel".to_string(), "{\"moffat\":8.0}".to_string())],
+            &[("measurement.maxStars".to_string(), "5000".to_string())],
         )
         .unwrap();
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!({"moffat": 8.0}));
+        assert_eq!(cfg.measurement.max_stars, 5000);
         // The key an unset option leaves out of the serialized config can still be set.
         let (cfg, _) = effective_config(None, None, &[("measurement.fitStars".to_string(), "4000".to_string())]).unwrap();
         assert_eq!(cfg.measurement.fit_stars, Some(4000));
@@ -441,9 +441,10 @@ mod tests {
         )
         .unwrap();
         let (cfg, ignored) = effective_config(None, Some(&path), &[]).unwrap();
-        assert_eq!(ignored, ["integration.minWeigth", "measurement.nope"]);
+        // A config written before Task 11a still loads: the removed `psfModel` is read as a key the config does not
+        // read (and reported as such), not refused.
+        assert_eq!(ignored, ["integration.minWeigth", "measurement.nope", "measurement.psfModel"]);
         assert_eq!(cfg.measurement.fit_stars, None);
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!("moffat4"));
     }
 
     #[test]

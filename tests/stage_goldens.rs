@@ -58,11 +58,9 @@ use starloom::stacking::ln::grid::{LnFrameGrids, LnGrid, LN_GRID_VERSION};
 use starloom::stacking::ln::reference::LnReference;
 use starloom::stacking::ln::{normalize_frame, LnReferenceForDetection, LnScaleSeeds, LN_MODEL_VERSION};
 use starloom::stacking::measure::{
-    measure_frame_full, measure_frame_pass1_gain, MeasureOptions, MeasureTimings, SeedOverride,
-    MEASURE_STAGE_VERSION,
+    measure_frame_full, MeasureOptions, MeasureTimings, MEASURE_STAGE_VERSION,
 };
-use starloom::stacking::pass1_artifact::{write_pass1, PASS1_ARTIFACT_VERSION};
-use starloom::stacking::psf_signal::{PsfModel, StarFit};
+use starloom::stacking::psf_signal::StarFit;
 use starloom::stacking::register::align::{SeedPolicy, ALIGN_VERSION};
 use starloom::stacking::register::frame::{reference_stars, register_frame};
 use starloom::stacking::register::{scale_gate_for, RegistrationConfig};
@@ -92,7 +90,6 @@ struct Computed {
 const GOLDENS: &[Golden] = &[
     // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion), rows recorded at rustafits 1.9.0 (a8e6b79); `Cargo.lock` now locks rustafits 1.10.0 (`MEASURE_VERSION` 8 unchanged) and the rows hold unchanged.
     Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x15dfd60956642ce3 },
-    Golden { stage: "pass1_artifact", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x312dae5cab562ff8 },
     Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
@@ -112,11 +109,10 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xfafe9a98e9d255cb },
-    Golden { stage: "pass1_artifact", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x69c33d9f0e6fb503 },
     Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
@@ -133,11 +129,10 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
     // x86_64-windows, GitHub runner windows-2025-vs2026, image 20261116.315.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xc8c964648a697a64 },
-    Golden { stage: "pass1_artifact", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x13055e5853f6c832 },
     Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
@@ -154,7 +149,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
 ];
 
 /// The live value of a named version constant.
@@ -162,7 +157,6 @@ fn live_version(name: &str) -> u32 {
     match name {
         "MEASURE_STAGE_VERSION" => MEASURE_STAGE_VERSION,
         "MEASURE_VERSION" => MEASURE_VERSION,
-        "PASS1_ARTIFACT_VERSION" => u32::from(PASS1_ARTIFACT_VERSION),
         "ALIGN_VERSION" => ALIGN_VERSION,
         "LN_MODEL_VERSION" => LN_MODEL_VERSION,
         "LN_GRID_VERSION" => u32::from(LN_GRID_VERSION),
@@ -377,13 +371,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let cancel = AtomicBool::new(false);
     let mut rows = Vec::new();
 
-    // measure + pass1_artifact: one 768x512 one-plane frame.
+    // measure: one 768x512 one-plane frame.
     let (field, w, h) = starloom::test_support::fixture_field(7, 1.0, 0.002);
     let measured = write_mono(d, "measure.fits", w, h, &field);
-    let opts = MeasureOptions::default();
+    let opts = MeasureOptions::for_test(9_000);
     let (mut m, _) = pool
         .install(|| {
-            measure_frame_full(&measured, &opts, Some(pool), &cancel, SeedOverride::Fast, Some(1.0))
+            measure_frame_full(&measured, None, &opts, Some(pool), &cancel, Some(1.0))
         })
         .unwrap();
     m.duration_ms = 0;
@@ -395,19 +389,6 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         versions: &["MEASURE_STAGE_VERSION", "MEASURE_VERSION"],
         portable: false,
         checksum: digest(&[&serde_json::to_vec(&m).unwrap()]),
-    });
-
-    let mut pass1 = pool
-        .install(|| measure_frame_pass1_gain(&measured, &opts, Some(pool), &cancel, Some(1.0)))
-        .unwrap();
-    pass1.fix_stamp_and_zero_timings();
-    let athm = d.join("pass1.athm");
-    write_pass1(&athm, &pass1).unwrap();
-    rows.push(Computed {
-        stage: "pass1_artifact",
-        versions: &["MEASURE_STAGE_VERSION", "PASS1_ARTIFACT_VERSION", "MEASURE_VERSION"],
-        portable: false,
-        checksum: digest(&[&std::fs::read(&athm).unwrap()]),
     });
 
     // register: 40 stars, the subject shifted by (3.25, -2.5).
@@ -495,14 +476,10 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         scale: 128,
         ..Default::default()
     };
-    let ln_measure = MeasureOptions {
-        psf_model: PsfModel::Moffat4,
-        max_stars: 200,
-        ..Default::default()
-    };
+    let ln_measure = MeasureOptions::for_test(200);
     let ln_sidecar = d.join("ln_member.athln");
     pool.install(|| {
-        let for_detection = LnReferenceForDetection::build(&ln_reference, PsfModel::Moffat4, 200, Some(pool), None);
+        let for_detection = LnReferenceForDetection::build(&ln_reference, 200, Some(pool), None);
         let ref_models: Vec<BackgroundModel> = ln_reference
             .planes
             .iter()
@@ -603,6 +580,10 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags: StarFlags(u8::try_from(i).expect("a small index")),
+                fwhm_eff: None,
+                pre_snr: None,
+                sigma_d: None,
+                weight: 1.0,
             }
         })
         .collect();
@@ -635,7 +616,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
             map: PixelMap::linear(Linear::identity()).unwrap(),
             measurement: pool
                 .install(|| {
-                    measure_frame_full(p, &opts, Some(pool), &cancel, SeedOverride::Fast, None)
+                    measure_frame_full(p, None, &opts, Some(pool), &cancel, None)
                 })
                 .unwrap()
                 .0,
@@ -1143,8 +1124,7 @@ fn write_u16_fits(path: &Path, w: usize, h: usize, values: &[u16]) -> PathBuf {
 /// drizzle on at scale 2 and the shipped local-normalization setting (local normalization for the rejection only): the
 /// checksum covers the plane data of the master and of the drizzled master, and no header card (the cards are pinned by
 /// the pipeline's own tests, and `SWCREATE`, `SLM_VER` and `SLM_CFG` carry the build). It moves with any stage version
-/// and with the formats the chain writes and reads back (`LN_GRID_VERSION`, `FITS_ARTIFACT_VERSION`,
-/// `PASS1_ARTIFACT_VERSION`), and with `PIPELINE_VERSION` when the glue between the stages changes those bytes (the
+/// and with the formats the chain writes and reads back (`LN_GRID_VERSION`, `FITS_ARTIFACT_VERSION`), and with `PIPELINE_VERSION` when the glue between the stages changes those bytes (the
 /// order frames are taken in, the gates on local normalization and the rejection bitmaps).
 #[cfg(feature = "pipeline")]
 fn pipeline_row(pool: &Arc<rayon::ThreadPool>, d: &Path) -> Computed {
@@ -1196,7 +1176,6 @@ const PIPELINE_VERSIONS: &[&str] = &[
     "ENGINE_VERSION",
     "MEASURE_STAGE_VERSION",
     "MEASURE_VERSION",
-    "PASS1_ARTIFACT_VERSION",
     "ALIGN_VERSION",
     "LN_MODEL_VERSION",
     "LN_GRID_VERSION",

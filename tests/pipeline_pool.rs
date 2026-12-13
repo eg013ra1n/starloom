@@ -133,7 +133,7 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
         })
         .collect();
     let report = measure(&ctx, &cfg, &frames, None, false).unwrap();
-    assert!(report.group_beta.is_some() && report.frames.iter().all(|f| f.included));
+    assert!(report.frames.iter().all(|f| f.included));
 
     // `register` detects the reference's and the frames' stars (a single-plane frame reuses Measure's fits, so the
     // reference outside the stack gets detection), fits the maps, warps the registered copies and reads the `.athf`

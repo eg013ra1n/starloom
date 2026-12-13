@@ -28,10 +28,9 @@ use starloom::pipeline::{
     build_master, calibrate, preflight, CalGroup, CalSource, Ctx, FlatPrecalSource, Manifest, MasterKind, Progress, Stage,
 };
 use starloom::stacking::config::{algorithm_preset, AlgorithmConfig, StackingPreset};
-use starloom::pipeline::{athf_path, finish, measure, measure_dir, pass1_path, Entry, MeasureReport};
+use starloom::pipeline::{athf_path, finish, measure, measure_dir, Entry, MeasureReport};
 use starloom::pipeline::formats::{commit_stage, source_facts, MEASURE_CSV_COLUMNS};
 use starloom::stacking::fits_artifact::read_fits;
-use starloom::stacking::psf_signal::PsfModel;
 use starloom::stacking::weights::WeightMode;
 
 const W: usize = 32;
@@ -1066,7 +1065,7 @@ fn a_master_dark_shared_by_two_groups_is_measured_and_warned_about_once() {
 /// Writes a calibrated mono frame of the 150-star fixture (768 x 512) with `cards`.
 fn star_frame(dir: &Path, name: &str, seed: u64, cards: &[Card]) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    let (data, w, h) = starloom::test_support::fixture_field(seed, 1.0, 0.002);
+    let (data, w, h) = starloom::test_support::moffat_fixture_field(seed, 1.0, 0.002);
     write_f32(&dir.join(name), w, h, &data, cards)
 }
 
@@ -1093,9 +1092,9 @@ fn measure_writes_one_csv_row_per_frame_and_channel_with_the_fixed_columns() {
     let optics = [real_card("XPIXSZ", 3.76), real_card("FOCALLEN", 1000.0)];
     let mut frames = star_frames(&tmp.path().join("cal"), 3, &optics);
     // One debayered frame: three planes, three rows.
-    let (a, w, h) = starloom::test_support::fixture_field(20, 1.0, 0.002);
-    let (b, _, _) = starloom::test_support::fixture_field(21, 1.0, 0.002);
-    let (c, _, _) = starloom::test_support::fixture_field(22, 1.0, 0.002);
+    let (a, w, h) = starloom::test_support::moffat_fixture_field(20, 1.0, 0.002);
+    let (b, _, _) = starloom::test_support::moffat_fixture_field(21, 1.0, 0.002);
+    let (c, _, _) = starloom::test_support::moffat_fixture_field(22, 1.0, 0.002);
     let all: Vec<f32> = [a, b, c].concat();
     let rgb = tmp.path().join("cal").join("c_Light_0003_d.fits");
     write_fits_f32(&rgb, w, h, 3, &all, &optics).unwrap();
@@ -1117,10 +1116,9 @@ fn measure_writes_one_csv_row_per_frame_and_channel_with_the_fixed_columns() {
         assert!((arcsec - px * scale).abs() <= 1e-9 * arcsec.abs().max(1.0), "{px} {arcsec}");
         assert_eq!(r[16], "true");
     }
-    // The per-plane star fits and, under the default `auto` profile, the first-pass spills are in place.
+    // The per-plane star fits are in place.
     for f in &frames {
         assert!(athf_path(&work, f, 0).is_file());
-        assert!(pass1_path(&work, f).is_file());
     }
     assert!(athf_path(&work, frames.last().unwrap(), 2).is_file());
     let manifest = Manifest::load(&work).unwrap();
@@ -1146,13 +1144,12 @@ fn measure_json_round_trips_the_frame_measurements_bit_for_bit_and_refolds_on_re
     for (a, b) in back.frames.iter().zip(&report.frames) {
         let (a, b) = (a.measurement.as_ref().unwrap(), b.measurement.as_ref().unwrap());
         for (ca, cb) in a.channels.iter().zip(&b.channels) {
-            assert_eq!(ca.fwhm_px.to_bits(), cb.fwhm_px.to_bits());
+            assert_eq!(ca.fwhm_px.map(f64::to_bits), cb.fwhm_px.map(f64::to_bits));
             assert_eq!(ca.psf_signal_weight.to_bits(), cb.psf_signal_weight.to_bits());
             assert_eq!(ca.tflux.to_bits(), cb.tflux.to_bits());
         }
     }
     assert_eq!(back.group_beta.map(f64::to_bits), report.group_beta.map(f64::to_bits));
-    assert!(report.group_beta.is_some(), "the auto profile resolves a group beta");
 
     let manifest = Manifest::load(&work).unwrap();
     let sources = source_facts(&manifest, &frames).unwrap();
@@ -1171,7 +1168,7 @@ fn measure_json_round_trips_the_frame_measurements_bit_for_bit_and_refolds_on_re
     // every read; the stored value stays as the module made it.
     let mut floored = back.clone();
     let stored = floored.frames[0].measurement.as_mut().unwrap();
-    assert!(stored.channels[0].stars_fitted > 0 && stored.channels[0].aperture_correction.is_some());
+    assert!(stored.channels[0].stars_fitted > 0.0 && stored.channels[0].aperture_correction.is_some());
     stored.channels[0].aperture_correction = None;
     let tflux = stored.channels[0].tflux;
     let folded = finish(&floored, &c, &sources);
@@ -1260,28 +1257,6 @@ fn measure_takes_the_exposure_of_the_raw_light() {
 }
 
 #[test]
-fn a_moffat_8_measure_runs_one_pass_at_beta_8() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = star_frames(&tmp.path().join("cal"), 3, &[]);
-    let mut c = cfg();
-    c.measurement.psf_model = PsfModel::Moffat(8.0);
-    let report = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    assert_eq!(report.group_beta, None, "no group beta: one pass at a fixed profile");
-    assert_eq!(report.resolved_group_beta(), Some(8.0));
-    for f in &report.frames {
-        assert!(f.measurement.as_ref().unwrap().channels.iter().all(|c| c.beta == 8.0));
-    }
-    for frame in &frames {
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() > 20 && fits.iter().all(|s| s.beta == 8.0), "{} fits", fits.len());
-        assert!(!pass1_path(&work, frame).exists(), "a fixed profile spills no first pass");
-    }
-    assert!(!measure_dir(&work).join("pass1").exists());
-}
-
-#[test]
 fn finish_with_another_weight_mode_changes_weights_and_not_measurements() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
@@ -1360,70 +1335,7 @@ fn measure_refuses_an_xisf_frame_with_the_reason() {
 // ---------------------------------------------------------------------------------------------------------------
 
 use starloom::stacking::measure::FrameMeasurement;
-use starloom::stacking::pass1_artifact::read_pass1_head;
-use starloom::test_support::{add_noise, moffat_field, MoffatStar};
-
-/// A calibrated mono frame of 30 round Moffat stars of FWHM 4 px and exponent `beta` (480 x 400), with `cards`.
-fn moffat_frame(path: &Path, beta: f64, seed: u64, cards: &[Card]) -> PathBuf {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let alpha = 4.0 / (2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt());
-    let stars: Vec<MoffatStar> = (0..30)
-        .map(|i| MoffatStar {
-            x: 60.0 + (i % 6) as f64 * 70.0 + 0.3,
-            y: 60.0 + (i / 6) as f64 * 60.0 + 0.6,
-            amp: 0.04 + 0.01 * i as f64,
-            alpha_x: alpha,
-            alpha_y: alpha,
-            theta: 0.0,
-        })
-        .collect();
-    let mut data = moffat_field(480, 400, &stars, beta, 0.08);
-    add_noise(&mut data, 0.002, seed);
-    write_f32(path, 480, 400, &data, cards)
-}
-
-/// The lower median of `values`, spelled out (Athenaeum's rule for the group beta).
-fn lower_median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    sorted[(sorted.len() - 1) / 2]
-}
-
-#[test]
-fn the_group_beta_is_the_lower_median_of_the_first_passes_and_every_fit_is_made_at_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames: Vec<PathBuf> = [2.5, 3.5, 5.0, 7.0]
-        .iter()
-        .enumerate()
-        .map(|(k, &beta)| moffat_frame(&tmp.path().join("cal").join(format!("c_Light_{k:04}.fits")), beta, 30 + k as u64, &[]))
-        .collect();
-    let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
-
-    // Each frame's own beta, as the first pass found it.
-    let own: Vec<f64> = frames.iter().flat_map(|f| read_pass1_head(&pass1_path(&work, f)).unwrap().beta_own).collect();
-    assert_eq!(own.len(), 4);
-    assert!(own.windows(2).all(|w| w[0] + 0.2 < w[1]), "the frames' own betas are apart: {own:?}");
-    // Four values: the lower median is the second, never the upper one (the third) or their mean.
-    let expected = lower_median(&own);
-    assert_eq!(expected.to_bits(), own[1].to_bits());
-
-    let gb = report.group_beta.expect("the auto profile resolves a group beta");
-    assert_eq!(gb.to_bits(), expected.to_bits(), "group beta {gb}, own betas {own:?}");
-    assert_eq!(report.resolved_group_beta().map(f64::to_bits), Some(expected.to_bits()));
-    assert!(own.iter().any(|b| b.to_bits() != gb.to_bits()), "the group beta is not every frame's own");
-
-    // Every channel and every accepted fit of the second pass was made at it (the `.athf` holds each number as an f32).
-    for (f, frame) in report.frames.iter().zip(&frames) {
-        for c in &f.measurement.as_ref().unwrap().channels {
-            assert_eq!(c.beta.to_bits(), gb.to_bits(), "{}", frame.display());
-        }
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() >= 15, "{} fits", fits.len());
-        assert!(fits.iter().all(|s| s.beta as f32 == gb as f32), "{}", frame.display());
-    }
-}
+use starloom::test_support::add_noise;
 
 /// The weight keyword of the calibrated frame as `SSWEIGHT` (one per frame).
 fn weighted_frames(dir: &Path, weights: &[f64]) -> Vec<PathBuf> {
@@ -1477,26 +1389,34 @@ fn gain_given_wins_over_a_header_gain() {
     let c = cfg();
     let snr = |work: &Path| stars_column(&work.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
 
-    // The reference: no header gain, --gain 0.5.
+    // The reference: no header gain, --gain 16000 e-/unit (a 0.25 e-/ADU camera's gain on a 65535-unit scale).
     let plain = star_frames(&tmp.path().join("plain"), 2, &[]);
     let (env_a, work_a) = (Env::new(), tmp.path().join("work_a"));
-    measure(&env_a.ctx(&work_a), &c, &plain, Some(0.5), true).unwrap();
-    // The header says 2 x 0.5 = 1.0 e-/unit; --gain 0.5 must still be the gain the frames are measured with.
-    let headed = star_frames(&tmp.path().join("headed"), 2, &[real_card("EGAIN", 2.0), real_card("SLM_CSCL", 0.5)]);
+    measure(&env_a.ctx(&work_a), &c, &plain, Some(16_000.0), true).unwrap();
+    // The header says 0.5 x 65535 = 32767.5 e-/unit; --gain 16000 must still be the gain the frames are measured with.
+    let headed = star_frames(&tmp.path().join("headed"), 2, &[real_card("EGAIN", 0.5), real_card("SLM_CSCL", 65535.0)]);
     let (env_b, work_b) = (Env::new(), tmp.path().join("work_b"));
-    measure(&env_b.ctx(&work_b), &c, &headed, Some(0.5), true).unwrap();
-    assert_eq!(snr(&work_b), snr(&work_a), "--gain 0.5 over a header gain of 1.0");
-    // Without --gain the header's 1.0 is used, and the SNR is another.
+    measure(&env_b.ctx(&work_b), &c, &headed, Some(16_000.0), true).unwrap();
+    assert!(snr(&work_a).len() > 50, "the star CSV has rows: {}", snr(&work_a).len());
+    assert_eq!(snr(&work_b), snr(&work_a), "--gain 16000 over a header gain of 32767.5");
+    // Without --gain the header's is used, and the SNR is another.
     let (env_c, work_c) = (Env::new(), tmp.path().join("work_c"));
     measure(&env_c.ctx(&work_c), &c, &headed, None, true).unwrap();
     assert_ne!(snr(&work_c), snr(&work_a));
 }
 
-/// A frame of the 150-star fixture's size with only the first `n` of its stars: too few for an aperture correction.
-fn sparse_frame(path: &Path, n: usize, seed: u64) -> PathBuf {
+/// A frame of the fixture's size whose list is MEASURED (ten or more voters) but whose aperture correction has fewer than
+/// five qualifying stars: four isolated stars and eight close pairs (15 px apart, so no star of a pair is isolated), all
+/// Moffat beta 4. Its plane is at floor (i).
+fn sparse_frame(path: &Path, seed: u64) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let stars: Vec<(f64, f64, f64)> = grid_stars().into_iter().take(n).collect();
-    let mut data = starloom::test_support::gaussian_field(768, 512, &stars, 1.8, 0.08);
+    let mut stars: Vec<(f64, f64, f64)> = vec![(80.3, 90.6, 0.25), (690.4, 420.2, 0.3), (400.7, 60.1, 0.22), (90.5, 430.9, 0.28)];
+    for k in 0..8 {
+        let (x, y) = (170.0 + (k % 4) as f64 * 130.0, 160.0 + (k / 4) as f64 * 150.0);
+        stars.push((x + 0.3, y + 0.6, 0.2 + 0.02 * k as f64));
+        stars.push((x + 15.3, y + 0.2, 0.18 + 0.02 * k as f64));
+    }
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &stars, 4.24, 4.0, 0.08);
     add_noise(&mut data, 0.002, seed);
     write_f32(path, 768, 512, &data, &[])
 }
@@ -1504,7 +1424,7 @@ fn sparse_frame(path: &Path, n: usize, seed: u64) -> PathBuf {
 /// A measured group of 4 full frames and one sparse frame (last): its plane is at the fit-call floor.
 fn group_with_a_floored_plane(tmp: &Path, env: &Env, work: &Path, c: &AlgorithmConfig) -> (Vec<PathBuf>, MeasureReport) {
     let mut frames = star_frames(&tmp.join("cal"), 4, &[]);
-    frames.push(sparse_frame(&tmp.join("cal").join("c_Light_0004.fits"), 6, 99));
+    frames.push(sparse_frame(&tmp.join("cal").join("c_Light_0004.fits"), 99));
     let report = measure(&env.ctx(work), c, &frames, None, false).unwrap();
     (frames, report)
 }
@@ -1604,28 +1524,6 @@ fn frames_are_taken_in_the_order_of_their_dates_and_the_undated_go_last() {
     let (_, rows) = read_csv(&measure_dir(&work).join("measure.csv"));
     let csv_files: Vec<String> = rows.iter().map(|r| name(Path::new(&r[0]))).collect();
     assert_eq!(csv_files, expected);
-}
-
-#[test]
-fn a_moffat_4_measure_runs_one_pass_at_beta_4() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = star_frames(&tmp.path().join("cal"), 3, &[]);
-    let mut c = cfg();
-    c.measurement.psf_model = PsfModel::Moffat4;
-    let report = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    assert_eq!(report.group_beta, None, "one pass at a fixed profile has no group beta");
-    assert_eq!(report.resolved_group_beta(), Some(4.0));
-    for f in &report.frames {
-        assert!(f.measurement.as_ref().unwrap().channels.iter().all(|c| c.beta == 4.0));
-    }
-    for frame in &frames {
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() > 20 && fits.iter().all(|s| s.beta == 4.0), "{} fits", fits.len());
-        assert!(!pass1_path(&work, frame).exists());
-    }
-    assert!(!measure_dir(&work).join("pass1").exists());
 }
 
 /// A measured group of 4 frames and its sources.
@@ -1932,7 +1830,7 @@ fn register_auto_picks_the_best_weighted_frame_and_skips_floored_ones() {
     assert_eq!((x, y), (12.5, 40.25));
 
     // Take the brightest frame out of the selection (too few stars) and the next in weight wins.
-    measured.frames[0].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    measured.frames[0].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &selective, false).unwrap();
@@ -1995,7 +1893,7 @@ fn current_weights_refuses_a_newly_included_frame_without_a_transform() {
 
     // `register` runs under a selection that leaves frame 2 out (too few stars there).
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let report = register(&env.ctx(&work), &frames, &tampered, &ReferenceChoice::File(frames[0].clone()), &selective, false).unwrap();
@@ -2038,7 +1936,7 @@ fn a_named_reference_the_selection_cuts_is_forced_into_the_stack() {
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
     // Frame 2 has too few stars for the selection below, and is named the reference.
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
 
@@ -2244,7 +2142,7 @@ fn the_reweigh_writes_the_common_set_terms_and_the_weights_of_the_members_only()
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
     // Frame 4 is out of the selection, so it is no member.
     let mut tampered = measured.clone();
-    tampered.frames[4].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[4].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let sources = source_facts(&Manifest::load(&work).unwrap(), &frames).unwrap();
@@ -2431,28 +2329,6 @@ fn normalize_runs_when_local_is_enabled_or_rejection_is_local_and_is_skipped_oth
     assert_eq!(enabled.status, NormalizeStatus::Ran);
     assert!(enabled.local_drives_output);
     assert_eq!(enabled.frames.iter().filter(|f| f.status == FrameStatus::Normalized).count(), 6);
-}
-
-#[test]
-fn normalize_with_a_moffat_beta_in_local_runs() {
-    use starloom::stacking::psf_signal::PsfModel;
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let mut c = cfg();
-    let (work, frames, measured, registered) = registered_field(tmp.path(), &env, &c, &[1.0; 6], &no_cards());
-    // The wire spells it `{"moffat": 3.0}`.
-    c.normalization.local = serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 } })).unwrap();
-    assert_eq!(c.normalization.local.psf_model, PsfModel::Moffat(3.0));
-    let report = normalize(&env.ctx(&work), &frames, &measured, &registered, &c).unwrap();
-    assert_eq!(report.status, NormalizeStatus::Ran);
-    assert_eq!(report.frames.iter().filter(|f| f.status == FrameStatus::Normalized).count(), 6);
-    // The reference is fitted at the caller's β, not the group's.
-    assert_eq!(report.reference_beta, Some(3.0));
-    let group_beta = measured.resolved_group_beta().unwrap();
-    assert!((group_beta - 3.0).abs() > 1e-6, "the group beta {group_beta} must differ for the test to tell");
-    // Under `auto` it is the group's.
-    let auto = normalize(&env.ctx(&work), &frames, &measured, &registered, &cfg()).unwrap();
-    assert_eq!(auto.reference_beta.map(f64::to_bits), Some(group_beta.to_bits()));
 }
 
 #[test]
@@ -3118,7 +2994,7 @@ fn the_warnings_the_weights_send_to_progress_are_in_the_report_too() {
     // Frame 2 is cut by the selection and named the registration reference: `current_weights` keeps it, and says so to
     // the progress sink alone.
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = ln_off(c);
     selective.selection.min_stars = Some(10);
     let registered = register(&env.ctx(&work), &frames, &tampered, &ReferenceChoice::File(frames[2].clone()), &selective, false).unwrap();
@@ -3612,4 +3488,13 @@ fn the_drizzle_reports_under_its_own_label_with_its_own_counter() {
     assert_eq!((drizzle[0].1, drizzle[0].2), (0, 6));
     assert_eq!(drizzle.last().map(|s| (s.1, s.2)), Some((6, 6)));
     assert!(drizzle.windows(2).all(|w| w[0].1 <= w[1].1), "the counter never goes back: {drizzle:?}");
+}
+
+#[test]
+fn an_old_local_normalization_config_with_a_psf_model_still_loads() {
+    // Task 11a removed `psfModel`: a config written before it carries the key, and a key the config does not read is
+    // ignored, never refused.
+    let local: starloom::stacking::integrate::LocalNormalizationConfig =
+        serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 }, "scale": 512 })).unwrap();
+    assert_eq!(local.scale, 512);
 }
