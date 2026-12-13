@@ -5,7 +5,8 @@
 //! the user names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]).
 //! Each included frame's stars are read from its star list, Measure's `.p0.athf` (a mono frame and an OSC frame alike;
 //! no detection runs here) and aligned onto the reference's; the reference itself, when it is one of the frames, gets
-//! the identity.
+//! the identity. A reference outside the stack has no list there: it is measured on the fly with the stack's Measure
+//! options and the mosaic rule, its list used as any frame's and written nowhere.
 //!
 //! Products, under `<work>/register/`:
 //! - `transforms.json`: one row per frame, with its map ([`TransformsReport`]);
@@ -38,7 +39,7 @@ use crate::pipeline::formats::{
 use crate::pipeline::measure::fan_out;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::weights::{keep_named_reference, subset_measure, weigh};
-use crate::pipeline::measure::athf_in;
+use crate::pipeline::measure::{athf_in, measure_outside_the_stack};
 use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage, SLM_CFG, SLM_PLV, SLM_VER};
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
@@ -382,11 +383,19 @@ fn run(
     };
     // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
     keep_named_reference(ctx, &mut finished, ref_idx.filter(|_| pinned).map(|i| files[i].as_path()))?;
-    // Every frame's stars, the reference's too, come from its stored star list (spec 5.3); a reference outside the stack
-    // supplies stars and grid only (P2-R3) and needs its list like any frame.
+    // Every frame's stars come from its stored star list (spec 5.3), the reference's too when it is a frame of the stack.
+    // A reference outside the stack has no list in the working folder and supplies stars and grid only (P2-R3): it is
+    // measured on the fly with the stack's Measure options and the mosaic rule, used as any frame's list, and written
+    // nowhere.
     let fits_root = finished.fits_root(ctx.work_dir);
-    let ref_list = frame_list(&fits_root, &ref_file)?;
-    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_list.fits, ref_list.whole)
+    let (ref_fits, ref_whole) = match ref_idx {
+        Some(_) => {
+            let list = frame_list(&fits_root, &ref_file)?;
+            (list.fits, list.whole)
+        }
+        None => measure_outside_the_stack(ctx, cfg, &ref_file)?,
+    };
+    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_fits, ref_whole)
         .map_err(|e| anyhow!("reference stars failed for {}: {e}", ref_file.display()))?;
     let (ref_w, ref_h) = (ref_stars.width, ref_stars.height);
     let ref_facts: Option<FrameFacts> = match ref_idx {

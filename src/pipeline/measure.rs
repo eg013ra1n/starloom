@@ -37,6 +37,7 @@ use crate::pipeline::formats::{
     commit_stage, part_path, source_facts, Entry, GroupC, Manifest, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS,
     MEASURE_REPORT_FILE,
 };
+use crate::pipeline::cards::SLM_CDBM;
 use crate::pipeline::drizzle::mosaic_of;
 use crate::pipeline::master::{cfa_of, frame_facts};
 use crate::pipeline::versions::recorded_versions;
@@ -148,33 +149,96 @@ fn header_gain(path: &Path) -> Option<f64> {
     gain.filter(|g| g.is_finite() && *g > 0.0)
 }
 
-/// The calibrated CFA mosaic of an OSC frame and its pattern, for the frame's one star list (spec §5.2).
+/// Why a frame's mosaic is unusable: the message the frame is excluded with, and whether the mosaic file is simply not
+/// there (a folder calibrated before the mosaics were kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MosaicError {
+    /// The sentence the frame's reason carries.
+    pub(crate) message: String,
+    /// The kept mosaic is missing (as against unreadable or pattern-less).
+    pub(crate) missing: bool,
+}
+
+/// The calibrated CFA mosaic of an OSC frame and its pattern, for the frame's one star list (spec §5.2). Whether a frame
+/// is measured on a mosaic is decided by the FILE (its planes, its Bayer pattern, `SLM_CDBM`), never by its name:
 ///
-/// A frame `calibrate` debayered (`c_<stem>_d.fits`) always has its mosaic `c_<stem>.fits` beside it
-/// ([`keeps_mosaic_for_measure`](crate::stacking::run_helpers::keeps_mosaic_for_measure)); the list is measured on the
-/// mosaic's green sites, never on the debayered planes. `Ok(None)` for every other frame (mono, or three planes that
-/// are no debayered light), which is measured on its plane. A debayered frame whose mosaic is missing, or whose header
-/// has no CFA pattern, is an error: it is logged and returned, and the caller excludes the frame with it. The planes
-/// are never measured instead (a silent fallback would be another yardstick).
-fn osc_mosaic(frame: &Path) -> Result<Option<(PathBuf, BayerPattern)>, String> {
-    let Some(mosaic) = mosaic_of(frame) else { return Ok(None) };
-    let fail = |message: String| {
+/// - three planes carrying `SLM_CDBM` are a frame `calibrate` debayered: the list is measured on the mosaic
+///   `c_<stem>.fits` it kept beside it ([`keeps_mosaic_for_measure`](crate::stacking::run_helpers::keeps_mosaic_for_measure)),
+///   on the mosaic's green sites, never on the debayered planes;
+/// - one plane with a Bayer pattern (a raw CFA, or a light calibrated with the debayer off) is its own mosaic, and takes
+///   the same path: the same pixels give the same list whether or not the debayer ran;
+/// - everything else (mono, or three planes no `calibrate` debayered, whatever the file is called) is measured on its
+///   plane, `Ok(None)`.
+///
+/// A debayered frame whose mosaic is missing, or whose header has no CFA pattern, is an error: it is logged and
+/// returned, and the caller excludes the frame with it. The planes are never measured instead (a silent fallback would
+/// be another yardstick).
+pub(crate) fn osc_mosaic(frame: &Path) -> Result<Option<(PathBuf, BayerPattern)>, MosaicError> {
+    let fail = |message: String, missing: bool, mosaic: &Path| {
         tracing::error!(path = %frame.display(), mosaic = %mosaic.display(), reason = %message, "measure: the frame's calibrated mosaic is unusable");
-        Err(message)
+        Err(MosaicError { message, missing })
     };
-    if !mosaic.is_file() {
-        return fail(format!(
-            "the calibrated mosaic {} of this debayered frame is missing; run `starloom calibrate` again (it keeps the mosaic of every frame it debayers)",
-            mosaic.display()
-        ));
+    let facts = match frame_facts(frame) {
+        Ok(facts) => facts,
+        Err(e) => return fail(format!("the frame's header could not be read: {e:#}"), false, frame),
+    };
+    match facts.planes {
+        Some(1) => Ok(cfa_of(&facts).map(|geometry| (frame.to_path_buf(), bayer_for(geometry)))),
+        Some(planes) if planes > 1 && is_debayered(frame) => {
+            let Some(mosaic) = mosaic_of(frame) else {
+                return fail(
+                    format!(
+                        "this frame was debayered by `starloom calibrate` but its name does not say which mosaic is its own (`c_<name>_d.fits` has `c_<name>.fits`); keep calibrate's names"
+                    ),
+                    false,
+                    frame,
+                );
+            };
+            if !mosaic.is_file() {
+                return fail(
+                    format!(
+                        "the calibrated mosaic {} of this debayered frame is missing; run `starloom calibrate` again (it keeps the mosaic of every frame it debayers)",
+                        mosaic.display()
+                    ),
+                    true,
+                    &mosaic,
+                );
+            }
+            match frame_facts(&mosaic) {
+                Ok(facts) => match cfa_of(&facts) {
+                    Some(geometry) => Ok(Some((mosaic, bayer_for(geometry)))),
+                    None => fail(format!("the calibrated mosaic {} carries no CFA pattern", mosaic.display()), false, &mosaic),
+                },
+                Err(e) => fail(format!("the calibrated mosaic {} could not be read: {e:#}", mosaic.display()), false, &mosaic),
+            }
+        }
+        _ => Ok(None),
     }
-    match frame_facts(&mosaic) {
-        Ok(facts) => match cfa_of(&facts) {
-            Some(geometry) => Ok(Some((mosaic, bayer_for(geometry)))),
-            None => fail(format!("the calibrated mosaic {} carries no CFA pattern", mosaic.display())),
-        },
-        Err(e) => fail(format!("the calibrated mosaic {} could not be read: {e:#}", mosaic.display())),
+}
+
+/// Whether the frame's header carries `SLM_CDBM`, the card `calibrate` writes on a frame it debayered. An unreadable
+/// header says no (the caller has read it already).
+pub(crate) fn is_debayered(frame: &Path) -> bool {
+    match read_header_key_map(frame) {
+        Ok(map) => map.get(SLM_CDBM).is_some(),
+        Err(e) => {
+            tracing::warn!(path = %frame.display(), error = %format!("{e:#}"), "measure: the header could not be read; the frame is not taken for a debayered one");
+            false
+        }
     }
+}
+
+/// A reference outside the stack, measured on the fly (README): the frame's star list with the stack's Measure options,
+/// the mosaic rule of [`osc_mosaic`] and the frame's own gain, as `measure` would have made it, and nothing written. The
+/// list comes back with whether it is whole, which registration reads as it reads any frame's stored list.
+pub(crate) fn measure_outside_the_stack(ctx: &Ctx<'_>, cfg: &AlgorithmConfig, file: &Path) -> Result<(Vec<StarFit>, bool)> {
+    let opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let mosaic = osc_mosaic(file).map_err(|e| anyhow!("{}: {}", file.display(), e.message))?;
+    let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
+    let (measurement, fits) = measure_frame_full(file, input, &opts, Some(&ctx.pool), ctx.cancel, header_gain(file))
+        .with_context(|| format!("cannot measure the reference {}", file.display()))?;
+    let whole = measurement.channels.first().is_some_and(|c| c.whole);
+    Ok((fits, whole))
 }
 
 /// One input frame on its way through the stage.
@@ -558,11 +622,17 @@ fn build(
         report.frames[i].reason = Some(reason);
     };
 
+    let missing_mosaics = AtomicUsize::new(0);
     {
         let results = fan_out(ctx, measurable.len(), concurrency, |k| {
             let m = &members[measurable[k]];
             let out = osc_mosaic(&m.file)
-                .map_err(|e| format!("{FAILED}: {e}"))
+                .map_err(|e| {
+                    if e.missing {
+                        missing_mosaics.fetch_add(1, Ordering::Relaxed);
+                    }
+                    format!("{FAILED}: {}", e.message)
+                })
                 .and_then(|mosaic| {
                     let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
                     measure_frame_full(&m.file, input, opts, Some(&ctx.pool), ctx.cancel, m.gain).map_err(|e| format!("{FAILED}: {e}"))
@@ -594,6 +664,11 @@ fn build(
             .iter()
             .map(|f| format!("{}: {}", f.file.display(), f.reason.as_deref().unwrap_or("not measured")))
             .collect();
+        // Every frame out for want of its kept mosaic (a folder calibrated before they were kept) is an input the user
+        // must change: a refusal, as for any product a stage needs that is not there.
+        if missing_mosaics.load(Ordering::Relaxed) == members.len() {
+            refuse!("no frame could be measured: {}", reasons.join("; "));
+        }
         bail!("no frame could be measured: {}", reasons.join("; "));
     }
 
@@ -838,19 +913,61 @@ mod tests {
         assert!(logs.contains("snr: the header could not be read"), "{logs}");
     }
 
-    /// An OSC frame whose kept mosaic is missing is an error, logged and returned, never the debayered planes measured in
-    /// its place; a frame that is no debayered light has no mosaic to look for.
+    /// A calibrated frame written with `cards`: `planes` planes of the unit-range fixture value.
+    fn frame_with(path: &Path, planes: usize, cards: &[crate::fits_writer::Card]) {
+        let data = vec![0.1f32; 8 * 8 * planes];
+        crate::fits_writer::write_fits_f32(path, 8, 8, planes, &data, cards).unwrap();
+    }
+
+    fn card(key: &str, value: &str) -> crate::fits_writer::Card {
+        crate::fits_writer::Card::new(key, crate::fits_writer::CardValue::Str(value.to_string())).unwrap()
+    }
+
+    fn cfa_cards() -> Vec<crate::fits_writer::Card> {
+        vec![card("BAYERPAT", "RGGB")]
+    }
+
+    /// Whether a frame is measured on a mosaic is decided by the file (its planes, its Bayer pattern, `SLM_CDBM`), never
+    /// by its name: a debayered frame whose kept mosaic is missing is an error, logged and returned (never the debayered
+    /// planes measured in its place), and the error says the mosaic is missing.
     #[test]
     fn a_debayered_frame_without_its_mosaic_is_an_error_logged_and_returned() {
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("c_Light_0001_d.fits");
+        frame_with(&frame, 3, &[card("SLM_CDBM", "VNG")]);
         let (got, logs) = crate::test_support::capture_logs(|| osc_mosaic(&frame));
-        let message = got.unwrap_err();
-        assert!(message.contains("c_Light_0001.fits") && message.contains("missing"), "{message}");
+        let error = got.unwrap_err();
+        assert!(error.message.contains("c_Light_0001.fits") && error.message.contains("missing") && error.missing, "{error:?}");
         assert!(logs.contains("the frame's calibrated mosaic is unusable"), "{logs}");
-        // A mono frame, or three planes no calibrate debayered, has no mosaic and is measured on its plane.
-        assert_eq!(osc_mosaic(&dir.path().join("c_Light_0001.fits")), Ok(None));
-        assert_eq!(osc_mosaic(&dir.path().join("rgb.fits")), Ok(None));
+        // A mosaic that is there but carries no CFA pattern is an error too, not a missing one.
+        frame_with(&dir.path().join("c_Light_0001.fits"), 1, &[]);
+        let error = osc_mosaic(&frame).unwrap_err();
+        assert!(error.message.contains("no CFA pattern") && !error.missing, "{error:?}");
+    }
+
+    /// The file decides: three planes without `SLM_CDBM` and a mono plane are measured on their plane whatever they are
+    /// called (`c_X_d` included); a one-plane frame with a Bayer pattern is its own mosaic; a debayered frame is paired
+    /// with the mosaic named after it.
+    #[test]
+    fn the_mosaic_of_a_frame_is_decided_by_the_file_not_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        frame_with(&at("c_M42_d.fits"), 1, &[]);
+        assert_eq!(osc_mosaic(&at("c_M42_d.fits")), Ok(None), "a mono light named M42_d is mono");
+        frame_with(&at("rgb_d.fits"), 3, &[]);
+        assert_eq!(osc_mosaic(&at("rgb_d.fits")), Ok(None), "three planes with no SLM_CDBM are no debayered light");
+        frame_with(&at("c_Light_0002.fits"), 1, &[]);
+        assert_eq!(osc_mosaic(&at("c_Light_0002.fits")), Ok(None));
+        // One plane with a Bayer pattern (a raw CFA, or a calibrate with the debayer off) is its own mosaic.
+        frame_with(&at("c_Light_0003.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0003.fits")), Ok(Some((at("c_Light_0003.fits"), BayerPattern::Rggb))));
+        // Even under a `_d` name.
+        frame_with(&at("c_Light_0004_d.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0004_d.fits")), Ok(Some((at("c_Light_0004_d.fits"), BayerPattern::Rggb))));
+        // A debayered frame is paired with its kept mosaic.
+        frame_with(&at("c_Light_0005_d.fits"), 3, &[card("SLM_CDBM", "VNG")]);
+        frame_with(&at("c_Light_0005.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0005_d.fits")), Ok(Some((at("c_Light_0005.fits"), BayerPattern::Rggb))));
     }
 
     /// Spec §11: the gain the host hands the measurement is `EGAIN x SLM_CSCL` e- per calibrated unit, and the module's

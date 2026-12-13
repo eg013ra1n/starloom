@@ -23,9 +23,11 @@
 //! - 1: the machine or the code failed: an I/O error, a thread pool that would not build, a stage that panicked (it is
 //!   caught, logged, summarised and recorded like any failure), a frame that would not decode;
 //! - 2: the input is at fault and the user must change it: a usage error (clap's own, which leaves no log and no
-//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a file named on the command line that is missing or not a frame, a product a stage needs that
-//!   is not there, no frames to work on, a frame with no transform, a calibration that does not fit, a light that is
-//!   really a dark (a shell expanded a glob), fewer than three frames to stack. The pipeline marks these with a typed
+//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a file
+//!   named on the command line that is missing or not a frame, a product a stage needs that is not there (the
+//!   calibrated mosaics of a folder `measure` is given), no frames to work on, a frame with no transform, a
+//!   calibration that does not fit, a light that is really a dark (a shell expanded a glob), fewer than three frames to
+//!   stack. The pipeline marks these with a typed
 //!   [`Refusal`]; every other error it returns is a failure.
 //!
 //! A refusal and a failure both keep their log file (which holds the `error:` line and why) and append a history row.
@@ -737,11 +739,12 @@ fn cmd_master(env: &Env, a: &MasterArgs) -> Result<Outcome, Fail> {
 fn cmd_calibrate(env: &Env, a: &CalibrateArgs) -> Result<Outcome, Fail> {
     let groups = cal_groups(&a.lights, &a.cal, a.plan.as_deref())?;
     let lights: usize = groups.iter().map(|g| g.lights.len()).sum();
-    let mut opts = env.cfg.calibration.clone();
-    opts.keep_mosaic = a.keep_mosaic;
+    if a.keep_mosaic {
+        warning_line("--keep-mosaic is implied: calibrate keeps the mosaic of every frame it debayers");
+    }
     let dir = calibrated_dir(&env.work);
     env.begin_stage();
-    let report = calibrate(&env.ctx(), &env.cfg, &groups, &opts, &dir, a.format.into()).fail()?;
+    let report = calibrate(&env.ctx(), &env.cfg, &groups, &env.cfg.calibration, &dir, a.format.into()).fail()?;
     Ok(Outcome { frames: report.frames.len(), excluded: lights.saturating_sub(report.frames.len()), product: Some(dir) })
 }
 

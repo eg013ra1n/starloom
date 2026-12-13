@@ -22,19 +22,15 @@ pub fn map_scale(map: &PixelMap, width: usize, height: usize) -> f64 {
     (a * d - b * c).abs().sqrt()
 }
 
-/// Whether a group's stage 1 also keeps the calibrated CFA mosaic beside each debayered frame (M4d Task 1, rulings
+/// Whether a Bayer drizzle deposits each colour's own samples from the calibrated CFA mosaic (M4d Task 1, rulings
 /// R-M4d-1/2): an OSC group (`osc`) whose drizzle is on, asked to deposit each colour's own samples, AND whose lights
-/// are actually being debayered. A mono group ignores `drizzle.bayer` silently: there is no mosaic to keep and nothing
-/// about the run changes.
+/// are actually being debayered. A mono group ignores `drizzle.bayer` silently: there is no mosaic to deposit from and
+/// nothing about the run changes.
 ///
-/// `calibration.debayer_osc` is load-bearing, not belt-and-braces: a generator only writes a mosaic for a frame it is
-/// DEBAYERING, because an OSC frame with the debayer off already writes the mosaic itself as its primary output under
-/// that very name. Without this term, a run with `bayer` on and the debayer off would want a mosaic no generation can
-/// produce, find the artifact missing every time, and recalibrate the whole group on every run for ever.
-///
-/// This is THE one place the condition is spelled out: the cache gate, the calibration stage and the drizzle stage all
-/// read it, so they cannot disagree about whether a mosaic should exist. The per-FRAME half of the debayer decision (a
-/// `BAYERPAT` the caller cannot parse) is deliberately not folded in here.
+/// This is drizzle's CFA deposit only. Whether a mosaic is KEPT is [`keeps_mosaic_for_measure`]'s question, and its
+/// answer is always at least this one's (every debayered OSC frame keeps its mosaic, a Bayer drizzle or not), so a
+/// Bayer drizzle always finds the mosaics it deposits from. `calibration.debayer_osc` is load-bearing here: an OSC frame
+/// with the debayer off is its own mosaic and has no second file to deposit from.
 pub fn wants_cfa_mosaic(
     drizzle: &DrizzleConfig,
     calibration: &CalibratedLightOptions,
@@ -43,16 +39,15 @@ pub fn wants_cfa_mosaic(
     drizzle.enabled && drizzle.bayer && calibration.debayer_osc && osc
 }
 
-/// Whether a frame keeps its calibrated CFA mosaic for Measure: an OSC frame (`osc`) being debayered (`debayer_osc`).
-/// Measure measures such a frame's one star list on the mosaic's green sites, so the mosaic must exist beside the
-/// debayered frame (`c_<stem>.fits` for `c_<stem>_d.fits`), whatever the drizzle does.
+/// Whether a frame keeps its calibrated CFA mosaic beside it (`c_<stem>.fits` for `c_<stem>_d.fits`): an OSC frame
+/// (`osc`) being debayered (`debayer_osc`), whatever the drizzle does. Measure measures such a frame's one star list on
+/// the mosaic's green sites, and a Bayer drizzle deposits from it.
 ///
-/// `debayer_osc` is load-bearing for the reason [`wants_cfa_mosaic`] gives: a generator writes a mosaic only for a frame
-/// it debayers, because an OSC frame left as a mosaic already is its own mosaic. This is THE one place the condition is
-/// spelled out: the cache gate, Calibrate, Prepare and the pipeline's `run` read it, so they cannot disagree about
-/// whether a mosaic should exist. [`wants_cfa_mosaic`] keeps its own meaning (drizzle's CFA deposit) and implies this
-/// predicate; it is no longer what decides whether the mosaic is kept. The per-FRAME half of the debayer decision (a
-/// `BAYERPAT` the caller cannot parse) is deliberately not folded in here.
+/// This is THE one place the condition is spelled out: the cache gate, Calibrate and Prepare read it, so they cannot
+/// disagree about whether a mosaic should exist; `starloom`'s `run` reads nothing, because `calibrate` asks it per
+/// light. `debayer_osc` is load-bearing because a generator writes a mosaic only for a frame it debayers: an OSC frame
+/// left as a mosaic already is its own mosaic. The per-FRAME half of the debayer decision (a `BAYERPAT` the caller
+/// cannot parse) is deliberately not folded in here.
 pub fn keeps_mosaic_for_measure(osc: bool, debayer_osc: bool) -> bool {
     osc && debayer_osc
 }

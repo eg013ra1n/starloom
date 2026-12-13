@@ -690,7 +690,7 @@ fn a_bias_only_light_carries_slm_cbia_and_a_trimmed_mean_one_slm_ctrm() {
 }
 
 #[test]
-fn keep_mosaic_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
+fn calibrate_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -698,7 +698,7 @@ fn keep_mosaic_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
     let lights = frames(&tmp.path().join("lights"), "Light", 2, 3000.0, 100.0, &cfa);
     let darks = write_f32(&tmp.path().join("dark.fits"), W, H, &(0..W * H).map(|i| 100.0 + 4.0 * noise(9, i)).collect::<Vec<_>>(), &[]);
     let g = [group(lights, Some(CalSource::Master(darks)), None, None)];
-    let opts = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
+    let opts = CalibratedLightOptions::default();
     let r = calibrate(&env.ctx(&work), &cfg(), &g, &opts, &tmp.path().join("out"), OutputFormat::Fits).unwrap();
     let out = tmp.path().join("out");
     let mut names = dir_entries(&out);
@@ -1756,25 +1756,10 @@ fn register_recovers_the_injected_shifts() {
     assert_eq!(again, report.weights);
 }
 
-/// A reference outside the frames has no star list of its own in the working folder: registration runs no detection
-/// (spec 5.3), so it refuses the frame with the reason, and measuring the reference first (its list copied beside the
-/// frames', as a user who ran `measure` on it would have) is what lets it register.
+/// A reference outside the frames is measured on the fly with the stack's Measure options (a feature, README): it
+/// registers with no star list of its own in the working folder, and none is written there for it.
 #[test]
-fn register_refuses_a_reference_outside_the_frames_that_has_no_star_list() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
-    let outside = field_frame(&tmp.path().join("elsewhere").join("reference.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &[]);
-    let c = cfg();
-    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    let err = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside), &c, false).unwrap_err();
-    assert!(format!("{err:#}").contains("no readable star list"), "{err:#}");
-    assert!(!register_dir(&work).exists(), "a refused run leaves no stage folder");
-}
-
-#[test]
-fn register_accepts_a_reference_outside_the_frames_whose_star_list_is_there() {
+fn register_accepts_a_reference_outside_the_frames() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -1783,13 +1768,6 @@ fn register_accepts_a_reference_outside_the_frames_whose_star_list_is_there() {
     let outside = field_frame(&tmp.path().join("elsewhere").join("reference.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &wcs);
     let c = cfg();
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    // The reference measured on its own, its list placed where `register` reads a frame's.
-    let other = tmp.path().join("work-reference");
-    measure(&env.ctx(&other), &c, &[outside.clone()], None, false).unwrap();
-    let list = athf_path(&other, &outside, 0);
-    let placed = athf_path(&work, &outside, 0);
-    std::fs::create_dir_all(placed.parent().unwrap()).unwrap();
-    std::fs::copy(&list, &placed).unwrap();
     let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside.clone()), &c, true).unwrap();
 
     assert_eq!(report.transforms.reference, outside);
@@ -1806,6 +1784,7 @@ fn register_accepts_a_reference_outside_the_frames_whose_star_list_is_there() {
         assert!(!(x == cx && y == cy), "frame {k} got the identity");
     }
     assert!(!report.transforms.frames.iter().any(|t| t.file == outside));
+    assert!(!athf_path(&work, &outside, 0).exists(), "the reference's list is not written into the frames' folder");
 
     // The registered frames: one per frame, in the reference's grid, with the reference's world coordinates, never the
     // frame's own, and the stars where the reference has them.
@@ -3432,19 +3411,25 @@ fn a_plain_calibrate_replaces_the_mosaics_an_earlier_one_kept_with_its_own() {
     let work = tmp.path().join("work");
     let cal = work.join("calibrated");
     let c = osc_cfg(true);
-    let keep = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
-    calibrate(&env.ctx(&work), &c, &g, &keep, &cal, OutputFormat::Fits).unwrap();
+    let first_run = CalibratedLightOptions::default();
+    calibrate(&env.ctx(&work), &c, &g, &first_run, &cal, OutputFormat::Fits).unwrap();
     assert_eq!(dir_entries(&cal).len(), 8, "a mosaic beside each debayered frame: {:?}", dir_entries(&cal));
-    let first = bits(&read_plane(&cal.join("c_Light_0000.fits"), tmp.path()).2);
 
-    // The same lights calibrated again with another dark and no `keep_mosaic`: the mosaics are the new calibration's.
+    // The same lights calibrated again with another dark: the mosaics are the new calibration's, byte for byte what a
+    // clean folder gets from the second dark.
     let dark = write_f32(&tmp.path().join("dark-other.fits"), 768, 512, &(0..768 * 512).map(|i| 150.0 + 6.0 * noise(77, i)).collect::<Vec<_>>(), &[]);
     let again = [group(g[0].lights.clone(), Some(CalSource::Master(dark)), None, None)];
     let r = calibrate(&env.ctx(&work), &c, &again, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    let clean = tmp.path().join("clean");
+    calibrate(&env.ctx(&tmp.path().join("work-clean")), &c, &again, &CalibratedLightOptions::default(), &clean, OutputFormat::Fits).unwrap();
     let mut names = dir_entries(&cal);
     names.sort();
     assert_eq!(names.len(), 8, "{names:?}");
-    assert_ne!(first, bits(&read_plane(&cal.join("c_Light_0000.fits"), tmp.path()).2), "the mosaic is the second calibration's");
+    for k in 0..4 {
+        let name = format!("c_Light_{k:04}.fits");
+        let (got, want) = (bits(&read_plane(&cal.join(&name), tmp.path()).2), bits(&read_plane(&clean.join(&name), tmp.path()).2));
+        assert_eq!(got, want, "{name} is the second calibration's mosaic");
+    }
     assert!(r.warnings.iter().all(|w| !w.contains("mosaic")), "{:?}", r.warnings);
 }
 
@@ -3458,7 +3443,7 @@ fn a_calibrate_that_keeps_mosaics_replaces_them_and_leaves_a_mosaic_of_another_n
     std::fs::create_dir_all(&cal).unwrap();
     // A file of the folder that is no mosaic of a frame this run writes stays.
     let other = write_f32(&cal.join("c_Other_0000.fits"), W, H, &vec![1.0; W * H], &[]);
-    let keep = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
+    let keep = CalibratedLightOptions::default();
     let c = osc_cfg(true);
     calibrate(&env.ctx(&work), &c, &g, &keep, &cal, OutputFormat::Fits).unwrap();
     let first = bits(&read_plane(&cal.join("c_Light_0000.fits"), tmp.path()).2);
@@ -3550,7 +3535,7 @@ fn osc_frame_pair(dir: &Path, stem: &str, seed: u64) -> (PathBuf, PathBuf) {
         })
         .collect();
     let frame = dir.join(format!("c_{stem}_d.fits"));
-    write_fits_f32(&frame, w, h, 3, &planes, &[]).unwrap();
+    write_fits_f32(&frame, w, h, 3, &planes, &[str_card("SLM_CDBM", "VNG")]).unwrap();
     (frame, mosaic_path)
 }
 
@@ -3594,6 +3579,93 @@ fn measure_reads_the_kept_mosaic_of_an_osc_frame_and_never_falls_back_without_it
     assert!(report.frames[0].measurement.is_some(), "the mono frames are measured as before");
 }
 
+/// The channel-0 figures that come from the frame's one star list, as bits.
+fn list_figures(c: &starloom::stacking::measure::ChannelMeasurement) -> (Option<u64>, Option<u64>, u64, usize, u64, usize) {
+    (c.fwhm_px.map(f64::to_bits), c.eccentricity.map(f64::to_bits), c.tflux.to_bits(), c.stars_detected, c.stars_fitted.to_bits(), c.stars_refused)
+}
+
+/// Whether a frame is measured is decided by its own file, not its name: a mono light called `M42_d` is a mono frame.
+#[test]
+fn a_mono_light_named_d_is_measured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let dir = tmp.path().join("cal");
+    let frames: Vec<PathBuf> = (0..3).map(|k| star_frame(&dir, &format!("c_M4{k}_d.fits"), 7 + k as u64, &[])).collect();
+    let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    for f in &report.frames {
+        assert!(f.measurement.is_some() && f.included, "{}: {:?}", f.file.display(), f.reason);
+        assert_eq!(f.measurement.as_ref().unwrap().channels.len(), 1);
+    }
+}
+
+/// An OSC light calibrated with the debayer off is its own mosaic: its star list is the green sites' and the same
+/// pixels give the same list whether or not the debayer ran (one yardstick, spec 5.2).
+#[test]
+fn a_pipeline_osc_light_with_debayer_off_is_measured_on_its_green_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 4, true)];
+    let c = osc_cfg(false);
+    let (cal_d, cal_p) = (tmp.path().join("cal-d"), tmp.path().join("cal-plain"));
+    calibrate(&env.ctx(&tmp.path().join("work-a")), &c, &g, &CalibratedLightOptions::default(), &cal_d, OutputFormat::Fits).unwrap();
+    let off = CalibratedLightOptions { debayer_osc: false, ..CalibratedLightOptions::default() };
+    calibrate(&env.ctx(&tmp.path().join("work-b")), &c, &g, &off, &cal_p, OutputFormat::Fits).unwrap();
+    let debayered: Vec<PathBuf> = (0..4).map(|k| cal_d.join(format!("c_Light_{k:04}_d.fits"))).collect();
+    let plain: Vec<PathBuf> = (0..4).map(|k| cal_p.join(format!("c_Light_{k:04}.fits"))).collect();
+    let a = measure(&env.ctx(&tmp.path().join("work-a")), &c, &debayered, None, false).unwrap();
+    let b = measure(&env.ctx(&tmp.path().join("work-b")), &c, &plain, None, false).unwrap();
+    let opts = c.measurement.measure_options(c.normalization.scale_estimator);
+    let cancel = AtomicBool::new(false);
+    for k in 0..4 {
+        let (fa, fb) = (a.frames[k].measurement.as_ref().expect("debayered"), b.frames[k].measurement.as_ref().expect("plain"));
+        assert_eq!(fb.channels.len(), 1);
+        assert!(fa.channels[0].stars_fitted > 0.0, "frame {k} has a list");
+        assert_eq!(list_figures(&fa.channels[0]), list_figures(&fb.channels[0]), "frame {k}: one yardstick, with the debayer on or off");
+        // Not the plane read as white mono: the green sites' list differs from the plane's.
+        let (white, _) = starloom::stacking::measure::measure_frame_full(&plain[k], None, &opts, None, &cancel, None).unwrap();
+        assert_ne!(list_figures(&fb.channels[0]), list_figures(&white.channels[0]), "frame {k} is measured on its green sites");
+    }
+}
+
+/// A calibrate with the debayer off leaves no `c_<stem>_d.fits` of an earlier debayering calibrate beside the frame it
+/// writes: Measure would pair it with the new frame as its mosaic.
+#[test]
+fn a_stale_debayered_frame_beside_a_new_plain_calibration_is_not_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 3, true)];
+    let c = osc_cfg(false);
+    let cal = tmp.path().join("cal");
+    calibrate(&env.ctx(&tmp.path().join("work")), &c, &g, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    assert_eq!(dir_entries(&cal).len(), 6);
+    // A debayered frame of a light this run does not write is no business of the run's.
+    std::fs::copy(cal.join("c_Light_0000_d.fits"), cal.join("c_Other_0000_d.fits")).unwrap();
+    let off = CalibratedLightOptions { debayer_osc: false, ..CalibratedLightOptions::default() };
+    calibrate(&env.ctx(&tmp.path().join("work")), &c, &g, &off, &cal, OutputFormat::Fits).unwrap();
+    let mut names = dir_entries(&cal);
+    names.sort();
+    assert_eq!(names, ["c_Light_0000.fits", "c_Light_0001.fits", "c_Light_0002.fits", "c_Other_0000_d.fits"], "{names:?}");
+}
+
+/// A folder calibrated before the mosaics were kept (0.3.0): every debayered frame lacks its mosaic. That is an input
+/// the user must change, a refusal (exit 2), not a failure.
+#[test]
+fn measure_of_a_folder_without_any_mosaic_is_a_refusal_naming_calibrate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 3, true)];
+    let cal = tmp.path().join("cal");
+    let r = calibrate(&env.ctx(&tmp.path().join("work")), &osc_cfg(false), &g, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    let frames: Vec<PathBuf> = r.frames.iter().map(|f| f.output.clone()).collect();
+    for k in 0..3 {
+        std::fs::remove_file(cal.join(format!("c_Light_{k:04}.fits"))).unwrap();
+    }
+    let err = measure(&env.ctx(&tmp.path().join("work-m")), &cfg(), &frames, None, false).unwrap_err();
+    assert!(starloom::pipeline::is_refusal(&err), "{err:#}");
+    assert!(format!("{err:#}").contains("starloom calibrate"), "{err:#}");
+}
+
 #[test]
 fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3619,8 +3691,10 @@ fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     assert_eq!(back.frames[3].reason, report.frames[3].reason);
     // measure.csv leaves the cells empty.
     let (head, rows) = read_csv(&measure_dir(&work).join("measure.csv"));
-    let fwhm = head.iter().position(|h| h == "fwhm_px").unwrap();
-    assert_eq!(rows[3][fwhm], "");
+    for column in ["fwhm_px", "fwhm_arcsec", "eccentricity"] {
+        let cell = head.iter().position(|h| h == column).unwrap_or_else(|| panic!("no {column} column"));
+        assert_eq!(rows[3][cell], "", "{column} is empty, never 0");
+    }
 }
 
 #[test]

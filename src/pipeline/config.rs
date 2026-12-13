@@ -29,9 +29,17 @@ const SECTIONS: [&str; 7] = [
     "drizzle",
 ];
 
+/// Keys the config no longer has but still reads from a stored document under their old name (`seedThreshold` is the
+/// detection threshold that ran), so a file holding them is not told they were ignored: `(the section's path, the key)`.
+const READ_UNDER_AN_OLD_NAME: [(&str, &str); 1] = [("measurement", "seedThreshold")];
+
 /// Keys that exist but are left out of the serialized config while unset, so a `--set` may still name them and a
 /// file may hold them without their being reported as ignored: `(the section's path, the key)`.
 const ABSENT_WHILE_UNSET: [(&str, &str); 0] = [];
+
+fn read_under_an_old_name(at: &str, key: &str) -> bool {
+    READ_UNDER_AN_OLD_NAME.iter().any(|(section, old)| *section == at && *old == key)
+}
 
 fn xxh3_hex(bytes: &[u8]) -> String {
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
@@ -149,7 +157,7 @@ fn unread_paths(doc: &Value, norm: &Value, at: &str, out: &mut Vec<String>) {
                 let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
                 match n.get(key) {
                     Some(read) => unread_paths(value, read, &path, out),
-                    None if value.is_null() || absent_while_unset(at, key) => {}
+                    None if value.is_null() || absent_while_unset(at, key) || read_under_an_old_name(at, key) => {}
                     None => out.push(path),
                 }
             }
@@ -170,7 +178,8 @@ fn unread_paths(doc: &Value, norm: &Value, at: &str, out: &mut Vec<String>) {
 ///    algorithm sections are read, and each **replaces** the preset's section whole, as Athenaeum's whole-config rule
 ///    has a stored config replace the default (a section the file leaves out keeps the preset's; a field a section
 ///    leaves out takes the field's default, not the preset's). Every key the config does not read is returned as a
-///    sorted dotted camelCase path (`grouping`, `integration.minWeigth`, …), for the command to name on stderr;
+///    sorted dotted camelCase path (`grouping`, `integration.minWeigth`, …), for the command to name on stderr (a key the
+///    config still reads under its old name, `measurement.seedThreshold`, is not one of them);
 /// 3. `sets`: `(dotted camelCase path, value)` pairs, applied in order to the whole config (so a key the file's section
 ///    left out can be set, and a key the file misspelt cannot). A value that parses as JSON is that value (`0.2`,
 ///    `true`, `{"moffat":8}`); a bare word is a JSON string (`moffat4`). A path naming no key is an error that lists
@@ -395,8 +404,11 @@ mod tests {
         // A stored config file is not input: its star limit clamps with a warning, whole, and decodes.
         let stored = dir.path().join("stored.json");
         std::fs::write(&stored, "{\"measurement\":{\"maxStars\":5,\"detectionSigma\":20,\"seedThreshold\":4.5}}").unwrap();
-        let (cfg, _) = effective_config(None, Some(&stored), &[]).unwrap();
+        let (cfg, ignored) = effective_config(None, Some(&stored), &[]).unwrap();
         assert_eq!((cfg.measurement.max_stars, cfg.measurement.detection_threshold), (10, 4.5));
+        // `seedThreshold` is read (it is the threshold that ran), so the file is not told it was ignored; the removed peak
+        // level is.
+        assert_eq!(ignored, ["measurement.detectionSigma"]);
         // The removed peak level is no key to set any more.
         let err = format!(
             "{:#}",

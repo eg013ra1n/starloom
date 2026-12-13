@@ -219,6 +219,22 @@ fn the_psf_flag_is_gone() {
     assert!(!stdout(&help).contains("psf"), "{}", stdout(&help));
 }
 
+/// `--keep-mosaic` is a removed option's no-op: it still runs, and says so, as the removed `--psf` sugar said it was ignored.
+#[test]
+fn keep_mosaic_is_implied_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (lights, darks) = raw_set(tmp.path(), 3);
+    let work = tmp.path().join("work");
+    ok(&in_work(&work, &["master".as_ref(), "dark".as_ref(), darks.as_os_str()]));
+    let dark = work.join("masters").join("dark.fits");
+    let plain = in_work(&work, &["calibrate".as_ref(), lights.as_os_str(), "--dark".as_ref(), dark.as_os_str()]);
+    ok(&plain);
+    assert!(!stderr(&plain).contains("--keep-mosaic"), "{}", stderr(&plain));
+    let out = in_work(&work, &["calibrate".as_ref(), lights.as_os_str(), "--dark".as_ref(), dark.as_os_str(), "--keep-mosaic".as_ref()]);
+    ok(&out);
+    assert!(stderr(&out).contains("--keep-mosaic is implied"), "{}", stderr(&out));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The chain
 // ---------------------------------------------------------------------------------------------------------------

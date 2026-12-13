@@ -1025,6 +1025,36 @@ pub fn calibrate(
         remove_parts(moves.iter().map(|(part, _)| part.clone()));
         return Err(e);
     }
+    remove_stale_debayered(&all_paths, &dests, &mosaics, &out_dir, &mut report.warnings);
     tracing::info!(frames = total, masters = report.masters.len(), "calibrate stage written");
     Ok(report)
+}
+
+/// Removes the debayered frame an earlier calibration left beside a frame this one wrote WITHOUT a debayer
+/// (`c_<stem>_d.<ext>` beside the new `c_<stem>.fits`): Measure pairs a debayered frame with the `c_<stem>.fits` beside
+/// it as its mosaic, and this one is the new calibration's own frame, not that debayered frame's mosaic. Only a file that
+/// is a debayered frame (it carries `SLM_CDBM`) and that this run does not write itself is removed; a failure to remove
+/// is logged and warned about, and the run goes on (the mirror of the mosaics a debayering calibrate replaces).
+fn remove_stale_debayered(lights: &[PathBuf], dests: &[PathBuf], mosaics: &[Option<PathBuf>], out_dir: &Path, warnings: &mut Vec<String>) {
+    let written: std::collections::HashSet<String> =
+        dests.iter().filter_map(|d| d.file_name()).map(|n| n.to_string_lossy().to_lowercase()).collect();
+    for (light, mosaic) in lights.iter().zip(mosaics) {
+        if mosaic.is_some() {
+            continue; // this frame was debayered: its mosaic replaced the earlier one
+        }
+        for ext in [OutputFormat::Fits.extension(), OutputFormat::Xisf.extension()] {
+            let stale = format!("c_{}_d.{ext}", frame_stem(light));
+            let path = out_dir.join(&stale);
+            if written.contains(&stale.to_lowercase()) || !path.is_file() || !crate::pipeline::measure::is_debayered(&path) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "calibrate: removed a debayered frame of an earlier calibration"),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "calibrate: cannot remove a debayered frame of an earlier calibration");
+                    warnings.push(format!("{}: an earlier calibration's debayered frame could not be removed ({e})", path.display()));
+                }
+            }
+        }
+    }
 }
