@@ -19,73 +19,77 @@ use crate::star_measure::MEASURE_VERSION;
 /// The detector sensitivity stored with [`MeasureOptions::min_snr`]; the one path reads none (Task 11a ruling b).
 const MIN_SNR_SHAPE: f32 = 5.0;
 
-/// The measurement settings of a stacking run, chosen once per run: how frames are weighted, which star profile is
-/// fitted and how stars are found (spec §9.2 `measurement:`).
+/// The measurement settings of a stacking run, chosen once per run: how frames are weighted, the star limit and the
+/// detection threshold (spec §9.2 `measurement:`). A stored document may still carry the keys the one yardstick
+/// removed (`psfModel`, `seedSource`, `seedDetector`, `seedThreshold`, `seedPrefilter`, `fitStars`): they are read and
+/// dropped, so such a config decodes (and hashes) as if they had never been written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct MeasurementConfig {
     /// How a frame's measurement becomes its stacking weight.
     pub weight_mode: WeightMode,
-    /// Detection cap: the most stars kept per frame (spec §9.2 `maxStars`; stars, not pixels).
+    /// The stacking star limit N, counted in voters (spec §4.6 rule D; `maxStars`, default 9000): the most stars the
+    /// frame's list carries at weight, the rest of the voters standing in by a weighted sample. A value outside
+    /// [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`] is refused when a config is decoded ([`check_star_limit`]).
     pub max_stars: usize,
     /// The coefficients of the user formula weight; read only by `WeightMode::Formula`.
     pub formula: FormulaWeights,
     /// FITS keyword `WeightMode::Keyword` reads its value from.
     pub keyword: String,
-    /// Star-detection threshold for the quality measurement, in sigma above
-    /// the local background (spec §9.2). The measurement detector's two
-    /// levels sit at `background + k*noise` and `background + (k/2)*noise`,
-    /// so the seed population follows THIS frame's sky instead of a fixed
-    /// bright-pixel budget (M4a Task 2, ruling R-M4a-1). Peak only: the
-    /// matched filter and the structure map do not read it.
+    /// The detection threshold of the star measurement: the matched filter's, in σ of the filtered plane's noise
+    /// (`detectionSigma`, default [`crate::star_measure::DEFAULT_THRESHOLD`] = 6, the one yardstick's). It is handed to the
+    /// module's detection as is; [`resolve_algorithm`] clamps it to [`MIN_DETECTION_SIGMA`]..=[`MAX_DETECTION_SIGMA`].
     pub detection_sigma: f64,
-    /// The seed source (spec §2.2): the star-measurement module's matched filter (default), the peak threshold
-    /// (reads `detectionSigma` and `seedPrefilter`), or the structure map. A document without it is decoded by
-    /// `legacy_seed_source`; one that carries it uses it as is.
-    pub seed_source: SeedSource,
-    /// The matched filter's threshold in units of the filtered plane's noise (ruling R-OSP-2). Clamped to
-    /// `MIN_SEED_THRESHOLD`..=`MAX_SEED_THRESHOLD` by `resolve_config`.
-    pub seed_threshold: f64,
-    /// Fast measurement (FM-2, FM-3): the first K seeds in detection order (filter flux descending) get the PSF
-    /// fits, the rest keep their detection record and are not fitted; `None` = all (the shipped behaviour). No
-    /// imputation: the frame aggregates, `c` and the F-6 medians are over the fitted set. Clamped up to
-    /// `max(MIN_FIT_STARS, registration.maxStars)` and canonicalized to `None` at or above
-    /// `measurement.maxStars` by `resolve_config`. Absent from the document at `None`, so every All-mode hash is
-    /// the one before the field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub fit_stars: Option<u32>,
 }
 
-/// Where the Measure stage takes its star seeds from, the starting points the profile fits refine (spec §2.2, ruling
-/// R-OSP-2; R-M4c-11 for the other two).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub enum SeedSource {
-    /// The module's two-pass matched filter ([`crate::star_measure::seeds::detect`]) at `seedThreshold`.
-    #[default]
-    MatchedFilter,
-    /// The peak threshold: `detectionSigma` and `seedPrefilter`.
-    Peak,
-    /// The structure map.
-    Structure,
+/// The smallest star limit a config may carry (spec §4.9: 10 voters).
+pub const MIN_STAR_LIMIT: usize = 10;
+/// The largest star limit a config may carry (spec §4.9: 1 000 000 voters).
+pub const MAX_STAR_LIMIT: usize = 1_000_000;
+
+/// A star limit outside [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: the config that carries it is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarLimitError {
+    /// The refused limit.
+    pub value: usize,
+    /// The smallest limit allowed.
+    pub min: usize,
+    /// The largest limit allowed.
+    pub max: usize,
 }
 
-impl SeedSource {
-    /// The serde name, for logs: `"matchedFilter"` / `"peak"` / `"structure"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SeedSource::MatchedFilter => "matchedFilter",
-            SeedSource::Peak => "peak",
-            SeedSource::Structure => "structure",
-        }
+impl std::fmt::Display for StarLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "maxStars {} is outside the star limit's range {} to {} stars",
+            self.value, self.min, self.max
+        )
     }
 }
 
-/// The wire shape of [`MeasurementConfig`]: every field optional so the decode can tell "absent" from "default"
-/// (the legacy decode needs it).
+impl std::error::Error for StarLimitError {}
+
+/// Checks the stacking star limit against [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: a value inside is returned, one
+/// outside is logged at `error` and refused with its error (never clamped: a limit the owner did not ask for would move
+/// every weight of the run).
+pub fn check_star_limit(value: usize) -> Result<usize, StarLimitError> {
+    if (MIN_STAR_LIMIT..=MAX_STAR_LIMIT).contains(&value) {
+        return Ok(value);
+    }
+    let err = StarLimitError { value, min: MIN_STAR_LIMIT, max: MAX_STAR_LIMIT };
+    tracing::error!(
+        max_stars = value,
+        min = MIN_STAR_LIMIT,
+        max = MAX_STAR_LIMIT,
+        "stacking config: star limit out of range; refused"
+    );
+    Err(err)
+}
+
+/// The wire shape of [`MeasurementConfig`]: every field optional so an absent key reads as the default. A key the struct
+/// does not name (the six the one yardstick removed among them) is ignored by serde and so dropped.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct MeasurementConfigWire {
@@ -94,34 +98,24 @@ struct MeasurementConfigWire {
     formula: Option<FormulaWeights>,
     keyword: Option<String>,
     detection_sigma: Option<f64>,
-    seed_source: Option<SeedSource>,
-    seed_threshold: Option<f64>,
-    fit_stars: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for MeasurementConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let w = MeasurementConfigWire::deserialize(d)?;
         let base = MeasurementConfig::default();
-        let seed_source = w.seed_source.unwrap_or_default();
+        let max_stars = match w.max_stars {
+            Some(n) => check_star_limit(n).map_err(serde::de::Error::custom)?,
+            None => base.max_stars,
+        };
         Ok(MeasurementConfig {
             weight_mode: w.weight_mode.unwrap_or(base.weight_mode),
-            max_stars: w.max_stars.unwrap_or(base.max_stars),
+            max_stars,
             formula: w.formula.unwrap_or(base.formula),
             keyword: w.keyword.unwrap_or(base.keyword),
             detection_sigma: w.detection_sigma.unwrap_or(base.detection_sigma),
-            seed_source,
-            seed_threshold: w.seed_threshold.unwrap_or(base.seed_threshold),
-            fit_stars: w.fit_stars,
         })
     }
-}
-
-/// The calibrated [`MeasurementConfig::detection_sigma`] default (used by
-/// `Default` and by the legacy decode when a stored document has no such
-/// field — not to `0.0`).
-fn default_detection_sigma() -> f64 {
-    crate::stacking::measure::DEFAULT_DETECTION_SIGMA as f64
 }
 
 impl Default for MeasurementConfig {
@@ -131,29 +125,23 @@ impl Default for MeasurementConfig {
             max_stars: 9_000,
             formula: FormulaWeights::default(),
             keyword: "SSWEIGHT".to_string(),
-            detection_sigma: default_detection_sigma(),
-            seed_source: SeedSource::MatchedFilter,
-            seed_threshold: crate::star_measure::seeds::DEFAULT_THRESHOLD,
-            fit_stars: None,
+            detection_sigma: crate::stacking::measure::DEFAULT_DETECTION_SIGMA,
         }
     }
 }
 
 impl MeasurementConfig {
-    /// [`MeasureOptions`] for Plan 2's `measure_frame`/`measure_plane`,
-    /// built from this config's fields. `scale_estimator` comes from the
-    /// caller (the orchestrator keeps it equal to
-    /// `NormalizationConfig::scale_estimator`, spec §9.2 — the two are
-    /// stored separately because normalization's estimator also drives
-    /// stage 5, which never measures a frame). `min_snr` is not yet a
-    /// `StackingConfig` field, so this takes the detector's own default
-    /// sensitivity (`MIN_SNR_SHAPE`, 5.0).
+    /// [`MeasureOptions`] for `measure_frame`/`measure_plane`, built from this config's fields: the star limit and the
+    /// detection threshold reach the measurement as they are. `scale_estimator` comes from the caller (the orchestrator
+    /// keeps it equal to `NormalizationConfig::scale_estimator`, spec §9.2 — the two are stored separately because
+    /// normalization's estimator also drives stage 5, which never measures a frame). `min_snr` is not a
+    /// `StackingConfig` field, so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
     pub fn measure_options(&self, scale_estimator: ScaleEstimator) -> MeasureOptions {
         MeasureOptions {
             max_stars: self.max_stars,
             scale_estimator,
             min_snr: MIN_SNR_SHAPE,
-            detection_sigma: self.detection_sigma as f32,
+            detection_sigma: self.detection_sigma,
         }
     }
 }
@@ -601,12 +589,11 @@ fn canonical_normalization(cfg: &AlgorithmConfig) -> serde_json::Value {
 }
 
 /// The range [`resolve_algorithm`] clamps [`MeasurementConfig::detection_sigma`]
-/// to — the same numbers Athenaeum's Measure panel field offers, enforced on the
-/// backend too because a stored or hand-edited document never went through
-/// that field (M4a Task 2 fix round 3).
-pub const MIN_DETECTION_SIGMA: f64 = 1.0;
+/// to: the matched filter's own (`seeds::MIN_THRESHOLD`..=`MAX_THRESHOLD`, 2 to 20 σ; Analysis offers the same),
+/// enforced on the backend too because a stored or hand-edited document never went through the field that offers it.
+pub const MIN_DETECTION_SIGMA: f64 = crate::star_measure::seeds::MIN_THRESHOLD;
 /// The largest [`MeasurementConfig::detection_sigma`] [`resolve_algorithm`] keeps.
-pub const MAX_DETECTION_SIGMA: f64 = 100.0;
+pub const MAX_DETECTION_SIGMA: f64 = crate::star_measure::seeds::MAX_THRESHOLD;
 
 /// The range [`resolve_algorithm`] clamps
 /// [`crate::stacking::register::RegistrationConfig::tps_smoothing`] to —
@@ -620,19 +607,9 @@ pub const MIN_TPS_SMOOTHING: f64 = 0.0;
 /// The largest `tps_smoothing` [`resolve_algorithm`] keeps.
 pub const MAX_TPS_SMOOTHING: f64 = 10.0;
 
-/// The smallest `measurement.fitStars` ([`resolve_algorithm`] clamps up to `max(MIN_FIT_STARS, registration.maxStars)`):
-/// mono Register takes Measure's fits whenever they exist and never falls back to detection, so a K under its
-/// budget would starve it (FM-3).
-pub const MIN_FIT_STARS: u32 = 1_000;
-
-/// [`MeasurementConfig::seed_threshold`]'s range (ruling R-OSP-2): the smallest value [`resolve_algorithm`] keeps.
-pub const MIN_SEED_THRESHOLD: f64 = crate::star_measure::seeds::MIN_THRESHOLD;
-/// The largest [`MeasurementConfig::seed_threshold`] [`resolve_algorithm`] keeps.
-pub const MAX_SEED_THRESHOLD: f64 = crate::star_measure::seeds::MAX_THRESHOLD;
-
 /// The algorithm half of Athenaeum's config resolution (its `resolve_config` runs the app half, the grouping clamps
 /// and the version, then this): the `tpsSmoothing` clamp, the large-scale filter's two integer clamps, then
-/// [`resolve_ln_fields`] (the LN fields, the two seed clamps and `fitStars`). A value out of range is clamped with one
+/// [`resolve_ln_fields`] (the LN fields and the detection-threshold clamp). A value out of range is clamped with one
 /// `warn!` each. Idempotent. A config resolved here runs and hashes as Athenaeum would run and hash it.
 pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
     config.registration.tps_smoothing = clamp_tps_smoothing(config.registration.tps_smoothing);
@@ -668,16 +645,12 @@ pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
     resolve_ln_fields(config);
 }
 
-/// L-9 and the spec §6 clamps for the LN fields (and the two seed clamps
-/// `detectionSigma` / `seedThreshold`), on any config that came from
-/// storage or from a caller (a stored config, a plan override, a decoded user
-/// preset), and the `measurement.fitStars` clamp (`resolve_fit_stars`). Idempotent.
+/// L-9 and the spec §6 clamps for the LN fields (and the `detectionSigma` clamp), on any config that came from
+/// storage or from a caller (a stored config, a plan override, a decoded user preset). Idempotent.
 pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
-    // The two seed clamps ride the same shared resolver, so a plan override or
+    // The threshold clamp rides the same shared resolver, so a plan override or
     // a decoded preset cannot carry an out-of-range value past resolve_config.
     config.measurement.detection_sigma = clamp_detection_sigma(config.measurement.detection_sigma);
-    config.measurement.seed_threshold = clamp_seed_threshold(config.measurement.seed_threshold);
-    resolve_fit_stars(config);
     use crate::stacking::integrate::LnScaleMode;
     use crate::stacking::ln::{effective_scale_mode, snap_ln_scale, MAX_GRID_SIZE, MIN_GRID_SIZE};
     let local = &mut config.normalization.local;
@@ -737,50 +710,6 @@ pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
     }
 }
 
-/// `measurement.fitStars` (FM-3): a K under the floor `max(`[`MIN_FIT_STARS`]`, registration.maxStars)` is clamped up
-/// to it with a `warn!`; a K at or above `measurement.maxStars` is All and is stored as `None` (equivalent configs
-/// share hashes); a `selection.minStars` above the effective K warns, since selection reads `stars_fitted` and every
-/// frame would be excluded. Idempotent. The probe passes its K straight to the module and never comes through here.
-fn resolve_fit_stars(config: &mut AlgorithmConfig) {
-    let Some(k) = config.measurement.fit_stars else {
-        return;
-    };
-    let floor = MIN_FIT_STARS.max(u32::try_from(config.registration.max_stars).unwrap_or(u32::MAX));
-    let resolves_to_all = |k: u32| k as usize >= config.measurement.max_stars;
-    let k = if k < floor {
-        if resolves_to_all(floor) {
-            warn!(
-                value = k,
-                clamped = floor,
-                "stacking config: fitStars below the floor; resolves to all"
-            );
-        } else {
-            warn!(
-                value = k,
-                clamped = floor,
-                "stacking config: fitStars below the floor; clamped"
-            );
-        }
-        floor
-    } else {
-        k
-    };
-    if resolves_to_all(k) {
-        config.measurement.fit_stars = None;
-        return;
-    }
-    config.measurement.fit_stars = Some(k);
-    if let Some(min) = config.selection.min_stars {
-        if min > k as usize {
-            warn!(
-                value = min,
-                count = k,
-                "stacking config: selection.minStars above fitStars; every frame would be excluded"
-            );
-        }
-    }
-}
-
 /// [`MeasurementConfig::detection_sigma`] into
 /// `[MIN_DETECTION_SIGMA, MAX_DETECTION_SIGMA]`, warning when it moves.
 ///
@@ -812,28 +741,6 @@ pub fn clamp_detection_sigma(value: f64) -> f64 {
             "stacking config: detectionSigma above the maximum; clamped"
         );
         return MAX_DETECTION_SIGMA;
-    }
-    value
-}
-
-/// [`MeasurementConfig::seed_threshold`] into [`MIN_SEED_THRESHOLD`]..=[`MAX_SEED_THRESHOLD`], warning when it
-/// moves. `!(x >= MIN)` so a NaN clamps too.
-fn clamp_seed_threshold(value: f64) -> f64 {
-    if !(value >= MIN_SEED_THRESHOLD) {
-        warn!(
-            seed_threshold = value,
-            min = MIN_SEED_THRESHOLD,
-            "stacking config: seedThreshold below the minimum; clamped"
-        );
-        return MIN_SEED_THRESHOLD;
-    }
-    if value > MAX_SEED_THRESHOLD {
-        warn!(
-            seed_threshold = value,
-            max = MAX_SEED_THRESHOLD,
-            "stacking config: seedThreshold above the maximum; clamped"
-        );
-        return MAX_SEED_THRESHOLD;
     }
     value
 }
@@ -914,8 +821,6 @@ mod tests {
         cfg.integration.large_scale.protected_layers = 40;
         cfg.integration.large_scale.growth = 9;
         cfg.measurement.detection_sigma = 500.0;
-        cfg.measurement.seed_threshold = -1.0;
-        cfg.measurement.fit_stars = Some(5);
         cfg.normalization.local.scale_mode = None;
         cfg.normalization.local.scale = 700;
         cfg.normalization.local.grid_size = 0;
@@ -925,9 +830,6 @@ mod tests {
         assert_eq!(cfg.integration.large_scale.protected_layers, MAX_PROTECTED_LAYERS);
         assert_eq!(cfg.integration.large_scale.growth, MAX_GROWTH);
         assert_eq!(cfg.measurement.detection_sigma, MAX_DETECTION_SIGMA);
-        assert_eq!(cfg.measurement.seed_threshold, MIN_SEED_THRESHOLD);
-        let floor = MIN_FIT_STARS.max(cfg.registration.max_stars as u32);
-        assert_eq!(cfg.measurement.fit_stars, Some(floor));
         assert_eq!(cfg.normalization.local.scale_mode, Some(crate::stacking::integrate::LnScaleMode::Fixed));
         assert_eq!(cfg.normalization.local.scale, 768, "700 px snaps to the nearest supported size");
         assert_eq!(cfg.normalization.local.grid_size, crate::stacking::ln::MIN_GRID_SIZE);
@@ -935,11 +837,118 @@ mod tests {
         let once = cfg.clone();
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg, once);
-        // A fitStars at or above measurement.maxStars means all and is stored as None.
-        let mut all = AlgorithmConfig::default();
-        all.measurement.fit_stars = Some(all.measurement.max_stars as u32);
-        resolve_ln_fields(&mut all);
-        assert_eq!(all, AlgorithmConfig::default());
+    }
+
+    /// The six keys the measurement section lost (the one yardstick, #5): a stored config that carries them still
+    /// decodes, the values are dropped whatever their shape, and the section reads as if they had never been there.
+    #[test]
+    fn a_stored_config_with_removed_fields_decodes() {
+        let old = serde_json::json!({
+            "weightMode": "psfSnr",
+            "maxStars": 5000,
+            "detectionSigma": 7.5,
+            "psfModel": { "moffat4": null },
+            "seedSource": "peak",
+            "seedDetector": "matchedFilter",
+            "seedThreshold": 5.0,
+            "seedPrefilter": true,
+            "fitStars": 4000,
+        });
+        let decoded: MeasurementConfig = serde_json::from_value(old).expect("a stored config with removed fields decodes");
+        let plain: MeasurementConfig = serde_json::from_value(serde_json::json!({
+            "weightMode": "psfSnr", "maxStars": 5000, "detectionSigma": 7.5,
+        }))
+        .unwrap();
+        assert_eq!(decoded, plain);
+        assert_eq!(decoded.max_stars, 5000);
+        assert_eq!(decoded.detection_sigma, 7.5);
+        // A null, an absent key and a wrong-typed value of a removed key all drop the same.
+        let odd: MeasurementConfig =
+            serde_json::from_value(serde_json::json!({ "fitStars": null, "seedThreshold": "x", "psfModel": 3 })).unwrap();
+        assert_eq!(odd, MeasurementConfig::default());
+        // They are gone from what is serialized, so the measurement hash moves once and then stays.
+        let written = serde_json::to_value(&decoded).unwrap();
+        let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
+        for gone in ["psfModel", "seedSource", "seedDetector", "seedThreshold", "seedPrefilter", "fitStars"] {
+            assert!(!keys.contains(&gone), "{gone} is still written: {keys:?}");
+        }
+        let mut with = AlgorithmConfig::default();
+        with.measurement = decoded;
+        let mut without = AlgorithmConfig::default();
+        without.measurement = plain;
+        assert_eq!(measurement_subtree(&with), measurement_subtree(&without));
+        let whole: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "measurement": { "seedSource": "structure", "fitStars": 2000 }
+        }))
+        .unwrap();
+        assert_eq!(whole, AlgorithmConfig::default());
+    }
+
+    /// Spec 7: the star limit enters the Measure stage hash (it changes which stars carry weight), and so does the
+    /// stage version; a limit alone moves the measurement hash and nothing else about the document.
+    #[test]
+    fn the_star_limit_folds_into_the_measure_stage_hash() {
+        let base = AlgorithmConfig::default();
+        let mut other = base.clone();
+        other.measurement.max_stars = 1000;
+        let (a, b) = (measurement_subtree(&base), measurement_subtree(&other));
+        assert_eq!(a["measurement"]["maxStars"], serde_json::json!(9000));
+        assert_eq!(b["measurement"]["maxStars"], serde_json::json!(1000));
+        assert_ne!(a, b);
+        let mut c = a.clone();
+        c["measurement"]["maxStars"] = serde_json::json!(1000);
+        assert_eq!(c, b, "the limit is the only difference");
+        assert_eq!(a["measureStageVersion"], serde_json::json!(MEASURE_STAGE_VERSION));
+        assert_eq!(a["fitsArtifactVersion"], serde_json::json!(4));
+        // The weighting is not folded: it never re-measures.
+        let mut weighted = base.clone();
+        weighted.measurement.weight_mode = WeightMode::PsfSnr;
+        assert_eq!(measurement_subtree(&weighted), a);
+        // The detection threshold is folded: it changes the list.
+        let mut sharper = base.clone();
+        sharper.measurement.detection_sigma = 4.0;
+        assert_ne!(measurement_subtree(&sharper), a);
+    }
+
+    /// Spec 4.9 and 6: the star limit is 10 to 1 000 000 voters. A value outside is refused with its error, whatever
+    /// document or `--set` brought it, never clamped.
+    #[test]
+    fn a_star_limit_of_9_is_refused() {
+        for bad in [0u64, 9, 1_000_001] {
+            let err = serde_json::from_value::<MeasurementConfig>(serde_json::json!({ "maxStars": bad }))
+                .expect_err("a star limit outside 10..=1000000 is refused");
+            let text = err.to_string();
+            assert!(text.contains("maxStars") && text.contains(&bad.to_string()) && text.contains("10") && text.contains("1000000"), "{text}");
+            let whole = serde_json::from_value::<AlgorithmConfig>(serde_json::json!({ "measurement": { "maxStars": bad } }));
+            assert!(whole.is_err(), "refused inside a whole config too: {bad}");
+        }
+        for ok in [10u64, 9_000, 1_000_000] {
+            let c: MeasurementConfig = serde_json::from_value(serde_json::json!({ "maxStars": ok })).unwrap();
+            assert_eq!(c.max_stars as u64, ok);
+        }
+        assert_eq!(check_star_limit(10).unwrap(), 10);
+        let e = check_star_limit(9).unwrap_err();
+        assert_eq!((e.value, e.min, e.max), (9, 10, 1_000_000));
+    }
+
+    #[test]
+    fn the_stacking_star_limit_defaults_to_9000() {
+        assert_eq!(MeasurementConfig::default().max_stars, 9_000);
+        let absent: MeasurementConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.max_stars, 9_000);
+        let opts = MeasurementConfig::default().measure_options(ScaleEstimator::Bwmv);
+        assert_eq!(opts.max_stars, 9_000);
+    }
+
+    /// One yardstick: the default detection threshold is rustafits' own (6), and the config's value is what the
+    /// measurement options carry.
+    #[test]
+    fn the_detection_threshold_defaults_to_the_one_yardsticks_and_reaches_the_options() {
+        assert_eq!(MeasurementConfig::default().detection_sigma, crate::star_measure::DEFAULT_THRESHOLD);
+        assert_eq!(MeasurementConfig::default().detection_sigma, 6.0);
+        let mut m = MeasurementConfig::default();
+        m.detection_sigma = 4.5;
+        assert_eq!(m.measure_options(ScaleEstimator::Bwmv).detection_sigma, 4.5);
     }
 
     #[test]

@@ -1999,11 +1999,11 @@ fn a_named_reference_under_the_weight_floor_stays_and_an_auto_reference_does_not
 /// Shifts every star of a frame's own `.athf` by half a pixel in x.
 fn doctor_fits(work: &Path, frame: &Path) {
     let path = athf_path(work, frame, 0);
-    let mut fits = read_fits(&path).unwrap();
-    for f in &mut fits {
+    let mut artifact = read_fits(&path).unwrap();
+    for f in &mut artifact.fits {
         f.x += 0.5;
     }
-    starloom::stacking::fits_artifact::write_fits(&path, &fits).unwrap();
+    starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
 }
 
 #[test]

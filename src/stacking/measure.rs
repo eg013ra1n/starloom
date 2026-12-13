@@ -50,9 +50,9 @@ pub struct MeasureOptions {
     pub scale_estimator: ScaleEstimator,
     /// Kept for the stored config's shape; the one path reads no flux-SNR floor (its screen is `star_measure`'s own).
     pub min_snr: f32,
-    /// Kept for the stored config's shape (Task 11b drops it with the config's removed fields): the detection is the
-    /// matched filter at the record's threshold ([`sm::DEFAULT_THRESHOLD`]); this peak-detector level is not read.
-    pub detection_sigma: f32,
+    /// The detection threshold: the matched filter's, in σ of the filtered plane's noise (default
+    /// [`DEFAULT_DETECTION_SIGMA`] = [`sm::DEFAULT_THRESHOLD`], 6). The measurement hands it to the module's detection as is.
+    pub detection_sigma: f64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -70,9 +70,9 @@ impl MeasureOptions {
 }
 
 /// Default for [`MeasureOptions::detection_sigma`] and
-/// [`crate::stacking::config::MeasurementConfig::detection_sigma`] (the peak detector's level of M4a Task 2, no longer
-/// read by the measurement).
-pub const DEFAULT_DETECTION_SIGMA: f32 = 20.0;
+/// [`crate::stacking::config::MeasurementConfig::detection_sigma`]: the star-measurement module's own
+/// ([`sm::DEFAULT_THRESHOLD`], 6), the one yardstick's.
+pub const DEFAULT_DETECTION_SIGMA: f64 = sm::DEFAULT_THRESHOLD;
 
 /// The version of starloom's own measure numerics: the adapter's mapping of the module's one list onto a
 /// [`PlaneMeasurement`]. rustafits' `MEASURE_VERSION` stays the version of the star fit.
@@ -572,6 +572,7 @@ fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNo
     let colour = n_planes == 3;
     sm::MeasureOptions {
         domain,
+        detection_threshold: opts.detection_sigma,
         scale_estimator: opts.scale_estimator,
         colour,
         pixel_noise,
@@ -2060,6 +2061,31 @@ mod tests {
                 assert!(l.contains("measure_plane{plane=0}"), "{msg:?} lost its plane span: {l}");
             }
         }
+    }
+
+    /// The config's detection threshold is the matched filter's: `star_options` hands it to the module, and a lower one
+    /// finds more of a faint field's stars than a higher one (it was inert before Task 11b).
+    #[test]
+    fn a_detection_threshold_set_in_the_config_reaches_the_measurement() {
+        let mut cfg = crate::stacking::config::MeasurementConfig::default();
+        cfg.detection_sigma = 4.5;
+        let opts = cfg.measure_options(ScaleEstimator::Bwmv);
+        let domain = sm::Domain::Calibrated { gain_e_per_unit: None };
+        assert_eq!(star_options(&opts, 1, sm::PixelNoise::White, domain).detection_threshold, 4.5);
+        assert_eq!(
+            star_options(&MeasureOptions::for_test(9_000), 1, sm::PixelNoise::White, domain).detection_threshold,
+            sm::DEFAULT_THRESHOLD
+        );
+        // A faint field: 150 stars at 1 to 3 sigma of peak signal over the noise.
+        let (data, w, h) = fixture_field(11, 0.03, 0.002);
+        let detected = |sigma: f64| {
+            let mut c = crate::stacking::config::MeasurementConfig::default();
+            c.detection_sigma = sigma;
+            let o = c.measure_options(ScaleEstimator::Bwmv);
+            measure_planes(&[&data], w, h, &o, sm::PixelNoise::White, None)[0].measurement.channel.stars_detected
+        };
+        let (low, high) = (detected(3.0), detected(12.0));
+        assert!(low > high, "threshold 3 found {low} stars, threshold 12 found {high}");
     }
 
     #[test]

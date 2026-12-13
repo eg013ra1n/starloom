@@ -4,11 +4,13 @@
 //! re-detecting the same stars a second time.
 //!
 //! One [`StarFit`] per record, every field narrowed from the in-memory
-//! `f64` to a little-endian `f32` (14 × 4 bytes: the 13 fit numbers and the
-//! aperture sum `S`, Plan D D2b) plus one flags byte ([`StarFlags`], Plan A
-//! Task 4: the byte was reserved and written 0 before) — 57 bytes per fit
-//! (53 in version 1), ≈ 0.6–0.8 MB per plane on a runB-sized field (12 000
-//! fits). The
+//! `f64` to a little-endian `f32` (16 × 4 bytes: the 13 fit numbers, the
+//! aperture sum `S` (Plan D D2b), the vote SNR and the fit's weight under the
+//! star limit (version 4)) plus one flags byte ([`StarFlags`], Plan A
+//! Task 4: the byte was reserved and written 0 before) — 65 bytes per fit
+//! (57 in versions 2 and 3, 53 in version 1), and one `whole` byte in the
+//! header: whether the star limit visited every candidate of the frame, so
+//! every weight is 1 (spec 5.2). The
 //! narrowing is deliberate (spec §2.2.1): the values downstream feed a
 //! RATIO (Normalize's relative flux scale) or a star LIST (Register's
 //! reused detections), and the audit measured the systematic loss the
@@ -37,26 +39,41 @@ const MAGIC: [u8; 4] = *b"ATHF";
 /// not built to read. Version 2 (Plan D D2b, PD-26) added the aperture sum `S`
 /// after `area`; version 3 (Plan D D2c, PD-30) keeps the layout and moves the
 /// sum to 3 x the frame's ring FWHM (version 2's was the SNR aperture's), so a
-/// version-2 file is refused. The measurement hash moves with this
+/// version-2 file is refused. Version 4 (the one yardstick, spec 5.2) adds per
+/// record the vote SNR and the weight (two `f32` after `ap_sum`) and the flag
+/// bits `VOTER`, `BLOCK` and `GAUSSIAN`, and to the header the frame's `whole`
+/// byte, so a version-3 file is refused. The measurement hash moves with this
 /// number (`config::measurement_subtree`, `fitsArtifactVersion`), so a row
 /// measured at another version is keyed on another hash and measures again by
 /// key; the plan's freshness gate stays hash + stat and opens no file.
-pub const FITS_ARTIFACT_VERSION: u16 = 3;
+pub const FITS_ARTIFACT_VERSION: u16 = 4;
 
 /// `x, y, background, amplitude, fwhm_x, fwhm_y, fwtm_x, fwtm_y, theta,
-/// beta, residual, signal, area, ap_sum` — [`StarFit`]'s 14 persisted
-/// numbers, in declaration order, each a little-endian `f32` (`ap_sum`: NaN
-/// where the fit has no aperture sum) — plus the flags byte
-/// ([`StarFit::flags`], bit 0 saturated, bit 1 β at its cap, bit 2 extended,
-/// bit 3 sibling point, bit 4 blend neighbour: `StarFlags` values 1, 2, 4, 8
-/// and 16, the five the build names; Plan D D3, PD-36, added the last). The
-/// byte held `0` in every file written before Plan A Task 4, so such a file
-/// reads as no flags.
+/// beta, residual, signal, area, ap_sum, snr, weight` — [`StarFit`]'s 16
+/// persisted numbers, in declaration order, each a little-endian `f32`
+/// (`ap_sum` and `snr`: NaN where the fit has none; `snr` is the vote SNR the
+/// shape voters are chosen on, `weight` the fit's weight under the star limit)
+/// — plus the flags byte ([`StarFit::flags`], bit 0 saturated, bit 1 β at its
+/// cap, bit 2 extended, bit 3 sibling point, bit 4 blend neighbour, bit 5
+/// voter, bit 6 block, bit 7 Gaussian: `StarFlags` values 1 to 128, all eight
+/// bits the build names). The byte held `0` in every file written before Plan A
+/// Task 4, so such a file reads as no flags. The effective width, the screen's
+/// SNR and σ_d are not stored; a decoded fit has them `None`.
 /// Fields are written/read individually (never a `#[repr(C)]` cast), so
 /// struct alignment/padding never enters the on-disk shape.
-const FIELDS_PER_RECORD: usize = 14;
+const FIELDS_PER_RECORD: usize = 16;
 const RECORD_LEN: usize = FIELDS_PER_RECORD * 4 + 1;
-const HEADER_LEN: usize = 4 + 2 + 4; // magic + version + count
+const HEADER_LEN: usize = 4 + 2 + 4 + 1; // magic + version + count + whole
+
+/// What a `.athf` file holds: one frame's star list and whether the frame's list is whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitsArtifact {
+    /// The star limit visited every candidate of the frame, so every weight is 1 and the sums are the plain ones (spec 4.6).
+    /// A consumer reads it to know whether the frame binds.
+    pub whole: bool,
+    /// The frame's fits, in list order.
+    pub fits: Vec<StarFit>,
+}
 
 /// A malformed or unreadable `fits` artifact. Every arm is a real,
 /// distinguishable failure — never swallowed, never silently read back as
@@ -79,6 +96,8 @@ pub enum FitsArtifactError {
     },
     /// The file ends before its header or its records do; carries the reason.
     Truncated(String),
+    /// The header holds a value the format does not allow (a `whole` byte that is not 0 or 1); carries the reason.
+    Malformed(String),
     /// The file could not be read.
     Io(std::io::Error),
 }
@@ -95,6 +114,7 @@ impl std::fmt::Display for FitsArtifactError {
                 "fits artifact: unsupported version {found} (expected {expected})"
             ),
             FitsArtifactError::Truncated(msg) => write!(f, "fits artifact: truncated: {msg}"),
+            FitsArtifactError::Malformed(msg) => write!(f, "fits artifact: malformed: {msg}"),
             FitsArtifactError::Io(e) => write!(f, "fits artifact: I/O error: {e}"),
         }
     }
@@ -131,6 +151,8 @@ fn encode_fit(fit: &StarFit, out: &mut Vec<u8>) {
         fit.signal,
         fit.area,
         fit.ap_sum,
+        fit.snr,
+        fit.weight,
     ] {
         out.extend_from_slice(&(v as f32).to_le_bytes());
     }
@@ -159,21 +181,22 @@ fn decode_fit(record: &[u8]) -> StarFit {
         signal: field(11),
         area: field(12),
         ap_sum: field(13),
+        // The vote SNR (the shape voters' criterion, spec 4.5) and the weight under the star limit.
+        snr: field(14),
+        weight: field(15),
         // Not persisted (spec 2026-10-04 L-12).
         peak5: f64::NAN,
         // Not persisted either (Plan A Task 10b: the ring sky B_i, σ_i and n_i are re-read on every measure).
         sky_ring: f64::NAN,
         sky_ring_sigma: f64::NAN,
         sky_ring_n: 0,
-        snr: f64::NAN,
         hfr: f64::NAN,
         // Every bit as written (a file from before Plan A Task 4 holds 0).
         flags: StarFlags(record[FIELDS_PER_RECORD * 4]),
-        // Not persisted until `.athf` v4 (Task 11b): the effective width, the screen's SNR, σ_d and the list weight.
+        // Not persisted: the effective width, the screen's SNR and σ_d stay not measured, never 0.
         fwhm_eff: None,
         pre_snr: None,
         sigma_d: None,
-        weight: 1.0,
     }
 }
 
@@ -188,11 +211,12 @@ fn decode_fit(record: &[u8]) -> StarFit {
 /// intermediate whose `stacking_artifacts` row keys on a hash and a stat
 /// (`is_fresh`), so a write a crash loses or truncates reads back as a
 /// cache miss, never as a wrong answer.
-pub fn write_fits(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
+pub fn write_fits(path: &Path, whole: bool, fits: &[StarFit]) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(HEADER_LEN + fits.len() * RECORD_LEN);
     buf.extend_from_slice(&MAGIC);
     buf.extend_from_slice(&FITS_ARTIFACT_VERSION.to_le_bytes());
     buf.extend_from_slice(&(fits.len() as u32).to_le_bytes());
+    buf.push(u8::from(whole));
     for fit in fits {
         encode_fit(fit, &mut buf);
     }
@@ -224,8 +248,8 @@ pub fn write_fits(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
 }
 
 /// Read a `fits` artifact back, typed-error on anything that is not exactly
-/// what [`write_fits`] would have produced.
-pub fn read_fits(path: &Path) -> Result<Vec<StarFit>, FitsArtifactError> {
+/// what [`write_fits`] would have produced (another version, a `whole` byte that is not 0 or 1, a short file).
+pub fn read_fits(path: &Path) -> Result<FitsArtifact, FitsArtifactError> {
     let mut file = std::fs::File::open(path)?;
     let mut header = [0u8; HEADER_LEN];
     file.read_exact(&mut header)
@@ -247,6 +271,15 @@ pub fn read_fits(path: &Path) -> Result<Vec<StarFit>, FitsArtifactError> {
         });
     }
     let count = u32::from_le_bytes(header[6..10].try_into().expect("4-byte slice")) as usize;
+    let whole = match header[10] {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(FitsArtifactError::Malformed(format!(
+                "the whole byte is {other}, not 0 or 1"
+            )))
+        }
+    };
 
     let mut rest = Vec::new();
     file.read_to_end(&mut rest)?;
@@ -257,7 +290,10 @@ pub fn read_fits(path: &Path) -> Result<Vec<StarFit>, FitsArtifactError> {
             rest.len()
         )));
     }
-    Ok(rest.chunks_exact(RECORD_LEN).map(decode_fit).collect())
+    Ok(FitsArtifact {
+        whole,
+        fits: rest.chunks_exact(RECORD_LEN).map(decode_fit).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -289,17 +325,17 @@ mod tests {
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
             ap_sum: signed(rng, 1e6),
-            snr: f64::NAN,
+            snr: rng.next_f64() * 400.0,
             hfr: f64::NAN,
             flags: StarFlags::default(),
             fwhm_eff: None,
             pre_snr: None,
             sigma_d: None,
-            weight: 1.0,
+            weight: 1.0 + rng.next_f64() * 20.0,
         }
     }
 
-    /// `f32` `to_bits` per field — bit-exact once both sides have gone
+    /// `f32` `to_bits` per field - bit-exact once both sides have gone
     /// through the same `f64 -> f32` narrowing, which is the artifact's own
     /// contract (see the module doc): a round trip is lossy at `f64`
     /// precision by design, never at `f32`.
@@ -320,6 +356,8 @@ mod tests {
                 s.signal,
                 s.area,
                 s.ap_sum,
+                s.snr,
+                s.weight,
             ]
         };
         for (x, y) in fields(a).iter().zip(fields(b).iter()) {
@@ -333,16 +371,26 @@ mod tests {
         }
     }
 
+    /// A version-3 file as the build before this one wrote it: a 10-byte header (no `whole` byte) and 57-byte records.
+    fn v3_bytes(records: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC);
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&(records as u32).to_le_bytes());
+        buf.extend_from_slice(&vec![0u8; records * 57]);
+        buf
+    }
+
     #[test]
     fn round_trips_1000_random_fits_bit_exactly() {
         let mut rng = SplitMix64(0xC0FFEE);
         let fits: Vec<StarFit> = (0..1000).map(|_| random_fit(&mut rng)).collect();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("group").join("frame.p0.athf");
-        write_fits(&path, &fits).unwrap();
+        write_fits(&path, true, &fits).unwrap();
         let back = read_fits(&path).unwrap();
-        assert_eq!(back.len(), fits.len());
-        for (a, b) in fits.iter().zip(back.iter()) {
+        assert_eq!(back.fits.len(), fits.len());
+        for (a, b) in fits.iter().zip(back.fits.iter()) {
             assert_f32_bit_exact(a, b);
         }
     }
@@ -351,15 +399,15 @@ mod tests {
     fn round_trips_an_empty_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.athf");
-        write_fits(&path, &[]).unwrap();
-        assert_eq!(read_fits(&path).unwrap(), Vec::new());
+        write_fits(&path, false, &[]).unwrap();
+        assert_eq!(read_fits(&path).unwrap(), FitsArtifact { whole: false, fits: Vec::new() });
     }
 
     #[test]
     fn write_creates_missing_parent_directories() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a").join("b").join("c.p1.athf");
-        write_fits(&path, &[random_fit(&mut SplitMix64(1))]).unwrap();
+        write_fits(&path, true, &[random_fit(&mut SplitMix64(1))]).unwrap();
         assert!(path.exists());
     }
 
@@ -367,7 +415,7 @@ mod tests {
     fn rejects_bad_magic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad_magic.athf");
-        std::fs::write(&path, b"NOPE\x01\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(&path, b"NOPE\x04\x00\x00\x00\x00\x00\x01").unwrap();
         match read_fits(&path) {
             Err(FitsArtifactError::BadMagic { expected, found }) => {
                 assert_eq!(expected, MAGIC);
@@ -385,6 +433,7 @@ mod tests {
         buf.extend_from_slice(&MAGIC);
         buf.extend_from_slice(&999u16.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(1);
         std::fs::write(&path, &buf).unwrap();
         match read_fits(&path) {
             Err(FitsArtifactError::BadVersion { expected, found }) => {
@@ -403,6 +452,7 @@ mod tests {
         buf.extend_from_slice(&MAGIC);
         buf.extend_from_slice(&FITS_ARTIFACT_VERSION.to_le_bytes());
         buf.extend_from_slice(&2u32.to_le_bytes()); // claims 2 records
+        buf.push(1); // whole
         buf.extend_from_slice(&[0u8; RECORD_LEN]); // only ships 1
         std::fs::write(&path, &buf).unwrap();
         assert!(matches!(
@@ -422,26 +472,40 @@ mod tests {
         ));
     }
 
-    /// Plan A Task 4: the reserved byte is the `StarFlags` byte. It round-trips, and a record whose byte is 0 (every
-    /// file written before this task) reads as no flags.
+    /// A `whole` byte that is neither 0 nor 1 is a malformed file, not a flag read as `true`.
     #[test]
-    fn flags_byte_round_trips_and_an_old_file_reads_zero() {
+    fn a_whole_byte_other_than_0_or_1_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("whole2.athf");
+        write_fits(&path, true, &[]).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[HEADER_LEN - 1] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            read_fits(&path),
+            Err(FitsArtifactError::Malformed(_))
+        ));
+    }
+
+    /// Plan A Task 4: the last byte of a record is the `StarFlags` byte. It round-trips, and a record whose byte is 0
+    /// reads as no flags.
+    #[test]
+    fn flags_byte_round_trips_and_a_zero_byte_reads_no_flags() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f.athf");
         let mut fit = StarFit::test_at(10.0, 20.0, 1000.0);
         fit.flags = StarFlags::SATURATED | StarFlags::BETA_AT_CAP;
-        write_fits(&p, &[fit]).unwrap();
+        write_fits(&p, true, &[fit]).unwrap();
         let back = read_fits(&p).unwrap();
-        assert_eq!(back[0].flags, StarFlags::SATURATED | StarFlags::BETA_AT_CAP);
-        // a v1 record with the reserved byte 0 (today's files)
+        assert_eq!(back.fits[0].flags, StarFlags::SATURATED | StarFlags::BETA_AT_CAP);
         let mut bytes = std::fs::read(&p).unwrap();
         let last = bytes.len() - 1;
         bytes[last] = 0;
         std::fs::write(&p, &bytes).unwrap();
-        assert_eq!(read_fits(&p).unwrap()[0].flags, StarFlags::default());
+        assert_eq!(read_fits(&p).unwrap().fits[0].flags, StarFlags::default());
     }
 
-    /// Plan D D2b (PD-26): the aperture sum is the 14th number of a record (versions 2 and 3), NaN included (a fit with no ring).
+    /// Plan D D2b (PD-26): the aperture sum is the 14th number of a record, NaN included (a fit with no ring).
     #[test]
     fn the_aperture_sum_round_trips_and_a_missing_one_stays_nan() {
         let d = tempfile::tempdir().unwrap();
@@ -450,31 +514,33 @@ mod tests {
         with.ap_sum = 12345.678;
         let mut without = StarFit::test_at(30.0, 40.0, 1000.0);
         without.ap_sum = f64::NAN;
-        write_fits(&p, &[with, without]).unwrap();
-        let back = read_fits(&p).unwrap();
+        write_fits(&p, true, &[with, without]).unwrap();
+        let back = read_fits(&p).unwrap().fits;
         assert_eq!(
             (back[0].ap_sum as f32).to_bits(),
             (12345.678f64 as f32).to_bits()
         );
         assert_eq!(back[0].ap_sum, 12345.678f64 as f32 as f64);
         assert!(back[1].ap_sum.is_nan());
-        // The reserved flags byte is still the last byte of the record.
+        // The flags byte is still the last byte of the record.
         assert_eq!(back[0].flags, StarFlags::default());
     }
 
-    /// The record is 14 little-endian `f32` and the flags byte: 57 bytes (53 in version 1; the same in versions 2 and 3), the header 10.
+    /// The record is 16 little-endian `f32` and the flags byte: 65 bytes (57 in versions 2 and 3, 53 in version 1), the
+    /// header 11 (the `whole` byte).
     #[test]
-    fn a_record_is_57_bytes() {
-        assert_eq!(RECORD_LEN, 57);
+    fn a_record_is_65_bytes() {
+        assert_eq!(RECORD_LEN, 65);
+        assert_eq!(HEADER_LEN, 11);
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("len.athf");
         let fits: Vec<StarFit> = (0..3)
             .map(|i| StarFit::test_at(i as f64, 1.0, 10.0))
             .collect();
-        write_fits(&p, &fits).unwrap();
+        write_fits(&p, true, &fits).unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().len() as usize,
-            HEADER_LEN + 3 * 57
+            HEADER_LEN + 3 * 65
         );
     }
 
@@ -498,42 +564,75 @@ mod tests {
         }
     }
 
-    /// Plan D D2c (PD-30): version 3 keeps the 57-byte record of version 2 and changes what its 14th number is (the sum at
-    /// 3 F of the frame's ring width, no longer the SNR aperture's), so a version-2 file is refused like any other version:
-    /// read at v3 its sums would be the wrong aperture's.
+    /// Version 4 adds two numbers per record, a header byte and three flag bits, so a version-3 file (the same 57-byte
+    /// record as version 2) is refused with its error and never read at the new width.
     #[test]
-    fn a_version_2_file_is_refused_and_a_version_3_one_round_trips() {
-        assert_eq!(FITS_ARTIFACT_VERSION, 3);
+    fn an_athf_v3_file_is_not_read_as_v4() {
+        assert_eq!(FITS_ARTIFACT_VERSION, 4);
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("v2.athf");
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&MAGIC);
-        buf.extend_from_slice(&2u16.to_le_bytes());
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&[0u8; RECORD_LEN]);
-        std::fs::write(&p, &buf).unwrap();
-        match read_fits(&p) {
-            Err(FitsArtifactError::BadVersion { expected, found }) => {
-                assert_eq!((expected, found), (FITS_ARTIFACT_VERSION, 2));
+        for (version, name) in [(3u16, "v3.athf"), (2u16, "v2.athf")] {
+            let p = d.path().join(name);
+            let mut buf = v3_bytes(2);
+            buf[4..6].copy_from_slice(&version.to_le_bytes());
+            std::fs::write(&p, &buf).unwrap();
+            match read_fits(&p) {
+                Err(e @ FitsArtifactError::BadVersion { .. }) => {
+                    let FitsArtifactError::BadVersion { expected, found } = &e else { unreachable!() };
+                    assert_eq!((*expected, *found), (4, version));
+                    assert!(e.to_string().contains("unsupported version"), "{e}");
+                }
+                other => panic!("expected BadVersion for version {version}, got {other:?}"),
             }
-            other => panic!("expected BadVersion, got {other:?}"),
         }
-        // The sibling-point flag byte survives the round trip with the rest.
-        let mut fit = StarFit::test_at(10.0, 20.0, 1000.0);
-        fit.ap_sum = 777.5;
-        fit.flags = StarFlags::EXTENDED | StarFlags::SIBLING_POINT;
-        let p = d.path().join("v3.athf");
-        write_fits(&p, &[fit]).unwrap();
-        let back = read_fits(&p).unwrap();
-        assert_eq!(
-            back[0].flags,
-            StarFlags::EXTENDED | StarFlags::SIBLING_POINT
-        );
-        assert_eq!(back[0].ap_sum, 777.5);
-        assert_eq!(std::fs::read(&p).unwrap()[4..6], 3u16.to_le_bytes());
     }
 
-    /// Not one of the brief's required tests — a quick empirical check of
+    /// Spec 5.2: version 4 stores per record the vote SNR (the fit's `snr`) and the weight beside the flags with the
+    /// `VOTER`, `BLOCK` and `GAUSSIAN` bits, and per file the frame's `whole` flag. The fields the file does not store
+    /// (`fwhm_eff`, `pre_snr`, `sigma_d`) read `None`, never 0.
+    #[test]
+    fn athf_v4_round_trips_the_vote_snr_the_weight_the_bits_and_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = StarFit::test_at(10.0, 20.0, 1000.0);
+        a.snr = 123.5;
+        a.weight = 1.0;
+        a.flags = StarFlags::VOTER | StarFlags::BLOCK;
+        let mut b = StarFit::test_at(30.0, 40.0, 500.0);
+        b.snr = f64::NAN; // a fit with no ring has no SNR
+        b.weight = 12.75;
+        b.flags = StarFlags::VOTER | StarFlags::GAUSSIAN | StarFlags::EXTENDED | StarFlags::SIBLING_POINT;
+        let mut c = StarFit::test_at(50.0, 60.0, 250.0);
+        c.snr = 21.25;
+        c.weight = 0.0;
+        c.flags = StarFlags::default();
+        // The in-memory fits carry values the file does not store; they come back `None`.
+        a.fwhm_eff = Some(3.0);
+        a.pre_snr = Some(40.0);
+        a.sigma_d = Some(0.01);
+        for whole in [true, false] {
+            let p = d.path().join(format!("v4-{whole}.athf"));
+            write_fits(&p, whole, &[a, b, c]).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert_eq!(bytes[4..6], 4u16.to_le_bytes());
+            assert_eq!(bytes[HEADER_LEN - 1], u8::from(whole));
+            let back = read_fits(&p).unwrap();
+            assert_eq!(back.whole, whole);
+            assert_eq!(back.fits.len(), 3);
+            for (src, got) in [a, b, c].iter().zip(&back.fits) {
+                assert_f32_bit_exact(src, got);
+                assert_eq!(got.flags, src.flags);
+                assert_eq!((got.fwhm_eff, got.pre_snr, got.sigma_d), (None, None, None));
+            }
+            assert_eq!(back.fits[0].snr, 123.5);
+            assert!(back.fits[1].snr.is_nan());
+            assert_eq!(back.fits[1].weight, 12.75);
+            assert_eq!(back.fits[2].weight, 0.0);
+            assert_eq!(back.fits[0].flags.bits() & 0b1110_0000, 0b0110_0000);
+            assert_eq!(back.fits[1].flags.bits() & 0b1110_0000, 0b1010_0000);
+            assert!(back.fits[1].flags.contains(StarFlags::SIBLING_POINT), "an older bit survives the round trip");
+        }
+    }
+
+    /// Not one of the brief's required tests - a quick empirical check of
     /// the module doc's precision claim, run with `--nocapture` to read the
     /// number off. `x`/`signal` are the two fields the report cites.
     #[test]

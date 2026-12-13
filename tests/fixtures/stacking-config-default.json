@@ -29,9 +29,7 @@
       "pedestal": 50.0
     },
     "keyword": "SSWEIGHT",
-    "detectionSigma": 20.0,
-    "seedSource": "matchedFilter",
-    "seedThreshold": 6.0
+    "detectionSigma": 6.0
   },
   "selection": {
     "minWeightFraction": 0.05,

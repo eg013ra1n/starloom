@@ -1,8 +1,8 @@
 //! The config levels and the hashes recorded from them.
 //!
 //! A command's effective config is built in three levels, each over the one before: a built-in preset, a config file,
-//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the `fitStars`
-//! canonicalisation, the LN scale-mode rule and the scale snap) runs last, so a value runs and hashes as it would in
+//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the LN
+//! scale-mode rule and the scale snap) runs last, so a value runs and hashes as it would in
 //! Athenaeum. The hashes ([`stage_hash`], [`config_hash`]) are written into the manifest and the `SLM_CFG` card for
 //! the user to read; nothing compares them (P2-R24).
 
@@ -31,7 +31,7 @@ const SECTIONS: [&str; 7] = [
 
 /// Keys that exist but are left out of the serialized config while unset, so a `--set` may still name them and a
 /// file may hold them without their being reported as ignored: `(the section's path, the key)`.
-const ABSENT_WHILE_UNSET: [(&str, &str); 1] = [("measurement", "fitStars")];
+const ABSENT_WHILE_UNSET: [(&str, &str); 0] = [];
 
 fn xxh3_hex(bytes: &[u8]) -> String {
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
@@ -221,7 +221,6 @@ pub fn effective_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stacking::config::MIN_FIT_STARS;
 
     fn every_preset() -> [(&'static str, StackingPreset); 3] {
         [
@@ -234,13 +233,15 @@ mod tests {
     /// Task 6's pins (`every_preset_stage_subtree_is_pinned` in Athenaeum's core), copied: calibration, measurement,
     /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too (the
     /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5, which the subtree folds; the registration pins with
-    /// `ALIGN_VERSION` 1 → 2, issue #4).
+    /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
+    /// the one yardstick's measurement section: the six removed fields leave the subtree, the detection threshold
+    /// defaults to 6, Task 11b).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "3e6550bbf1c99012", "4d57c58bafa6708d", "384661a9762b9367"),
-            ("FastPreview", "0f3177998fbce0da", "3e6550bbf1c99012", "be83adc9efe58b17", "fedefb0a9bcdf90f"),
-            ("MaximumQuality", "0f3177998fbce0da", "3e6550bbf1c99012", "ca1624ff519bde09", "1f60474b65cd8ae2"),
+            ("Default", "0f3177998fbce0da", "7f54284e7cc3f35a", "772ead4a2f6c9281", "07b328242c3bdc6b"),
+            ("FastPreview", "0f3177998fbce0da", "7f54284e7cc3f35a", "dbe520e6491223d7", "aa499bbf8ca36162"),
+            ("MaximumQuality", "0f3177998fbce0da", "7f54284e7cc3f35a", "d379718e41700f05", "5c9502d0cf56f25a"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);
@@ -370,9 +371,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.measurement.max_stars, 5000);
-        // The key an unset option leaves out of the serialized config can still be set.
-        let (cfg, _) = effective_config(None, None, &[("measurement.fitStars".to_string(), "4000".to_string())]).unwrap();
-        assert_eq!(cfg.measurement.fit_stars, Some(4000));
+        // A star limit outside 10 to 1 000 000 is refused with its error, never clamped.
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.maxStars".to_string(), "9".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("maxStars 9") && err.contains("10 to 1000000"), "{err}");
 
         // A JSON file works the same.
         let json_path = dir.path().join("c.json");
@@ -400,14 +404,9 @@ mod tests {
     #[test]
     fn a_set_value_is_resolved_as_athenaeum_resolves_it() {
         let set = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
-        // fitStars under the floor max(MIN_FIT_STARS, registration.maxStars) is clamped up to it.
-        let (cfg, _) = effective_config(None, None, &set("measurement.fitStars", "50")).unwrap();
-        let floor = MIN_FIT_STARS.max(cfg.registration.max_stars as u32);
-        assert_eq!(cfg.measurement.fit_stars, Some(floor));
-        // At or above measurement.maxStars it means all, stored as None, so the hash is the default's.
-        let (cfg, _) = effective_config(None, None, &set("measurement.fitStars", "100000")).unwrap();
-        assert_eq!(cfg.measurement.fit_stars, None);
-        assert_eq!(config_hash(&cfg), config_hash(&AlgorithmConfig::default()));
+        // The detection threshold is brought into the matched filter's range (2 to 20).
+        let (cfg, _) = effective_config(None, None, &set("measurement.detectionSigma", "50")).unwrap();
+        assert_eq!(cfg.measurement.detection_sigma, crate::stacking::config::MAX_DETECTION_SIGMA);
         // A fixed LN scale snaps to a supported size; a clamp brings a value into its range.
         let (cfg, _) = effective_config(
             None,
@@ -436,15 +435,18 @@ mod tests {
         let path = dir.path().join("c.json");
         std::fs::write(
             &path,
-            "{\"measurement\":{\"fitStars\":null,\"psfModel\":{\"moffat4\":null},\"nope\":{\"deep\":1}},\
+            "{\"measurement\":{\"fitStars\":4000,\"seedSource\":\"peak\",\"psfModel\":{\"moffat4\":null},\"nope\":{\"deep\":1}},\
               \"integration\":{\"minWeigth\":0.1}}",
         )
         .unwrap();
         let (cfg, ignored) = effective_config(None, Some(&path), &[]).unwrap();
-        // A config written before Task 11a still loads: the removed `psfModel` is read as a key the config does not
+        // A config written before the one yardstick still loads: the removed keys are read as keys the config does not
         // read (and reported as such), not refused.
-        assert_eq!(ignored, ["integration.minWeigth", "measurement.nope", "measurement.psfModel"]);
-        assert_eq!(cfg.measurement.fit_stars, None);
+        assert_eq!(
+            ignored,
+            ["integration.minWeigth", "measurement.fitStars", "measurement.nope", "measurement.psfModel", "measurement.seedSource"]
+        );
+        assert_eq!(cfg.measurement, crate::stacking::config::MeasurementConfig::default());
     }
 
     #[test]

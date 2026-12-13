@@ -150,7 +150,7 @@ fn load_fits(fits_root: &Path, file: &Path, planes: usize, loud: bool) -> Vec<Ve
                 tracing::debug!(path = %path.display(), plane, "ln: no fits artifact; falling back to detection for this plane");
                 return Vec::new();
             }
-            read_fits(&path).unwrap_or_else(|e| {
+            read_fits(&path).map(|artifact| artifact.fits).unwrap_or_else(|e| {
                 if loud {
                     tracing::warn!(path = %path.display(), error = %e, "ln calibration: fits artifact unreadable; this plane contributes no stars");
                 } else {

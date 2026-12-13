@@ -280,12 +280,12 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
 
 /// Writes one measured frame's `.athf` file per plane (and its star CSV when asked) into `dir`. A write that fails
 /// degrades, as Athenaeum's does: a consumer falls back to detection, and the failure is a warning here, never silent.
-fn persist(dir: &Path, stem: &str, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
+fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for (plane, plane_fits) in fits.iter().enumerate() {
         let target = athf_in(dir, stem, plane);
-        match write_fits(&target, plane_fits) {
+        match write_fits(&target, whole, plane_fits) {
             Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
             Err(e) => {
                 tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; consumers will fall back");
@@ -533,7 +533,8 @@ fn build(
                 .map(|(measurement, fits)| {
                     // The frame's ONE list is written for every plane as before (Task 11c settles the files).
                     let by_plane = vec![fits; measurement.channels.len()];
-                    let (files, warnings) = persist(dir, &m.stem, &by_plane, stars_csv);
+                    let whole = measurement.channels.first().is_some_and(|c| c.whole);
+                    let (files, warnings) = persist(dir, &m.stem, whole, &by_plane, stars_csv);
                     Measured { measurement, files, warnings }
                 });
             tick(1);

@@ -103,7 +103,7 @@ enum PlaneOutcome {
 fn read_member_fits(fits_root: &Path, file: &Path, plane: usize) -> Option<Vec<StarFit>> {
     let path = athf_in(fits_root, frame_stem(file), plane);
     match read_fits(&path) {
-        Ok(fits) => Some(fits),
+        Ok(artifact) => Some(artifact.fits),
         Err(e) => {
             tracing::warn!(path = %path.display(), plane, error = %e, "weights: fits artifact unreadable");
             None

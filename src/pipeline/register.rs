@@ -141,7 +141,7 @@ fn pick_auto(finished: &MeasureReport) -> Result<usize> {
 fn frame_fits(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> Option<Vec<StarFit>> {
     let path = athf_in(fits_root, frame_stem(file), 0);
     let fits = match read_fits(&path) {
-        Ok(fits) => fits,
+        Ok(artifact) => artifact.fits,
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "register: no readable fits artifact; detecting");
             return None;

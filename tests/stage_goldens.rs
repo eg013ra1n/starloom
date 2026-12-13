@@ -95,7 +95,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
-    Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 3)], checksum: 0xb83708e283d73471 },
+    Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 4)], checksum: 0xeb9895c1d88f9741 },
     Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
     Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xcad258e262200dce },
     Golden { stage: "drizzle", platform: "aarch64-macos", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
@@ -588,7 +588,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         })
         .collect();
     let athf_path = d.join("literal.athf");
-    write_fits(&athf_path, &fits).expect("the fits artifact writes");
+    write_fits(&athf_path, true, &fits).expect("the fits artifact writes");
     rows.push(Computed {
         stage: "fits_artifact_format",
         versions: &["FITS_ARTIFACT_VERSION"],
