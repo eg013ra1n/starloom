@@ -883,9 +883,8 @@ pub(crate) struct CoverageOptions {
 
 /// One image's signals over the group's frame-common star set (Plan D D1b, PD-3): for each position (the delivered
 /// grid's coordinates; `origin` is the image's own origin in that grid, `(0, 0)` unless the image is a crop), the
-/// native-unit signal of the one fit within the match radius when it is usable (the set's `flux_fit` rule: not saturated,
-/// and not extended unless `SIBLING_POINT` rescued it, as `StarFlags::in_common_set` reads it - not `in_statistic()`; finite
-/// positive `signal` and `area`), else `None`. This IS [`common_set::match_member`] through an identity map - the set's own
+/// native-unit signal of the one fit within the match radius when it is usable (the set's `flux_fit` rule: a voter by the
+/// stored flags; finite positive `signal` and `area`), else `None`. This IS [`common_set::match_member`] through an identity map - the set's own
 /// matching rule, radius (`POINT_SOURCE_MATCH_PX`, `POINT_SOURCE_MATCH_PER_FIELD_FWHM` x the larger of the two images'
 /// field FWHMs, in the grid's pixels) and uniqueness (two fits within the radius leave the star unmatched), signals
 /// divided by `ADU_SCALE` - so under the PSF weight family the set a frame was weighed on is the set the gain is read on
@@ -904,7 +903,9 @@ fn common_signals(
     other_fwhm: f64,
     noise_native: f64,
     c_stand_in: f64,
-    planes: usize,
+    // The plane count no longer picks the flux term (one flux, the list's `signal`); the callers still pass it until the
+    // gain's task takes it out of `common_psf_snr`'s signature (Task 17).
+    _planes: usize,
 ) -> Vec<Option<f64>> {
     let Some(map) = PixelMap::linear(Linear::identity()) else {
         tracing::error!("common set: the identity map has no inverse; no star matched");
@@ -918,20 +919,19 @@ fn common_signals(
             y: y - oy,
             signal: 0.0,
             mean: 0.0,
-            ap_sum: 0.0,
-            ap_mean: 0.0,
             anchor_fwhm_px: other_fwhm,
         })
         .collect();
     common_set::match_member(
         &cands,
-        &common_set::MemberPlane {
+        &common_set::MemberFrame {
             fits,
             map: &map,
             fwhm_px: own_fwhm,
             noise: noise_native,
             c_stand_in,
-            planes,
+            // `match_member` reads neither; the gain's side is a list as stored.
+            whole: true,
         },
     )
     .into_iter()
@@ -3048,7 +3048,8 @@ mod tests {
             .map(|(i, &(dx, dy))| {
                 let shifted: Vec<(f64, f64, f64)> =
                     stars.iter().map(|&(x, y, a)| (x + dx, y + dy, a)).collect();
-                let mut data = gaussian_field(FW, FH, &shifted, 1.8, BG);
+                // Moffat stars of beta 4: Gaussian stars do not vote (spec 4.5) and the common set reads voters.
+                let mut data = crate::test_support::moffat_stars_field(FW, FH, &shifted, 4.24, 4.0, BG);
                 add_noise(&mut data, NOISE, 700 + i as u64);
                 let path = dir.path().join(format!("n{i}.fits"));
                 write_fits_f32(&path, FW, FH, 1, &data, &[]).unwrap();
@@ -3193,7 +3194,8 @@ mod tests {
                 rest_weight: 0.5,
                 best_hot_pixels: 0,
                 field_width: 1.0,
-                moffat_beta: None,
+                // Gaussian stars do not vote (spec 4.5), and the common set reads voters: Moffat stars of beta 4.
+                moffat_beta: Some(4.0),
             }
         }
     }

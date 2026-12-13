@@ -162,10 +162,15 @@ fn formula_ranges(inputs: &[WeightInput], excluded: &[bool], nch: usize) -> Vec<
     out
 }
 
-/// A channel's FWHM and eccentricity, when both were measured: the frame's star list gave both figures (a frame under
-/// [`crate::stacking::measure`]'s minimum voters has neither: `None`, Task 11x A1) and it has at least one accepted fit
-/// not flagged saturated (Plan A Task 8 fix wave, review M-3). Without them the channel is out of the formula's FWHM
-/// and eccentricity terms; a 0.0 is never read as the sharpest, roundest frame.
+/// Whether the channel's frame is PSF-measured: its star list gave both the FWHM and the eccentricity (a frame under
+/// [`crate::stacking::measure`]'s minimum voters has neither: `None`, spec 5.2) and it has at least one accepted fit not
+/// flagged saturated (Plan A Task 8 fix wave, review M-3). Without them the channel is out of the formula's FWHM and
+/// eccentricity terms; a 0.0 is never read as the sharpest, roundest frame.
+pub fn psf_measured(ch: &ChannelMeasurement) -> bool {
+    psf_figures(ch).is_some()
+}
+
+/// The channel's FWHM and eccentricity when [`psf_measured`].
 fn psf_figures(ch: &ChannelMeasurement) -> Option<(f64, f64)> {
     if ch.stars_unsaturated > 0.0 {
         Some((ch.fwhm_px?, ch.eccentricity?))
@@ -331,6 +336,9 @@ impl Default for SelectionConfig {
     }
 }
 
+/// The reason of a frame whose figures were not measured (spec 5.2).
+pub const NOT_MEASURED: &str = "not measured";
+
 /// One exclusion reason per frame (`None` = included), checked in the
 /// spec's order: manual exclusion, missing weight input, the weight gate,
 /// then the optional FWHM / eccentricity / star-count filters (frame-level:
@@ -343,7 +351,7 @@ pub fn select_frames(
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
 ) -> Vec<Option<String>> {
-    select_with(inputs, weights, manual_excluded, cfg, weight_gate)
+    select_with(inputs, weights, manual_excluded, cfg, weight_gate, false)
 }
 
 /// [`select_frames`] with the weight gate deferred (Plan D D1w, ruling PD-5): the PSF-family weights are recomputed on the
@@ -356,7 +364,7 @@ pub fn select_frames_deferring_weight_gate(
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
 ) -> Vec<Option<String>> {
-    select_with(inputs, weights, manual_excluded, cfg, deferred_weight_gate)
+    select_with(inputs, weights, manual_excluded, cfg, deferred_weight_gate, true)
 }
 
 fn select_with(
@@ -365,6 +373,7 @@ fn select_with(
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
     gate: fn(&FrameWeight, &SelectionConfig) -> Option<String>,
+    defers: bool,
 ) -> Vec<Option<String>> {
     inputs
         .iter()
@@ -379,20 +388,27 @@ fn select_with(
             if let Some(m) = &w.missing {
                 return Some(m.clone());
             }
+            let m = inp.measurement;
+            // The PSF family weighs on the star list; a frame whose list did not measure it has no PSF signal to weigh.
+            if defers && !m.is_measured() {
+                return Some(NOT_MEASURED.to_string());
+            }
             if let Some(reason) = gate(w, cfg) {
                 return Some(reason);
             }
-            let m = inp.measurement;
+            // A set cap never passes an absent figure (spec 5.2): the frame is left out as not measured.
             if let Some(max) = cfg.max_fwhm_px {
-                let f = m.mean_fwhm_px();
-                if f > max {
-                    return Some(format!("FWHM {f:.2} px above {max:.2}"));
+                match m.mean_fwhm_px_measured() {
+                    None => return Some(NOT_MEASURED.to_string()),
+                    Some(f) if f > max => return Some(format!("FWHM {f:.2} px above {max:.2}")),
+                    Some(_) => {}
                 }
             }
             if let Some(max) = cfg.max_eccentricity {
-                let e = m.mean_eccentricity();
-                if e > max {
-                    return Some(format!("eccentricity {e:.2} above {max:.2}"));
+                match m.mean_eccentricity_measured() {
+                    None => return Some(NOT_MEASURED.to_string()),
+                    Some(e) if e > max => return Some(format!("eccentricity {e:.2} above {max:.2}")),
+                    Some(_) => {}
                 }
             }
             if let Some(min) = cfg.min_stars {
@@ -647,6 +663,8 @@ mod tests {
                     whole: true,
                     m_star: 1.0,
                     n_star: 1.0,
+                    list_noise: 0.01,
+                    list_m_star: 1.0,
                     noise: 0.01,
                     noise_source: NoiseSource::Mrs,
                     median: 0.1,
@@ -819,7 +837,7 @@ mod tests {
     /// Task 11x A1: a frame the star list did not measure (1-9 voters: figures `None`, yet its fits are unsaturated)
     /// gets no FWHM or eccentricity credit and does not stretch the group's range to 0.
     #[test]
-    fn a_frame_with_no_fwhm_figure_gets_no_fwhm_or_ecc_credit_and_does_not_stretch_the_range() {
+    fn a_not_measured_frame_gets_no_fwhm_or_ecc_credit_and_stays_out_of_the_ranges() {
         let mut unmeasured = meas(&[1.0], 0.0, 0.0, 400, 5.0);
         unmeasured.channels[0].fwhm_px = None;
         unmeasured.channels[0].eccentricity = None;
@@ -841,6 +859,86 @@ mod tests {
         assert!((w[0].channels[0] - 80.0).abs() < 1e-9, "{}", w[0].channels[0]);
         assert!((w[1].channels[0] - 50.0).abs() < 1e-9, "{}", w[1].channels[0]);
         assert!((w[2].channels[0] - 50.0).abs() < 1e-9, "{}", w[2].channels[0]);
+    }
+
+    /// Task 13 (spec 5.2, path 1): a frame the star list did not measure is not PSF-measured, though it has unsaturated
+    /// fits; either figure absent is enough.
+    #[test]
+    fn a_not_measured_frame_is_not_psf_measured() {
+        let mut m = meas(&[1.0], 3.0, 0.1, 100, 5.0);
+        assert!(psf_measured(&m.channels[0]));
+        m.channels[0].fwhm_px = None;
+        m.channels[0].eccentricity = None;
+        assert!(m.channels[0].stars_unsaturated > 0.0, "it has fits; the test is the figures");
+        assert!(!psf_measured(&m.channels[0]));
+        let mut half = meas(&[1.0], 3.0, 0.1, 100, 5.0);
+        half.channels[0].eccentricity = None;
+        assert!(!psf_measured(&half.channels[0]), "one figure alone is not a measured frame");
+        assert!(!m.is_measured(), "the frame's measured state is its FWHM");
+        assert!(half.is_measured(), "a measured frame may lack the eccentricity (too few shape voters)");
+        assert!(meas(&[1.0, 1.0, 1.0], 3.0, 0.1, 100, 5.0).is_measured());
+        assert!(!FrameMeasurement { channels: Vec::new(), ..meas(&[1.0], 3.0, 0.1, 100, 5.0) }.is_measured());
+    }
+
+    /// Task 13 (spec 5.2, path 3): a cap that is set never passes an absent figure; the frame is left out with the reason
+    /// "not measured", by `select_frames` and by the deferring selection alike. With no cap set `select_frames` keeps it.
+    #[test]
+    fn a_set_fwhm_cap_never_passes_an_absent_figure() {
+        let mut no_fwhm = meas(&[1.0], 3.0, 0.1, 100, 5.0);
+        no_fwhm.channels[0].fwhm_px = None;
+        no_fwhm.channels[0].eccentricity = None;
+        let mut no_ecc = meas(&[1.0], 3.0, 0.1, 100, 5.0);
+        no_ecc.channels[0].eccentricity = None;
+        let ms = [meas(&[1.0], 3.0, 0.1, 100, 5.0), no_fwhm, no_ecc];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 3]);
+        let fwhm_cap = SelectionConfig { max_fwhm_px: Some(4.0), ..Default::default() };
+        for r in [
+            select_frames(&inputs, &w, &[false; 3], &fwhm_cap),
+            select_frames_deferring_weight_gate(&inputs, &w, &[false; 3], &fwhm_cap),
+        ] {
+            assert_eq!(r[0], None);
+            assert_eq!(r[1].as_deref(), Some("not measured"));
+            assert_eq!(r[2], None, "its FWHM is there and under the cap; only the eccentricity cap reads the other figure");
+        }
+        let ecc_cap = SelectionConfig { max_eccentricity: Some(0.5), ..Default::default() };
+        let r = select_frames(&inputs, &w, &[false; 3], &ecc_cap);
+        assert_eq!(r[0], None);
+        assert_eq!(r[1].as_deref(), Some("not measured"));
+        assert_eq!(r[2].as_deref(), Some("not measured"));
+        // No cap set: the frame is not refused for its figures (a frame under 10 voters fails the weights anyway).
+        let plain = select_frames(&inputs, &w, &[false; 3], &SelectionConfig::default());
+        assert!(plain.iter().all(Option::is_none), "{plain:?}");
+    }
+
+    /// Task 13: under the PSF family the deferring selection refuses a not-measured frame as "not measured" (a frame under
+    /// 10 voters has no PSF signal worth a weight), where it used to leave it to the floor.
+    #[test]
+    fn the_deferred_selection_refuses_a_not_measured_frame_as_not_measured() {
+        let mut sparse = meas(&[0.4], 3.0, 0.1, 100, 5.0);
+        sparse.channels[0].fwhm_px = None;
+        sparse.channels[0].eccentricity = None;
+        let ms = [meas(&[1.0], 3.0, 0.1, 100, 5.0), sparse];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 2]);
+        let r = select_frames_deferring_weight_gate(&inputs, &w, &[false; 2], &SelectionConfig::default());
+        assert_eq!(r[0], None);
+        assert_eq!(r[1].as_deref(), Some("not measured"));
+    }
+
+    /// Task 13: the star-count minimum reads the weighted count (a Horvitz-Thompson sum under the star limit), rounded.
+    #[test]
+    fn min_stars_reads_the_weighted_count() {
+        let mut m = meas(&[1.0, 1.0], 3.0, 0.1, 100, 5.0);
+        m.channels[0].stars_fitted = 1500.6;
+        m.channels[1].stars_fitted = 1700.2;
+        assert_eq!(m.min_stars(), 1501);
+        let cfg = SelectionConfig { min_stars: Some(1501), ..Default::default() };
+        let inputs = [input(&m)];
+        let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false]);
+        assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0], None);
+        let cfg = SelectionConfig { min_stars: Some(1502), ..Default::default() };
+        assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0].as_deref(), Some("1501 stars below 1502"));
     }
 
     #[test]

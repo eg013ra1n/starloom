@@ -1689,7 +1689,8 @@ fn field_frame(path: &Path, stars: &[(f64, f64, f64)], dx: f64, dy: f64, gain: f
 fn field_frame_sky(path: &Path, stars: &[(f64, f64, f64)], dx: f64, dy: f64, gain: f64, seed: u64, cards: &[Card], sky: f64) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let moved: Vec<(f64, f64, f64)> = stars.iter().map(|&(x, y, a)| (x + dx, y + dy, a * gain)).collect();
-    let mut data = starloom::test_support::gaussian_field(768, 512, &moved, 1.8, sky as f32);
+    // Moffat stars of beta 4 (FWHM 4.24, the Gaussian's): a Gaussian star does not vote (spec 4.5) and the common set reads voters.
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &moved, 4.24, 4.0, sky as f32);
     starloom::test_support::add_noise(&mut data, 0.002, seed);
     write_f32(path, 768, 512, &data, cards)
 }
@@ -3666,6 +3667,91 @@ fn measure_of_a_folder_without_any_mosaic_is_a_refusal_naming_calibrate() {
     assert!(format!("{err:#}").contains("starloom calibrate"), "{err:#}");
 }
 
+/// A six-frame OSC group calibrated, measured and registered onto its first frame under `c`: its register report.
+fn osc_group_registered(tmp: &Path, env: &Env, c: &AlgorithmConfig) -> (RegisterReport, MeasureReport) {
+    let g = [raw_group(&tmp.join("raw"), 6, true)];
+    let work = tmp.join("work");
+    let ctx = env.ctx(&work);
+    let calibrated = calibrate(&ctx, c, &g, &CalibratedLightOptions::default(), &work.join("calibrated"), OutputFormat::Fits).unwrap();
+    let frames: Vec<PathBuf> = calibrated.frames.iter().map(|f| f.output.clone()).collect();
+    let measured = measure(&ctx, c, &frames, None, false).unwrap();
+    let registered = register(&ctx, &frames, &measured, &ReferenceChoice::File(frames[0].clone()), c, false).unwrap();
+    (registered, measured)
+}
+
+/// Spec 5.4: an OSC frame has one star list, so the group has one common set per frame, not one per plane: every plane's
+/// record is the same set, and every channel of a member carries the same common flux and star count.
+#[test]
+fn an_osc_group_builds_one_common_set_per_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let (registered, _) = osc_group_registered(tmp.path(), &env, &osc_cfg(false));
+    let weights = &registered.weights;
+    assert_eq!(weights.common_stars.len(), 3, "one entry per plane for the consumers that index by plane");
+    let first = weights.common_stars[0].as_ref().expect("the set was built");
+    assert!(first.len() >= 20, "{}", first.len());
+    assert!(weights.common_stars.iter().all(|s| s.as_ref() == Some(first)), "one set, shared by the three planes");
+    for f in weights.frames.iter().filter(|f| f.included) {
+        let m = f.measurement.as_ref().unwrap();
+        assert_eq!(m.channels.len(), 3);
+        for ch in &m.channels {
+            assert_eq!(ch.common_stars, Some(first.len()));
+            assert_eq!(ch.common_tflux.map(f64::to_bits), m.channels[0].common_tflux.map(f64::to_bits));
+            assert_eq!(ch.common_tmean_flux.map(f64::to_bits), m.channels[0].common_tmean_flux.map(f64::to_bits));
+        }
+    }
+}
+
+/// Spec 5.4: the PSF-family weight is computed once per frame (on the list's own noise) and written to every channel.
+#[test]
+fn psf_signal_weight_is_equal_on_every_channel_of_an_osc_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let (registered, _) = osc_group_registered(tmp.path(), &env, &osc_cfg(false));
+    let mut checked = 0;
+    for f in registered.weights.frames.iter().filter(|f| f.included) {
+        let m = f.measurement.as_ref().unwrap();
+        let (w0, s0) = (m.channels[0].psf_signal_weight, m.channels[0].psf_snr);
+        assert!(w0 > 0.0 && s0 > 0.0, "{}", f.file.display());
+        let (tflux, tmean) = (m.channels[0].common_tflux.unwrap(), m.channels[0].common_tmean_flux.unwrap());
+        // The list's own noise, not the plane's: the weight is the estimator on it.
+        assert_eq!(w0.to_bits(), starloom::stacking::psf_signal::psf_signal_weight(tflux, tmean, m.channels[0].list_noise, m.channels[0].list_m_star).to_bits());
+        for ch in &m.channels {
+            assert_eq!(ch.psf_signal_weight.to_bits(), w0.to_bits());
+            assert_eq!(ch.psf_snr.to_bits(), s0.to_bits());
+        }
+        // The frame's weight reads those: the per-channel weights are one value.
+        let w = f.weight.as_ref().unwrap();
+        assert!(w.channels.iter().all(|v| v.to_bits() == w.channels[0].to_bits()), "{:?}", w.channels);
+        checked += 1;
+    }
+    assert!(checked >= 4, "{checked}");
+}
+
+/// Spec 5.4: the noise-family weights stay per channel: the planes' own noise differs and so do their weights.
+#[test]
+fn noise_weights_stay_per_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let mut c = osc_cfg(false);
+    c.measurement.weight_mode = WeightMode::Noise;
+    let (registered, measured) = osc_group_registered(tmp.path(), &env, &c);
+    let mut differing = 0;
+    for f in registered.weights.frames.iter().filter(|f| f.included) {
+        let w = f.weight.as_ref().unwrap();
+        assert_eq!(w.channels.len(), 3);
+        if w.channels.iter().any(|v| v.to_bits() != w.channels[0].to_bits()) {
+            differing += 1;
+        }
+        // The common set is built (for the gain) and no PSF weight was recomputed from it.
+        let m = f.measurement.as_ref().unwrap();
+        assert!(m.channels.iter().all(|ch| ch.common_tflux.is_none()));
+    }
+    assert!(differing > 0, "the planes' own noise gives them their own weights");
+    let planes_noise: Vec<f64> = measured.frames[0].measurement.as_ref().unwrap().channels.iter().map(|c| c.noise).collect();
+    assert!(planes_noise.iter().any(|n| n.to_bits() != planes_noise[0].to_bits()), "{planes_noise:?}");
+}
+
 #[test]
 fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3682,11 +3768,10 @@ fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     let sparse = &back.frames[3];
     let ch = &sparse.measurement.as_ref().expect("the frame was read and its stars fitted").channels[0];
     assert!(ch.fwhm_px.is_none() && ch.eccentricity.is_none(), "figures absent in measure.json, never 0: {ch:?}");
-    // Measure's own weights treat it as the weakest frame: its PSF weight is a sliver of the group's best, so the
-    // deferred floor marks it (registration and the reference pick leave it out). The not-measured rule of the weights is
-    // Task 13's; here the frame is never given a 0.0 FWHM that would rank it sharpest.
-    assert!(report.frames[3].measure_floored, "{:?}", report.frames[3].weight);
-    assert!(report.frames[3].weight.as_ref().unwrap().normalized_mean < 0.05);
+    // A frame under ten voters is not measured: the PSF family leaves it out with that reason (spec 5.2), and it is never
+    // given a 0.0 FWHM that would rank it sharpest.
+    assert!(!report.frames[3].included, "{:?}", report.frames[3].reason);
+    assert_eq!(report.frames[3].reason.as_deref(), Some("not measured"));
     assert!(report.frames[..3].iter().all(|f| f.included && !f.measure_floored), "the full frames are kept");
     assert_eq!(back.frames[3].reason, report.frames[3].reason);
     // measure.csv leaves the cells empty.

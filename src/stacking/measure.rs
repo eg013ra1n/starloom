@@ -229,6 +229,12 @@ pub struct ChannelMeasurement {
     pub location: f64,
     /// The two-sided scale (dispersion) of the plane, in normalized units, by the configured scale estimator.
     pub scale: f64,
+    /// The frame's list's own noise sigma, in normalized units (the green sites' for an OSC frame read on its mosaic;
+    /// the list plane's for any other): equal on every channel. The reweigh computes the PSF-family weight from it once
+    /// per frame. 0 in a payload written before it; the PSF weights are then 0 there.
+    pub list_noise: f64,
+    /// The frame's list's own M* (see [`Self::m_star`]), in normalized units; equal on every channel, as [`Self::list_noise`].
+    pub list_m_star: f64,
     /// PSF Signal Weight of the frame (see [`psf_signal::psf_signal_weight`]), once per frame from its list with the
     /// list's own noise (the green sites' for an OSC frame) and written to every channel; dimensionless, 0 when it
     /// cannot be computed.
@@ -431,14 +437,11 @@ impl FrameMeasurement {
     pub fn mean_eccentricity_measured(&self) -> Option<f64> {
         self.mean_of_some(|c| c.eccentricity)
     }
-    /// [`Self::mean_fwhm_px_measured`] as the stage stored it before the one yardstick: 0.0 for a frame that is not
-    /// measured (Task 11a's smallest repair; Task 13 makes every reader state what "not measured" does).
-    pub fn mean_fwhm_px(&self) -> f64 {
-        self.mean_fwhm_px_measured().unwrap_or(0.0)
-    }
-    /// [`Self::mean_eccentricity_measured`] with the same 0.0 for a frame that is not measured (see [`Self::mean_fwhm_px`]).
-    pub fn mean_eccentricity(&self) -> f64 {
-        self.mean_eccentricity_measured().unwrap_or(0.0)
+    /// Whether the frame is measured: it has planes and its star list gave a FWHM on every one (equal on every channel
+    /// of one list). A frame under [`sm::MIN_VOTERS`] voters is not; its figures are absent, never 0. A measured frame
+    /// may still lack the eccentricity (too few shape voters).
+    pub fn is_measured(&self) -> bool {
+        !self.channels.is_empty() && self.channels.iter().all(|c| c.fwhm_px.is_some())
     }
     /// Mean over planes of `ChannelMeasurement::median` — the frame's sky
     /// background level, native `[0, 1]` units. This is the `sky[i]`
@@ -719,6 +722,8 @@ fn channel_of(
         whole: m.whole,
         m_star: noise.m_star / s,
         n_star: noise.n_star / s,
+        list_noise: m.noise.sigma / s,
+        list_m_star: m.noise.m_star / s,
         noise: sigma,
         noise_source: noise.source,
         median: sky.median,
@@ -1290,9 +1295,10 @@ mod tests {
         let ch = &got[0].measurement.channel;
         assert!(ch.stars_fitted >= 4.0, "the stars are fitted: {}", ch.stars_fitted);
         assert_eq!((ch.fwhm_px, ch.eccentricity, ch.beta), (None, None, None));
-        // The frame mean twins keep today's 0.0 (Task 13 / 15 end it); the measured twins say it is not measured.
+        // The frame says it is not measured: the figures are absent, never a 0.0.
         let fm = FrameMeasurement { width: 480, height: 320, channels: vec![ch.clone()], duration_ms: 0 };
         assert_eq!((fm.mean_fwhm_px_measured(), fm.mean_eccentricity_measured()), (None, None));
+        assert!(!fm.is_measured());
     }
 
     /// A plane as the group fold sees it: `fwhm` Some = measured (10 or more voters), `c` its own aperture correction.
@@ -1665,7 +1671,7 @@ mod tests {
     }
 
     /// The bytes of [`a_plain_channel_writes_none_of_the_optional_keys`]'s channel on the 11a wire.
-    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0}";
+    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"listNoise\":0.0,\"listMStar\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0}";
 
     /// Plan D D1w: the frame-common fields ride `stacking_run_frames.metrics_json` under camelCase names and a payload
     /// written before them decodes with all three `None`.
@@ -1913,8 +1919,8 @@ mod tests {
         assert_eq!(cr.stars_fitted.to_bits(), cg.stars_fitted.to_bits());
         assert_eq!(cb.psf_signal_weight.to_bits(), cr.psf_signal_weight.to_bits());
         assert_eq!(cb.fwhm_px.map(f64::to_bits), cg.fwhm_px.map(f64::to_bits));
-        assert!(m.mean_fwhm_px() > 3.0 && m.min_stars() >= 120, "{} {}", m.mean_fwhm_px(), m.min_stars());
-        assert!(m.mean_eccentricity() < 0.15 && m.mean_psf_signal_weight() > 0.0);
+        assert!(m.mean_fwhm_px_measured().unwrap() > 3.0 && m.min_stars() >= 120, "{:?} {}", m.mean_fwhm_px_measured(), m.min_stars());
+        assert!(m.mean_eccentricity_measured().unwrap() < 0.15 && m.mean_psf_signal_weight() > 0.0);
         assert!(matches!(
             measure_frame(&path, &opts, None, &AtomicBool::new(true)),
             Err(IntegrationError::Cancelled)

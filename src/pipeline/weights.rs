@@ -28,6 +28,7 @@ use crate::pipeline::{finish, frame_stem, same_frame, source_facts, warn_user, C
 use crate::stacking::common_set;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
+use crate::stacking::measure::ChannelMeasurement;
 use crate::stacking::psf_signal::{self, StarFit};
 use crate::stacking::run_helpers::map_scale;
 use crate::stacking::weights::{compute_weights, defers_weight_gate, weight_gate, FrameWeight, WeightInput};
@@ -52,17 +53,16 @@ pub fn subset_measure(measure: &MeasureReport, frames: &[PathBuf]) -> Result<Mea
     Ok(out)
 }
 
-/// Why one plane keeps its Measure-time weight inputs (ruling PD-6). Nothing here is per frame.
+/// Why a group keeps its Measure-time weight inputs (ruling PD-6). Nothing here is per frame, and nothing per plane: the
+/// group has one set (spec 5.4).
 #[derive(Debug, Clone, PartialEq)]
 enum Fallback {
     /// Fewer than `COMMON_MIN_STARS` stars are common to the members.
     TooFewStars(usize),
-    /// This member has no readable `.athf` for the plane (or no such plane or map).
+    /// This member has no readable `.athf` (or no measurement).
     MissingFits(usize),
-    /// No member at or above the median star count has a usable FWHM, so there is no anchor.
+    /// No member at or above the median star count has a FWHM, so there is no anchor.
     NoAnchor,
-    /// The set is big enough, but the anchor's aperture sums over it add to zero or less (PD-30).
-    AnchorFluxNotPositive(usize),
     /// The match table did not fit the candidates: a wiring bug of this module, never a property of the sky.
     MalformedTable,
 }
@@ -74,7 +74,6 @@ impl Fallback {
             Fallback::TooFewStars(_) => "under 20 common stars",
             Fallback::MissingFits(_) => "member without a readable .athf",
             Fallback::NoAnchor => "no anchor",
-            Fallback::AnchorFluxNotPositive(_) => "anchor flux not positive",
             Fallback::MalformedTable => "match table malformed",
         }
     }
@@ -82,14 +81,14 @@ impl Fallback {
     /// The set size when one was counted, else 0.
     fn common_stars(&self) -> usize {
         match self {
-            Fallback::TooFewStars(n) | Fallback::AnchorFluxNotPositive(n) => *n,
+            Fallback::TooFewStars(n) => *n,
             _ => 0,
         }
     }
 }
 
-/// One plane after the match: the set and every member's flux over it, or why there is none.
-enum PlaneOutcome {
+/// The group's set after the match: the set and every member's flux over it, or why there is none.
+enum FrameOutcome {
     Measured {
         positions: Vec<(f64, f64)>,
         per_member: Vec<common_set::CommonFlux>,
@@ -99,85 +98,85 @@ enum PlaneOutcome {
     Fallback(Fallback),
 }
 
-/// A member's readable `.athf` for `plane`; `None` when it is missing or unreadable (an unreadable one is logged).
-fn read_member_fits(fits_root: &Path, file: &Path, plane: usize) -> Option<Vec<StarFit>> {
-    let path = athf_in(fits_root, frame_stem(file), plane);
+/// A member's readable `.athf` fits: the frame's one list, read from plane 0 (every plane's file holds the same list);
+/// `None` when it is missing or unreadable (an unreadable one is logged).
+fn read_member_fits(fits_root: &Path, file: &Path) -> Option<Vec<StarFit>> {
+    let path = athf_in(fits_root, frame_stem(file), 0);
     match read_fits(&path) {
         Ok(artifact) => Some(artifact.fits),
         Err(e) => {
-            tracing::warn!(path = %path.display(), plane, error = %e, "weights: fits artifact unreadable");
+            tracing::warn!(path = %path.display(), error = %e, "weights: fits artifact unreadable");
             None
         }
     }
 }
 
-/// The common set of one plane and every member's flux over it: the anchor's candidates, then each member's match
-/// through its own stored map, one member's fits resident at a time (`plane_outcome` of Athenaeum's reweigh, reading
-/// the `.athf` files of `fits_root`, the folder of the measurement report in use).
-#[allow(clippy::too_many_arguments)]
-fn plane_outcome(
+/// The frame's list as the common set reads it: its stored figures and `.athf` fits. A frame that is not measured has no
+/// FWHM and so no `MemberFrame`: `None`.
+fn member_frame<'a>(ch: &ChannelMeasurement, fits: &'a [StarFit], map: &'a PixelMap) -> Option<common_set::MemberFrame<'a>> {
+    Some(common_set::MemberFrame {
+        fits,
+        map,
+        fwhm_px: ch.fwhm_px?,
+        noise: ch.list_noise,
+        c_stand_in: ch.aperture_correction_group.unwrap_or(1.0),
+        whole: ch.whole,
+    })
+}
+
+/// The common set of the group and every member's flux over it: the anchor's candidates, then each member's match
+/// through its own stored map, one member's fits resident at a time (`frame_outcome` of Athenaeum's reweigh, reading the
+/// `.athf` files of `fits_root`, the folder of the measurement report in use). One set per FRAME: an OSC frame's three
+/// channels share its one list, so the group has one set. A member that is not measured (no FWHM: only outside the PSF
+/// family, which leaves such a frame out) has no list to match and matches nothing.
+fn frame_outcome(
     ctx: &Ctx<'_>,
     fits_root: &Path,
     frames: &[MeasureFrame],
     members: &[usize],
     maps: &[&PixelMap],
-    plane: usize,
-    planes: usize,
     anchor: usize,
-) -> Result<PlaneOutcome> {
-    let plane_of = |k: usize| frames[members[k]].measurement.as_ref()?.channels.get(plane);
-    let missing = |k: usize| PlaneOutcome::Fallback(Fallback::MissingFits(members[k]));
+) -> Result<FrameOutcome> {
+    let channel_of = |k: usize| frames[members[k]].measurement.as_ref()?.channels.first();
+    let missing = |k: usize| FrameOutcome::Fallback(Fallback::MissingFits(members[k]));
+    // When any member binds (its list is not whole), the candidates and the warning share use the anchor's block.
+    let group_binds = (0..members.len()).any(|k| channel_of(k).is_some_and(|ch| !ch.whole));
 
     let cands = {
-        let Some(ch) = plane_of(anchor) else {
+        let Some(ch) = channel_of(anchor) else {
             return Ok(missing(anchor));
         };
-        let Some(fits) = read_member_fits(fits_root, &frames[members[anchor]].file, plane) else {
+        let Some(fits) = read_member_fits(fits_root, &frames[members[anchor]].file) else {
             return Ok(missing(anchor));
         };
-        common_set::candidates(&common_set::MemberPlane {
-            fits: &fits,
-            map: maps[anchor],
-            // Task 13: a frame whose list gave no FWHM (`None`) reads 0.0 here, the common set's width of a star it did
-            // not measure; Task 13 makes the set say what an unmeasured member does.
-            fwhm_px: ch.fwhm_px.unwrap_or(0.0),
-            noise: ch.noise,
-            c_stand_in: ch.aperture_correction_group.unwrap_or(1.0),
-            planes,
-        })
+        let Some(frame) = member_frame(ch, &fits, maps[anchor]) else {
+            return Ok(FrameOutcome::Fallback(Fallback::NoAnchor));
+        };
+        common_set::candidates(&frame, group_binds)
     };
     let mut usable = Vec::with_capacity(members.len());
     for k in 0..members.len() {
-        // Between members: a group's planes x members `.athf` reads are the longest stretch of the reweigh.
+        // Between members: the group's members' `.athf` reads are the longest stretch of the reweigh.
         ctx.check_cancelled()?;
-        let Some(ch) = plane_of(k) else {
+        let Some(ch) = channel_of(k) else {
             return Ok(missing(k));
         };
-        let Some(fits) = read_member_fits(fits_root, &frames[members[k]].file, plane) else {
+        let Some(fits) = read_member_fits(fits_root, &frames[members[k]].file) else {
             return Ok(missing(k));
         };
-        usable.push(common_set::match_member(
-            &cands,
-            &common_set::MemberPlane {
-                fits: &fits,
-                map: maps[k],
-                // Task 13: an unmeasured FWHM (`None`) reads 0.0 here, as for the anchor above.
-                fwhm_px: ch.fwhm_px.unwrap_or(0.0),
-                noise: ch.noise,
-                c_stand_in: ch.aperture_correction_group.unwrap_or(1.0),
-                planes,
-            },
-        ));
+        usable.push(match member_frame(ch, &fits, maps[k]) {
+            Some(frame) => common_set::match_member(&cands, &frame),
+            None => vec![None; cands.len()],
+        });
     }
-    Ok(match common_set::common_flux(&cands, &usable, anchor, planes) {
+    Ok(match common_set::common_flux(&cands, &usable, anchor) {
         common_set::CommonOutcome::Measured { positions, per_member } => {
-            PlaneOutcome::Measured { positions, per_member, candidates: cands.len() }
+            FrameOutcome::Measured { positions, per_member, candidates: cands.len() }
         }
-        common_set::CommonOutcome::TooFewStars { stars } => PlaneOutcome::Fallback(Fallback::TooFewStars(stars)),
-        common_set::CommonOutcome::NoAnchorFlux { stars } => PlaneOutcome::Fallback(Fallback::AnchorFluxNotPositive(stars)),
+        common_set::CommonOutcome::TooFewStars { stars } => FrameOutcome::Fallback(Fallback::TooFewStars(stars)),
         common_set::CommonOutcome::MalformedTable => {
-            tracing::error!(plane, candidates = cands.len(), members = usable.len(), "weights: common-set match table malformed");
-            PlaneOutcome::Fallback(Fallback::MalformedTable)
+            tracing::error!(candidates = cands.len(), members = usable.len(), "weights: common-set match table malformed");
+            FrameOutcome::Fallback(Fallback::MalformedTable)
         }
     })
 }
@@ -315,21 +314,23 @@ fn reweigh(
     let psf_family = defers_weight_gate(cfg.measurement.weight_mode);
     let fits_root = finished.fits_root(ctx.work_dir);
 
-    // Phase 1, on shared borrows: the anchor and each plane's outcome.
+    // Phase 1, on shared borrows: the anchor and the group's one outcome (one set per frame, spec 5.4).
     let maps: Vec<&PixelMap> = members
         .iter()
         .map(|&i| rows.get(&finished.frames[i].file).and_then(|t| t.map.as_ref()).expect("a member has a transform"))
         .collect();
-    let (anchor, outcomes) = {
+    let (anchor, outcome, nch) = {
         let frames = finished.frames.as_slice();
         let meas = |k: usize| frames[members[k]].measurement.as_ref().expect("a member is measured");
         let n = members.len();
         let nch = (0..n).map(|k| meas(k).channels.len()).max().unwrap_or(0);
-        let mean_fwhm: Vec<f64> = (0..n).map(|k| meas(k).mean_fwhm_px()).collect();
-        let unsaturated: Vec<usize> = (0..n).map(|k| meas(k).channels.iter().map(|c| c.stars_unsaturated.round() as usize).sum()).collect();
+        // The frame figures: a frame's star list is one, equal on every channel, so channel 0 speaks for the frame. The
+        // weighted count is the list's Horvitz-Thompson sum; a frame that is not measured has no FWHM and is never the anchor.
+        let fwhm: Vec<Option<f64>> = (0..n).map(|k| meas(k).mean_fwhm_px_measured()).collect();
+        let unsaturated: Vec<f64> = (0..n).map(|k| meas(k).channels.first().map_or(0.0, |c| c.stars_unsaturated)).collect();
         // The frame's place in the pipeline's order stands for the catalog id the tie breaks on.
         let frame_ids: Vec<i64> = members.iter().map(|&i| i as i64).collect();
-        let anchor = common_set::pick_anchor(&mean_fwhm, &unsaturated, &frame_ids);
+        let anchor = common_set::pick_anchor(&fwhm, &unsaturated, &frame_ids);
 
         // The match radius is built from frame-pixel FWHMs and applied in group pixels: a map whose scale is not 1 is
         // not corrected for, only logged.
@@ -340,83 +341,78 @@ fn reweigh(
             }
         }
 
-        let mut outcomes = Vec::with_capacity(nch);
-        for plane in 0..nch {
-            outcomes.push(match anchor {
-                None => PlaneOutcome::Fallback(Fallback::NoAnchor),
-                Some(a) => plane_outcome(ctx, &fits_root, frames, members, &maps, plane, nch, a)?,
-            });
-        }
-        (anchor, outcomes)
+        let outcome = match anchor {
+            None => FrameOutcome::Fallback(Fallback::NoAnchor),
+            Some(a) => frame_outcome(ctx, &fits_root, frames, members, &maps, a)?,
+        };
+        (anchor, outcome, nch)
     };
     let anchor_file = anchor.map(|a| finished.frames[members[a]].file.clone());
 
-    // Phase 2: record each plane's outcome.
-    let any_measured = outcomes.iter().any(|o| matches!(o, PlaneOutcome::Measured { .. }));
-    let nch = outcomes.len();
-    let mut paired_by_plane: Vec<Option<Vec<usize>>> = vec![None; nch];
-    let mut sets: Vec<Option<Vec<(f64, f64)>>> = Vec::with_capacity(nch);
-    for (plane, outcome) in outcomes.into_iter().enumerate() {
-        match outcome {
-            PlaneOutcome::Measured { positions, per_member, candidates } => {
-                let stars = positions.len();
-                if psf_family {
-                    for (&i, cf) in members.iter().zip(&per_member) {
-                        let Some(ch) = finished.frames[i].measurement.as_mut().and_then(|m| m.channels.get_mut(plane)) else {
-                            continue;
-                        };
+    // Phase 2: record the outcome. Every channel of a frame carries the frame's one set and its one PSF-family weight;
+    // the group's `common_stars` record keeps one entry per plane for the consumers that index it by plane.
+    let any_measured = matches!(outcome, FrameOutcome::Measured { .. });
+    let mut paired: Option<Vec<usize>> = None;
+    let set: Option<Vec<(f64, f64)>> = match outcome {
+        FrameOutcome::Measured { positions, per_member, candidates } => {
+            let stars = positions.len();
+            if psf_family {
+                for (&i, cf) in members.iter().zip(&per_member) {
+                    let Some(m) = finished.frames[i].measurement.as_mut() else { continue };
+                    // The weight is read once per frame, on the list's own noise (the green sites' for an OSC frame), and
+                    // written to every channel (spec 5.4). All native units: the estimators are scale-invariant.
+                    let (noise, m_star) = m.channels.first().map_or((0.0, 0.0), |c| (c.list_noise, c.list_m_star));
+                    let (weight, snr) = (psf_signal::psf_signal_weight(cf.tflux, cf.tmean_flux, noise, m_star), psf_signal::psf_snr(cf.tflux, noise));
+                    for ch in &mut m.channels {
                         ch.common_tflux = Some(cf.tflux);
                         ch.common_tmean_flux = Some(cf.tmean_flux);
                         ch.common_stars = Some(stars);
-                        // All native units: the scale-invariant estimators read the channel's own noise and M*.
-                        ch.psf_signal_weight = psf_signal::psf_signal_weight(cf.tflux, cf.tmean_flux, ch.noise, ch.m_star);
-                        ch.psf_snr = psf_signal::psf_snr(cf.tflux, ch.noise);
+                        ch.psf_signal_weight = weight;
+                        ch.psf_snr = snr;
                     }
                 }
-                paired_by_plane[plane] = Some(per_member.iter().map(|cf| cf.paired).collect());
-                tracing::info!(
-                    plane,
-                    anchor = anchor_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            }
+            paired = Some(per_member.iter().map(|cf| cf.paired).collect());
+            tracing::info!(
+                anchor = anchor_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                common_stars = stars,
+                candidates,
+                count = members.len(),
+                "weights: frame-common star set"
+            );
+            // PD-39: candidates enter group coordinates through the anchor's one registration map, so an error of that
+            // map larger than the match radius takes a star out of every member at once.
+            if common_set::set_is_small_against_candidates(stars, candidates) {
+                tracing::warn!(
                     common_stars = stars,
                     candidates,
-                    count = members.len(),
-                    "weights: frame-common star set"
+                    "weights: common set far under the anchor's candidates; the anchor's registration map may be wrong"
                 );
-                // PD-39: candidates enter group coordinates through the anchor's one registration map, so an error of
-                // that map larger than the match radius takes a star out of every member at once.
-                if common_set::set_is_small_against_candidates(stars, candidates) {
-                    tracing::warn!(
-                        plane,
-                        common_stars = stars,
-                        candidates,
-                        "weights: common set far under the anchor's candidates; the anchor's registration map may be wrong"
-                    );
-                }
-                sets.push(Some(positions));
             }
-            PlaneOutcome::Fallback(f) => {
-                tracing::warn!(
-                    plane,
-                    common_stars = f.common_stars(),
-                    fallback = "measure_time",
-                    reason = f.reason(),
-                    "weights: no frame-common star set"
-                );
-                // Outside the PSF family the plane has no weights to keep (they are Measure's either way): what it
-                // loses is the SNR gain.
-                let consequence = if psf_family { "its weights keep the Measure-time values" } else { "its SNR gain is not measured" };
-                let named = match &f {
-                    Fallback::MissingFits(i) => format!(" ({}; {})", f.reason(), finished.frames[*i].file.display()),
-                    _ => format!(" ({})", f.reason()),
-                };
-                warn_user(ctx, &format!("no frame-common star set on plane {plane}{named}; {consequence}"));
-                sets.push(None);
-            }
+            Some(positions)
         }
-    }
-    // The record stays whenever this phase ran: a group whose every plane fell back reaches integrate as
-    // `Some([None, ...])`, a fallback that warns, so an empty list means "never reweighed" and nothing else.
-    report.common_stars = sets;
+        FrameOutcome::Fallback(f) => {
+            tracing::warn!(
+                common_stars = f.common_stars(),
+                fallback = "measure_time",
+                reason = f.reason(),
+                "weights: no frame-common star set"
+            );
+            // Outside the PSF family the group has no weights to keep (they are Measure's either way): what it loses is
+            // the SNR gain.
+            let consequence = if psf_family { "its weights keep the Measure-time values" } else { "its SNR gain is not measured" };
+            let named = match &f {
+                Fallback::MissingFits(i) => format!(" ({}; {})", f.reason(), finished.frames[*i].file.display()),
+                _ => format!(" ({})", f.reason()),
+            };
+            warn_user(ctx, &format!("no frame-common star set{named}; {consequence}"));
+            None
+        }
+    };
+    // The record stays whenever this phase ran: a group whose set fell back reaches integrate as `Some([None, ...])`, a
+    // fallback that warns, so an empty list means "never reweighed" and nothing else.
+    report.common_stars = vec![set; nch];
+    let paired_by_plane: Vec<Option<Vec<usize>>> = vec![paired; nch];
     if !psf_family {
         // PD-19 b: Measure's weights and its floor stand as they are (PD-5).
         return Ok(());
