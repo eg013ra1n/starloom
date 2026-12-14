@@ -1123,7 +1123,7 @@ fn measure_writes_one_csv_row_per_frame_and_channel_with_the_fixed_columns() {
     for f in &frames {
         assert!(athf_path(&work, f, 0).is_file());
     }
-    assert!(athf_path(&work, frames.last().unwrap(), 2).is_file());
+    assert!(!athf_path(&work, frames.last().unwrap(), 2).exists(), "only the frame's one list (.p0) is written");
     let manifest = Manifest::load(&work).unwrap();
     let entry = manifest.entry(Stage::Measure).unwrap();
     assert_eq!(entry.inputs.len(), 4);
@@ -2307,7 +2307,6 @@ fn normalize_writes_one_athln_per_frame_that_reads_back() {
         assert_eq!(row.scale_source.as_deref(), Some("seeds"));
     }
     assert_eq!(report.scale_px.is_some(), true);
-    assert_eq!(report.k.len(), 1);
     // The report reads back, and the stage left its entry with every product present.
     let back = NormalizeReport::read(&dir.join("normalize.json")).unwrap();
     assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&report).unwrap());
@@ -2369,11 +2368,6 @@ fn normalize_records_the_ln_members_the_weights_picked() {
     // Equal skies, so the sky penalty ranks by weight alone.
     assert_eq!(report.reference_members, [frames[4].clone(), frames[2].clone(), frames[5].clone()]);
     assert_eq!(report.anchor.as_ref(), Some(&frames[4]));
-    // The calibration sample is the registration reference first, then one frame per weight bin.
-    assert_eq!(report.calibration_frames.len(), 6);
-    assert_eq!(report.calibration_frames[0], frames[0]);
-    assert_eq!(report.k.len(), 1);
-    assert!(report.k[0] > 0.9 && report.k[0] < 1.1, "{:?}", report.k);
 
     // Another weight order gives other members: the stage reads the weights it is run with (P2-R21).
     let mut flipped = c.clone();

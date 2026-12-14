@@ -92,7 +92,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x15dfd60956642ce3 },
     Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
+    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 6), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x5481d4324684baf9 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
     Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 4)], checksum: 0xeb9895c1d88f9741 },
@@ -484,7 +484,10 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let ln_measure = MeasureOptions::for_test(200);
     let ln_sidecar = d.join("ln_member.athln");
     pool.install(|| {
-        let for_detection = LnReferenceForDetection::build(&ln_reference, 200, Some(pool), None);
+        // The member's own star list: the one measure path on the member's plane (the frame's `.p0` list).
+        let (_, member_fits) = measure_frame_full(&ln_path, None, &ln_measure, Some(pool), &cancel, None)
+            .expect("the LN fixture member measures");
+        let for_detection = LnReferenceForDetection::build(&ln_reference, &ln_measure, Some(pool), None);
         let ref_models: Vec<BackgroundModel> = ln_reference
             .planes
             .iter()
@@ -516,14 +519,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
             &for_detection,
             &ref_models,
             &frame,
-            LnScaleSeeds::ForcedDetection,
+            LnScaleSeeds::Measured(std::slice::from_ref(&member_fits)),
             &ln_cfg,
             ln_cfg.scale,
             &ln_measure,
             cfg.interpolation,
             cfg.clamping_threshold,
             &ln_sidecar,
-            None,
             Some(pool),
             &cancel,
         )

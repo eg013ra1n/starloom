@@ -23,10 +23,11 @@ use crate::stacking::config::AlgorithmConfig;
 pub const NORMALIZE_FILE: &str = "normalize.json";
 /// The `format` tag.
 pub const NORMALIZE_FORMAT: &str = "starloom-normalize";
-/// The version. Another version is refused, except the one before it ([`NORMALIZE_REPORT_OLDEST`]): version 2 dropped
+/// The version. Another version is refused, except the ones before it ([`NORMALIZE_REPORT_OLDEST`]): version 2 dropped
 /// `referenceBeta` (the one yardstick fits the reference at the native plane, no β), and a version 1 report decodes
-/// without it.
-pub const NORMALIZE_REPORT_VERSION: u32 = 2;
+/// without it; version 3 dropped `calibrationFrames` and `k` (the seeds calibration is gone with the detection path it
+/// compared against), and an older report decodes with them ignored.
+pub const NORMALIZE_REPORT_VERSION: u32 = 3;
 /// The oldest version [`NormalizeReport::read`] still reads.
 pub const NORMALIZE_REPORT_OLDEST: u32 = 1;
 
@@ -113,10 +114,6 @@ pub struct NormalizeReport {
     /// The frames the LN reference was integrated from, in the order the stage ranked them (`referenceFrames` of the
     /// best, sky-penalized).
     pub reference_members: Vec<PathBuf>,
-    /// The frames the seeds calibration was measured over, the registration reference first.
-    pub calibration_frames: Vec<PathBuf>,
-    /// The seeds calibration's factor per plane (1 for a plane that was not calibrated); empty when none was measured.
-    pub k: Vec<f64>,
     /// The LN scale the grids were made at, in pixels.
     pub scale_px: Option<u32>,
     /// The LN reference (`<work>/ln/reference.fits`).
@@ -142,8 +139,6 @@ impl NormalizeReport {
             anchor: None,
             anchor_after_exclusions: None,
             reference_members: Vec::new(),
-            calibration_frames: Vec::new(),
-            k: Vec::new(),
             scale_px: None,
             reference: None,
             reference_saturation: None,
@@ -176,20 +171,29 @@ mod tests {
         )
     }
 
-    /// Task 11x A5: the report is version 2 (it lost `referenceBeta`); a version 1 report still decodes, another does not.
+    /// Task 11x A5 and Task 14: the report is version 3 (version 2 lost `referenceBeta`, version 3 lost `calibrationFrames` and
+    /// `k`); a version 1 or 2 report still decodes, another does not.
     #[test]
-    fn version_two_reads_a_version_one_report_and_refuses_the_rest() {
-        assert_eq!(NORMALIZE_REPORT_VERSION, 2);
+    fn version_three_reads_older_reports_and_refuses_the_rest() {
+        assert_eq!(NORMALIZE_REPORT_VERSION, 3);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("normalize.json");
         report().write(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"version\": 2"), "{text}");
+        assert!(text.contains("\"version\": 3"), "{text}");
+        assert!(!text.contains("calibrationFrames") && !text.contains("\"k\""), "{text}");
         assert_eq!(NormalizeReport::read(&path).unwrap(), report());
-        let old = text.replace("\"version\": 2", "\"version\": 1").replace("\"scalePx\"", "\"referenceBeta\": 4.0,\n  \"scalePx\"");
-        std::fs::write(&path, &old).unwrap();
+        let v2 = text
+            .replace("\"version\": 3", "\"version\": 2")
+            .replace("\"scalePx\"", "\"calibrationFrames\": [],\n  \"k\": [1.0],\n  \"scalePx\"");
+        std::fs::write(&path, &v2).unwrap();
+        assert_eq!(NormalizeReport::read(&path).unwrap().version, 2, "a version 2 report decodes and keeps its version");
+        let v1 = text
+            .replace("\"version\": 3", "\"version\": 1")
+            .replace("\"scalePx\"", "\"referenceBeta\": 4.0,\n  \"calibrationFrames\": [],\n  \"k\": [],\n  \"scalePx\"");
+        std::fs::write(&path, &v1).unwrap();
         assert_eq!(NormalizeReport::read(&path).unwrap().version, 1, "an old report decodes and keeps its version");
-        std::fs::write(&path, text.replace("\"version\": 2", "\"version\": 3")).unwrap();
+        std::fs::write(&path, text.replace("\"version\": 3", "\"version\": 4")).unwrap();
         assert!(NormalizeReport::read(&path).is_err());
     }
 }

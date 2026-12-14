@@ -66,6 +66,12 @@ pub struct SelectionSide<'a> {
     /// the reference side only. `None` on every target side and wherever
     /// no map exists (a test, a probe without `--ref-saturation`).
     pub frames_saturation: Option<&'a SaturationMask>,
+    /// The working-per-native factor of this side's fits: the one fit returns its intensities (`background`,
+    /// `peak5`, `signal`, ...) in working units, `plane`, `noise` and the saturation test are native. LN's fits
+    /// are `Domain::Calibrated`, so production sets [`crate::stacking::measure::ADU_SCALE`]; a side whose fits are
+    /// already native sets 1.0. The peak signal-to-noise cut divides `peak5 - background` by it, so the
+    /// comparison with the native noise is made in one unit system, here.
+    pub fit_scale: f64,
 }
 
 /// Which rule produced the candidate list: stars that pass the peak signal-to-noise cut, or the
@@ -172,7 +178,8 @@ fn snr_passes(side: &SelectionSide<'_>, f: &StarFit, sel: &LnStarSelection) -> b
     if sel.min_peak_snr == f64::NEG_INFINITY {
         return true; // OFF means off, even for a fit with no peak
     }
-    let signal = f.peak5 - f.background;
+    // Fit intensities are in working units, the side's noise is native: one unit system, at this one place.
+    let signal = (f.peak5 - f.background) / side.fit_scale;
     let sigma = side.noise.sigma_local(f.x, f.y);
     if !(sigma.is_finite() && sigma > 0.0) {
         return signal > 0.0;
@@ -327,6 +334,7 @@ mod tests {
             height: H,
             noise,
             frames_saturation: None,
+            fit_scale: 1.0,
         }
     }
 
@@ -409,6 +417,7 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&mask),
+                fit_scale: 1.0,
                 ..side(&integrated, &ref_noise)
             },
             &side(&target, &tgt_noise),
@@ -439,6 +448,7 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&full),
+                fit_scale: 1.0,
                 ..side(&plane, &noise)
             },
             &side(&plane, &noise),
@@ -454,6 +464,7 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&full),
+                fit_scale: 1.0,
                 ..side(&plane, &noise)
             },
             &side(&plane, &noise),
@@ -531,6 +542,48 @@ mod tests {
         )
         .unwrap();
         assert!(!c.ranked.contains(&(3, 3)));
+    }
+
+    /// Ruling Z2: the one fit's intensities are in working units (native x `fit_scale`) and the noise is native; the
+    /// cut divides the factor out. The same SNR-30 and SNR-50 stars as above, written in working units on a side with
+    /// `fit_scale` 65 535, are cut and kept alike; with the factor left at 1.0 every star would pass (the unit mix).
+    #[test]
+    fn peak_snr_compares_working_unit_fits_with_native_noise_in_one_unit_system() {
+        const S: f64 = 65_535.0;
+        let noise = TileNoise::uniform(0.001, 1.0);
+        let plane = flat();
+        let working = |native: f64| native * S;
+        let scaled_side = |fit_scale: f64| SelectionSide {
+            fit_scale,
+            ..side(&plane, &noise)
+        };
+        let run = |fit_scale: f64, target_excess: f64| {
+            let mut rf = clean(26);
+            let mut tf = clean(26);
+            for f in rf.iter_mut().chain(tf.iter_mut()) {
+                f.background = working(0.1);
+                f.peak5 = working(0.3);
+            }
+            tf[25].peak5 = working(0.1 + target_excess);
+            rank_candidates(
+                &diagonal(26),
+                &rf,
+                &tf,
+                &scaled_side(fit_scale),
+                &scaled_side(fit_scale),
+                &LnStarSelection::default(),
+            )
+            .unwrap()
+        };
+        let cut = run(S, 0.03); // native SNR 30 < 40
+        assert_eq!(cut.rule, SelectionRule::Snr);
+        assert!(!cut.ranked.contains(&(25, 25)));
+        assert_eq!(cut.ranked.len(), 25);
+        let kept = run(S, 0.05); // native SNR 50
+        assert!(kept.ranked.contains(&(25, 25)));
+        assert_eq!(kept.ranked.len(), 26);
+        // Mixed units: the faint star passes on a wrong factor.
+        assert!(run(1.0, 0.03).ranked.contains(&(25, 25)));
     }
 
     #[test]

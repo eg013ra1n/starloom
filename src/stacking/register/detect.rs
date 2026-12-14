@@ -1,11 +1,5 @@
 //! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the saturation /
-//! eccentricity / SNR cuts and the brightest-`maxStars` truncation. Registration runs no detection of its own;
-//! [`detect_stars`] is what is left of the old detector, kept for local normalization's detection fallback until
-//! that goes (the one-yardstick port).
-
-use std::sync::Arc;
-
-use astroimage::ImageAnalyzer;
+//! eccentricity / SNR cuts and the brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
 
 use super::DetectionConfig;
 use crate::stacking::measure::ADU_SCALE;
@@ -14,11 +8,6 @@ use crate::stacking::psf_signal::StarFit;
 /// Absolute saturation level in native `[0, 1]` units: a star whose
 /// `peak + background` reaches it has a flat top and no usable centroid.
 pub const SATURATION: f32 = 0.95;
-
-/// Calibrated frames are in [0, 1]; a plane whose finite maximum exceeds
-/// this was never scaled down (a float32 source keeps ADU) and every star
-/// would fail the saturation cut after the `ADU_SCALE` multiply.
-pub const NATIVE_UNITS_MAX: f32 = 1.5;
 
 /// One registration star: a point source of the frame's star list (a fit's centre, flux and widths).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,84 +25,8 @@ pub struct Star {
     pub sigma: Option<(f64, f64)>,
 }
 
-/// Detect stars on one plane in native units. Registration no longer calls this (it reads the frame's star list,
-/// [`stars_from_fits`]); local normalization's detection fallback still does, and goes with it. The
-/// detector runs on an ADU-scaled copy (its thresholds are tuned for 16-bit
-/// data); results come back in pixel coordinates and native flux.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-pub(crate) fn detect_stars(
-    lum: &[f32],
-    w: usize,
-    h: usize,
-    cfg: &DetectionConfig,
-    max_stars: usize,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Vec<Star> {
-    if w < 8 || h < 8 || lum.len() < w * h {
-        return Vec::new();
-    }
-    // Fused (perf tier A Task 3): the max-fold and the ADU scale used to be
-    // two separate passes over `lum`. `max` accumulates as a side effect of
-    // the SAME map that builds `scaled` — same starting value (0.0), same
-    // `f32::max` reduction, same finite-only filter (a non-finite `v` skips
-    // the fold update but still gets scaled into `scaled`, exactly as the
-    // two-pass version scaled every element regardless of the fold's own
-    // filter) — so `max` is bit-identical to the old
-    // `lum.iter().copied().filter(f32::is_finite).fold(0.0, f32::max)`, and
-    // `scaled` is bit-identical to the old `lum.iter().map(|v| v *
-    // ADU_SCALE).collect()`. `lum` is now the ONLY buffer this function
-    // reads and `scaled` the only one it allocates.
-    let mut max = 0.0f32;
-    let scaled: Vec<f32> = lum
-        .iter()
-        .map(|&v| {
-            if v.is_finite() {
-                max = f32::max(max, v);
-            }
-            v * ADU_SCALE
-        })
-        .collect();
-    if max > NATIVE_UNITS_MAX {
-        tracing::warn!(
-            max,
-            "plane exceeds native units; the saturation cut will drop every star"
-        );
-    }
-    let mut analyzer = ImageAnalyzer::new()
-        .with_max_stars((max_stars + max_stars / 4).max(8))
-        .with_centroid_refine(true);
-    if let Some(p) = pool {
-        analyzer = analyzer.with_thread_pool(Arc::clone(p));
-    }
-    let result = match analyzer.detect_fast_data(&scaled, w, h, 1) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(error = %e, "star detection failed; no registration stars");
-            return Vec::new();
-        }
-    };
-    let saturation = SATURATION * ADU_SCALE;
-    let mut stars: Vec<Star> = result
-        .stars
-        .iter()
-        .filter(|s| s.peak + result.background < saturation)
-        .filter(|s| s.eccentricity <= cfg.max_eccentricity)
-        .filter(|s| s.snr >= cfg.min_snr)
-        .map(|s| Star {
-            x: s.x as f64,
-            y: s.y as f64,
-            flux: (s.flux / ADU_SCALE) as f64,
-            sigma: (s.sx > 0.0 && s.sy > 0.0).then(|| (s.sx as f64, s.sy as f64)),
-        })
-        .collect();
-    stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));
-    stars.truncate(max_stars);
-    stars
-}
-
 /// This detector's own saturation / eccentricity / SNR cuts (the filter
-/// chain [`detect_stars`] applies above), applied instead to an already
+/// chain of the old detector), applied instead to an already
 /// completed PSF fit (Tier C Task 2, spec §2.2.3) — originally shared by
 /// Task 2 (LN maps Measure's fits through the registration instead of
 /// re-detecting on the warped frame) and the still-pending Task 3
@@ -254,245 +167,6 @@ pub(crate) fn good_fit() -> StarFit {
 mod tests {
     use super::*;
     use crate::star_measure::StarFlags;
-    use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
-
-    fn near(stars: &[Star], x: f64, y: f64, r: f64) -> Option<&Star> {
-        stars
-            .iter()
-            .find(|s| (s.x - x).abs() <= r && (s.y - y).abs() <= r)
-    }
-
-    #[test]
-    fn cuts_saturated_elongated_and_faint_stars_and_keeps_the_brightest() {
-        let (w, h) = (300, 300);
-        // 40 ordinary stars on a grid, plus the three that must be cut.
-        let mut stars: Vec<(f64, f64, f64)> = Vec::new();
-        for j in 0..5 {
-            for i in 0..8 {
-                stars.push((
-                    30.0 + i as f64 * 34.0,
-                    40.0 + j as f64 * 50.0,
-                    0.05 + 0.01 * (i + j) as f64,
-                ));
-            }
-        }
-        stars.push((150.0, 150.0, 0.95)); // saturated: peak + background = 1.0
-        stars.push((60.0, 280.0, 0.003)); // faint: peak ≈ 1.5 σ
-        let mut data = gaussian_field(w, h, &stars, 1.8, 0.05);
-        let streak = moffat_field(
-            w,
-            h,
-            &[MoffatStar {
-                x: 240.0,
-                y: 280.0,
-                amp: 0.3,
-                alpha_x: 8.0,
-                alpha_y: 2.0,
-                theta: 0.3,
-            }],
-            4.0,
-            0.05,
-        );
-        for (d, s) in data.iter_mut().zip(streak) {
-            *d += s - 0.05;
-        }
-        add_noise(&mut data, 0.002, 5);
-        let cfg = DetectionConfig::default();
-        let found = detect_stars(&data, w, h, &cfg, 2000, None);
-        assert!(found.len() >= 36, "found {}", found.len());
-        assert!(
-            near(&found, 30.0, 40.0, 0.3).is_some(),
-            "an ordinary star is missing"
-        );
-        assert!(
-            near(&found, 150.0, 150.0, 3.0).is_none(),
-            "saturated star kept"
-        );
-        assert!(near(&found, 60.0, 280.0, 3.0).is_none(), "faint star kept");
-        assert!(
-            near(&found, 240.0, 280.0, 4.0).is_none(),
-            "elongated star kept"
-        );
-        assert!(
-            found.windows(2).all(|p| p[0].flux >= p[1].flux),
-            "not sorted by flux"
-        );
-        assert!(
-            found.iter().filter(|s| s.sigma.is_some()).count() >= found.len() / 2,
-            "refined σ missing on most stars"
-        );
-        // A smaller cap changes the detector's threshold and therefore every
-        // star's aperture flux by ~1 %, so compare the truncated list by star
-        // identity, not by flux.
-        let top = detect_stars(&data, w, h, &cfg, 10, None);
-        assert_eq!(top.len(), 10);
-        for t in &top {
-            assert!(
-                found[..12]
-                    .iter()
-                    .any(|f| (f.x - t.x).abs() < 0.5 && (f.y - t.y).abs() < 0.5),
-                "top-10 star ({}, {}) is not among the 12 brightest of the full run",
-                t.x,
-                t.y
-            );
-        }
-    }
-
-    #[test]
-    fn empty_and_flat_planes_yield_no_stars() {
-        assert!(detect_stars(&[], 0, 0, &DetectionConfig::default(), 100, None).is_empty());
-        assert!(detect_stars(
-            &vec![0.1f32; 64 * 64],
-            64,
-            64,
-            &DetectionConfig::default(),
-            100,
-            None
-        )
-        .is_empty());
-    }
-
-    /// Perf tier A Task 3: `detect_stars` on one plane must keep returning
-    /// exactly the same `Vec<Star>` after the fused max/ADU-scale pass. The expected values were captured
-    /// from this SAME field/seed run through the pre-refactor implementation
-    /// (Athenaeum commit `df219c49`, `crates/athenaeum-core/src/stacking/register/
-    /// detect.rs`, before this task's own commit). A change to detection, the ADU scale, or the
-    /// max-fold semantics would move these numbers.
-    #[test]
-    fn detect_stars_on_one_plane_matches_the_pre_refactor_fixture() {
-        let (w, h) = (128, 96);
-        let stars = vec![
-            (24.0, 30.0, 0.22),
-            (90.0, 20.0, 0.16),
-            (60.0, 70.0, 0.30),
-            (105.0, 80.0, 0.11),
-            (15.0, 60.0, 0.08),
-        ];
-        let mut data = gaussian_field(w, h, &stars, 1.7, 0.04);
-        add_noise(&mut data, 0.0015, 13);
-        let cfg = DetectionConfig::default();
-        let found = detect_stars(&data, w, h, &cfg, 50, None);
-        let expected = [
-            Star {
-                x: 59.99551773071289,
-                y: 69.99957275390625,
-                flux: 5.074063301086426,
-                sigma: Some((1.530297875404358, 1.5253788232803345)),
-            },
-            Star {
-                x: 23.993528366088867,
-                y: 29.989356994628906,
-                flux: 3.9069221019744873,
-                sigma: Some((1.544712781906128, 1.5313700437545776)),
-            },
-            Star {
-                x: 90.0020523071289,
-                y: 20.00041961669922,
-                flux: 2.679633378982544,
-                sigma: Some((1.528847098350525, 1.5462924242019653)),
-            },
-            Star {
-                x: 105.00074005126953,
-                y: 79.99053192138672,
-                flux: 1.8644146919250488,
-                sigma: Some((1.5202736854553223, 1.523754358291626)),
-            },
-            Star {
-                x: 14.986310958862305,
-                y: 60.00912094116211,
-                flux: 1.3920038938522339,
-                sigma: Some((1.5292351245880127, 1.5237141847610474)),
-            },
-        ];
-        assert_eq!(found.len(), expected.len());
-        for (f, e) in found.iter().zip(expected.iter()) {
-            assert_eq!(f, e, "detection drifted from the pre-refactor fixture");
-        }
-    }
-
-    /// Collect `(level, message)` of every event emitted on THIS thread
-    /// inside `f`. Same scoped-`with_default` + custom-`Layer` pattern
-    /// `api::masters`'s and `logging::config`'s tests use, including the
-    /// interest-cache rebuild (macro callsites cache their verdict per
-    /// process, so a callsite first hit with no subscriber would otherwise
-    /// stay disabled).
-    fn capture_events<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::SubscriberExt;
-
-        #[derive(Clone, Default)]
-        struct Seen(Arc<Mutex<Vec<(String, String)>>>);
-        struct Message(String);
-        impl tracing::field::Visit for Message {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                let mut msg = Message(String::new());
-                event.record(&mut msg);
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((event.metadata().level().to_string(), msg.0));
-            }
-        }
-
-        let seen = Seen::default();
-        let subscriber = tracing_subscriber::registry().with(seen.clone());
-        let out = tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            f()
-        });
-        let events = seen.0.lock().unwrap().clone();
-        (out, events)
-    }
-
-    /// Perf tier A Task 3: the max-fold, now fused into the ADU-scale pass,
-    /// must still fire the exact same warning under the exact same
-    /// condition — a plane whose finite maximum exceeds `NATIVE_UNITS_MAX`.
-    #[test]
-    fn warns_when_a_plane_exceeds_native_units() {
-        let cfg = DetectionConfig::default();
-        let over = vec![2.0f32; 64 * 64];
-        let (_, events) = capture_events(|| detect_stars(&over, 64, 64, &cfg, 10, None));
-        assert!(
-            events.iter().any(|(level, msg)| level == "WARN"
-                && msg == "plane exceeds native units; the saturation cut will drop every star"),
-            "expected the native-units warning, got {events:?}"
-        );
-
-        // At or under the threshold: no warning. NATIVE_UNITS_MAX is 1.5.
-        let under = vec![1.0f32; 64 * 64];
-        let (_, events) = capture_events(|| detect_stars(&under, 64, 64, &cfg, 10, None));
-        assert!(
-            !events
-                .iter()
-                .any(|(_, msg)| msg.contains("plane exceeds native units")),
-            "did not expect the native-units warning, got {events:?}"
-        );
-
-        // A non-finite value must not itself trip the warning — it is
-        // excluded from the max the same way the two-pass version excluded
-        // it via `.filter(|v| v.is_finite())`.
-        let mut with_nan = vec![0.5f32; 64 * 64];
-        with_nan[10] = f32::NAN;
-        with_nan[20] = f32::INFINITY;
-        let (_, events) = capture_events(|| detect_stars(&with_nan, 64, 64, &cfg, 10, None));
-        assert!(
-            !events
-                .iter()
-                .any(|(_, msg)| msg.contains("plane exceeds native units")),
-            "non-finite values must not trip the warning, got {events:?}"
-        );
-    }
 
     #[test]
     fn passes_register_cuts_keeps_a_good_fit() {
@@ -549,7 +223,7 @@ mod tests {
         let s = &stars[0];
         assert_eq!((s.x, s.y), (fit.x, fit.y));
         // Ruling C-18, item 2: native domain (`fit.signal / ADU_SCALE`),
-        // the SAME domain `detect_stars` stores (`s.flux / ADU_SCALE`) —
+        // the SAME domain the old detector stored (`s.flux / ADU_SCALE`) —
         // not the raw ADU-scaled `fit.signal`, which `ln::scale::to_seed`
         // (and any other caller reading `Star.flux` absolutely, not just
         // as a same-list ranking key) would otherwise read ~65535x too

@@ -7,7 +7,7 @@
 //! - `measure.json`: the frames' measurements as the module made them (before the group's aperture-correction fold),
 //!   the weights and the selection ([`MeasureReport`]);
 //! - `measure.csv`: one row per frame and channel with the folded values ([`MEASURE_CSV_COLUMNS`]);
-//! - `fits/<stem>.p<plane>.athf`: the frame's accepted star fits, the file registration and normalization reuse;
+//! - `fits/<stem>.p0.athf`: the frame's accepted star fits (its one list), the file registration, weights and normalization reuse;
 //! - with `stars_csv`, `stars/<stem>.p<plane>.csv`: every [`StarFit`] field of every accepted star.
 //!
 //! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection, computed
@@ -77,8 +77,8 @@ pub fn measure_dir(work_dir: &Path) -> PathBuf {
     work_dir.join(MEASURE_DIR)
 }
 
-/// Where `measure` leaves the star fits of one plane of `frame`: `<work>/measure/fits/<stem>.p<plane>.athf`
-/// ([`read_fits`](crate::stacking::fits_artifact::read_fits) reads it). The file is missing for a frame that was not
+/// Where `measure` leaves the star fits of `frame`: `<work>/measure/fits/<stem>.p0.athf` (only plane 0 is written: the
+/// frame's one list; [`read_fits`](crate::stacking::fits_artifact::read_fits) reads it). The file is missing for a frame that was not
 /// measured, and when its write failed (that run said so).
 pub fn athf_path(work_dir: &Path, frame: &Path, plane: usize) -> PathBuf {
     athf_in(&measure_dir(work_dir), frame_stem(frame), plane)
@@ -375,18 +375,21 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// Writes one measured frame's `.athf` file per plane (and its star CSV when asked) into `dir`. A write that fails
+/// Writes one measured frame's `.p0.athf` star list (and its star CSV per plane when asked) into `dir`. A write that fails
 /// degrades, as Athenaeum's does: a consumer falls back to detection, and the failure is a warning here, never silent.
 fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for (plane, plane_fits) in fits.iter().enumerate() {
-        let target = athf_in(dir, stem, plane);
-        match write_fits(&target, whole, plane_fits) {
-            Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
-            Err(e) => {
-                tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; consumers will fall back");
-                warnings.push(format!("{}: the star fits of plane {plane} could not be written ({e})", stem));
+        // The frame's one star list is `.p0.athf`: every consumer (registration, weights, LN) reads that file only.
+        if plane == 0 {
+            let target = athf_in(dir, stem, plane);
+            match write_fits(&target, whole, plane_fits) {
+                Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
+                Err(e) => {
+                    tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; consumers will fall back");
+                    warnings.push(format!("{}: the star fits of the frame could not be written ({e})", stem));
+                }
             }
         }
         if stars_csv {

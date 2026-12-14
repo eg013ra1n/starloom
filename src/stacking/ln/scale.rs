@@ -32,7 +32,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::f64::consts::PI;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -44,15 +43,14 @@ use super::selection::{self, SelectionRule, SelectionSide};
 use super::LnError;
 use crate::geometry::kdtree::KdTree2;
 use crate::geometry::{
-    select_nodes, Pair, PixelMap, ThinPlateSpline, TPS_MAX_NODES, TPS_MIN_NODES,
+    select_nodes, Linear, Pair, PixelMap, ThinPlateSpline, TPS_MAX_NODES, TPS_MIN_NODES,
 };
 use crate::stacking::groups::median_f64;
 use crate::stacking::integrate::{LnAperture, LnFluxEstimator, LnStarSelection};
 use crate::stacking::psf_signal::{FitOutcome, Seed, StarFit};
-use crate::star_measure::fit::inside_half_max;
-use crate::star_measure::{correct_at_ring, fit_stars_at, Domain, FitStarsOptions};
-use crate::stacking::register::detect::{detect_stars, Star, SATURATION};
-use crate::stacking::register::DetectionConfig;
+use crate::star_measure::{correct_at_ring, fit_stars_at, Domain, FitStarsOptions, PixelNoise};
+use crate::stacking::measure::{measure_plane_detailed, measure_planes_diagnosed, MeasureOptions, ADU_SCALE};
+use crate::stacking::register::detect::SATURATION;
 
 /// Fewer surviving pairs than this and the frame cannot be trusted for
 /// local normalization (spec §5.2 ruling: `LnError::TooFewMatches`).
@@ -65,6 +63,11 @@ pub const MIN_MATCHES: usize = 20;
 /// correction's clip screen caps the plane max at 1
 /// (`FitStarsOptions::full_scale`).
 const LN_PLANE_FULL_SCALE: f64 = 1.0;
+
+/// The working-per-native factor of LN's fits: they are `Domain::Calibrated` ([`ln_fit_options`]), so every intensity
+/// the one fit returns is the native `[0, 1]` value times `ADU_SCALE`. Each [`SelectionSide`] carries it
+/// (`fit_scale`), and the selection's peak signal-to-noise cut divides it out before comparing with the native noise.
+pub const LN_FIT_SCALE: f64 = ADU_SCALE as f64;
 
 /// The fit options of an LN fit (F-5 round 4): the aperture correction reads
 /// LN's full scale and, in masked mode, the `allowed` region as its
@@ -398,79 +401,51 @@ fn allowed_at(allowed: &[bool], width: usize, x: f64, y: f64) -> bool {
         .unwrap_or(false)
 }
 
-/// Detect star seeds on one plane: registration's own detector for
-/// positions (its saturation/eccentricity/SNR cuts are exactly the ones a
-/// reliable flux match wants), converted to fit seeds. Fits (not run
-/// here) come back brightest-first because detection's own sort order is
-/// preserved through `to_seed` and by `fit_stars`/`fit_stars_with_beta`.
-/// Shared by the reference's own-model fit and the target's
-/// reference-β fit in [`relative_scale`].
-fn detect_seeds(
-    data: &[f32],
+/// The LN reference plane's seeds: the one measure path ([`measure_planes_diagnosed`], the stack's own
+/// [`MeasureOptions`], Mixed noise as for every integrated master) read on the integrated plane, its accepted fits
+/// sorted by flux (brightest first), kept inside `allowed` when given. They are only the start positions of
+/// [`fit_stars_at`], which then refits them with LN's fit options (the one fit, no host gain, full scale 1.0).
+fn reference_seeds(
+    plane: &[f32],
     width: usize,
     height: usize,
-    max_stars: usize,
+    measure: &MeasureOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
+    allowed: Option<&[bool]>,
 ) -> Vec<Seed> {
-    let cfg = DetectionConfig::default();
-    let stars = detect_stars(data, width, height, &cfg, max_stars, pool);
-    stars.iter().map(to_seed).collect()
-}
-
-/// A fit seed from a registration [`Star`]. `Star` carries no peak
-/// amplitude (registration only ever needed flux + optional σ). Through
-/// Plan A Task 10b [`fit_stars`] read `Seed::peak` in exactly one place —
-/// the order in which `star_measure::seeds::field_width_of` picked the
-/// ≤ 100 brightest seeds whose half-maximum widths gave the field width;
-/// from Task 10b A2 the field width reads every readable seed, unranked,
-/// so no fit reads it and the value is the seed's own record. An amplitude
-/// backed out of the flux/σ the detector already refined
-/// (`peak = flux / (2π·σx·σy)`, the closed form for a 2-D Gaussian's
-/// total) is accurate where it exists. Without a refined σ there is no
-/// reliable peak estimate at all: `star.flux` alone (no 2π·σx·σy
-/// denominator to shrink it back down) reads as a peak of order the
-/// star's own total flux, which would put σ-less seeds first in that
-/// order. `peak = 0.0` instead: they sort last, and `fit_one` never reads
-/// `Seed::peak` at all.
-fn to_seed(star: &Star) -> Seed {
-    let peak = match star.sigma {
-        Some((sx, sy)) if sx > 0.0 && sy > 0.0 => star.flux / (2.0 * PI * sx * sy),
-        _ => 0.0,
+    let measured: Result<Vec<_>, std::convert::Infallible> = measure_planes_diagnosed(
+        1,
+        width,
+        height,
+        measure,
+        pool,
+        PixelNoise::Mixed,
+        None,
+        None,
+        |_| Ok(Cow::Borrowed(plane)),
+    );
+    let fits = match measured {
+        Ok(mut planes) => planes.remove(0).measurement.fits,
+        Err(never) => match never {},
     };
-    Seed {
-        x: star.x,
-        y: star.y,
-        peak,
-        flux: star.flux,
-    }
+    seeds_of_fits(&fits, allowed.map(|a| (a, width)))
 }
 
-/// Per accepted fit, the detection barycentre it came from — the nearest seed that lies inside the fit's OWN
-/// half-maximum contour ([`inside_half_max`], the predicate [`crate::star_measure`]'s acceptance reads: ruling A4-2),
-/// or `None` when there is none. Ruling R-M4c-9's pass 2 needs the link and [`FitOutcome`] carries no seed index; the
-/// acceptance guarantees the seed a fit was made from is inside that contour, so `None` is a degenerate case (a fit
-/// decoded from elsewhere), never paired with a stranger. The kd query radius is the contour's major semi-axis
-/// (`fwhm_x / 2`); among the seeds within it, the nearest one that passes the ellipse test links (a nearer seed
-/// outside the contour, across an elongated fit's minor axis, does not hide the fit's own seed). Positions are in the same plane coordinates as the fits.
-fn link_barycentres(fits: &[StarFit], seeds: &[Seed]) -> Vec<Option<(f64, f64)>> {
-    let points: Vec<(f64, f64)> = seeds.iter().map(|s| (s.x, s.y)).collect();
-    let tree = KdTree2::build(&points);
-    fits.iter()
-        .map(|f| {
-            tree.within(f.x, f.y, 0.5 * f.fwhm_x)
-                .into_iter()
-                .find(|&(i, _)| {
-                    inside_half_max(
-                        seeds[i].x - f.x,
-                        seeds[i].y - f.y,
-                        0.5 * f.fwhm_x,
-                        0.5 * f.fwhm_y,
-                        f.theta,
-                    )
-                })
-                .map(|(i, _)| (seeds[i].x, seeds[i].y))
+/// The fit seeds of a star list: every fit's position, with its amplitude and signal as the seed's own record, sorted
+/// by flux (brightest first) and kept inside `allowed` (`(mask, plane width)`) when given.
+fn seeds_of_fits(fits: &[StarFit], allowed: Option<(&[bool], usize)>) -> Vec<Seed> {
+    let mut seeds: Vec<Seed> = fits
+        .iter()
+        .filter(|f| allowed.is_none_or(|(a, w)| allowed_at(a, w, f.x, f.y)))
+        .map(|f| Seed {
+            x: f.x,
+            y: f.y,
+            peak: f.amplitude,
+            flux: f.signal,
         })
-        .collect()
+        .collect();
+    seeds.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+    seeds
 }
 
 /// A [`KdTree2`] over the PRESENT positions of `positions`, plus the map
@@ -513,66 +488,6 @@ fn pair_positions(
         }
     }
     pairs
-}
-
-/// Ruling R-M4c-9 in one place. Pass 1 matches the two planes' PSF-FIT
-/// centroids; if its pairing covered fewer than
-/// [`LN_BARYCENTRE_PASS_THRESHOLD`] of the TARGET's own accepted fits
-/// (`tgt_fit_positions.len()`), a second pass matches the DETECTION
-/// BARYCENTRES with the same radius, and the LARGER of the two pairings
-/// wins.
-///
-/// **The denominator is the TARGET's fit count, not the reference's**
-/// (review finding R-T5-2). The LN reference is an integration of the
-/// group's best `referenceFrames` frames and is therefore deeper than any
-/// single target: measured against ITS fit count, "matched under 80 %" is
-/// the ordinary case and pass 2 would run on nearly every real frame — for
-/// nothing, since the only pairs it can add are those whose two fits
-/// drifted across the match radius, and a fit is bounded to
-/// its own seed's half-maximum contour. The shortfall this pass exists to
-/// repair is fits that WALKED, which is a property of the target, so the
-/// target is what the threshold is measured against.
-///
-/// A tie keeps pass 1 — so a frame pass 1 already handled cannot have its
-/// numbers changed by this rule, whatever the second pass finds. A target
-/// with no accepted fits has no denominator and nothing to pair either
-/// way: pass 1 (empty) stands.
-///
-/// `tgt_barycentres` is a CLOSURE, not a slice: linking a plane's fits
-/// back to their seeds costs a tree over every one of them
-/// ([`link_barycentres`]), and on the overwhelming majority of frames pass
-/// 1 is enough — so that work happens only when the threshold actually
-/// sends us to pass 2. The REFERENCE side is prepared eagerly instead
-/// (once per group, amortized over its whole fan-out — see
-/// [`PreparedReferenceChannel`]).
-#[allow(clippy::too_many_arguments)]
-fn choose_pairing(
-    ref_tree: &KdTree2,
-    ref_fit_of_point: &[usize],
-    tgt_fit_positions: &[Option<(f64, f64)>],
-    ref_barycentre_tree: &KdTree2,
-    ref_barycentre_of_point: &[usize],
-    tgt_barycentres: impl FnOnce() -> Vec<Option<(f64, f64)>>,
-    radius: f64,
-) -> (Vec<(usize, usize)>, u8) {
-    let pass1 = pair_positions(ref_tree, ref_fit_of_point, tgt_fit_positions, radius);
-    // The target's own accepted fits — one slot per fit, so the slice's
-    // own length IS the count (R-T5-2, above).
-    let tgt_fits = tgt_fit_positions.len();
-    if tgt_fits == 0 || pass1.len() as f64 >= LN_BARYCENTRE_PASS_THRESHOLD * tgt_fits as f64 {
-        return (pass1, 1);
-    }
-    let pass2 = pair_positions(
-        ref_barycentre_tree,
-        ref_barycentre_of_point,
-        &tgt_barycentres(),
-        radius,
-    );
-    if pass2.len() > pass1.len() {
-        (pass2, 2)
-    } else {
-        (pass1, 1)
-    }
 }
 
 /// The flux-ratio sample one pairing produces: `z_k` = the reference's flux
@@ -1077,12 +992,6 @@ pub struct PreparedReferenceChannel {
     outcome: FitOutcome,
     tree: KdTree2,
     fit_of_point: Vec<usize>,
-    /// Ruling R-M4c-9's pass-2 side of the same reference: a tree over the
-    /// DETECTION barycentres the accepted fits came from, with the map
-    /// back to fit indices. The barycentre pass is the detection
-    /// fallback's own mechanism (see [`relative_scale_against`]).
-    barycentre_tree: KdTree2,
-    barycentre_of_point: Vec<usize>,
     /// The ring geometry every scale call against this channel runs (Plan A
     /// Task 10b, ruling B3); `PerSide` from [`Self::build`] and
     /// [`Self::build_masked`].
@@ -1094,26 +1003,25 @@ pub struct PreparedReferenceChannel {
 
 impl PreparedReferenceChannel {
     /// `reference` is one channel's row-major `width × height` plane
-    /// (already in the reference geometry); `psf`/`max_stars` are
-    /// the SAME values a direct [`relative_scale`] call on this reference
-    /// would use — `psf` resolves the β (ruling C-1). `pool`
-    /// (perf tier 1 Task 2 fix round 1, item 3): the reference-side
-    /// detect+fit this hoists once per group is real parallel work —
-    /// routed to `image_pool` when the caller has one
-    /// (`LnReferenceForDetection::build`, itself called from `run/` with
-    /// `rc.ctx.image_pool` in scope), `None` from the probe/tests.
+    /// (already in the reference geometry); `measure` is the stack's own
+    /// Measure options, the ones the frames' lists were read with: the
+    /// reference's seeds come from the one measure path on this plane
+    /// ([`reference_seeds`]) and are refitted with the one fit. `pool`: the
+    /// reference-side measure+fit this hoists once per group is real parallel
+    /// work, routed to `image_pool` when the caller has one
+    /// (`LnReferenceForDetection::build`), `None` from the probe/tests.
     pub fn build(
         reference: &[f32],
         width: usize,
         height: usize,
-        max_stars: usize,
+        measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
     ) -> PreparedReferenceChannel {
         Self::build_with(
             reference,
             width,
             height,
-            max_stars,
+            measure,
             pool,
             None,
             RingGeometry::PerSide,
@@ -1129,7 +1037,7 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        max_stars: usize,
+        measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: &[bool],
     ) -> PreparedReferenceChannel {
@@ -1137,7 +1045,7 @@ impl PreparedReferenceChannel {
             reference,
             width,
             height,
-            max_stars,
+            measure,
             pool,
             Some(allowed),
             RingGeometry::PerSide,
@@ -1159,7 +1067,7 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        max_stars: usize,
+        measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: Option<&[bool]>,
     ) -> PreparedReferenceChannel {
@@ -1167,7 +1075,7 @@ impl PreparedReferenceChannel {
             reference,
             width,
             height,
-            max_stars,
+            measure,
             pool,
             allowed,
             RingGeometry::PairCommon,
@@ -1186,15 +1094,12 @@ impl PreparedReferenceChannel {
         reference: &[f32],
         width: usize,
         height: usize,
-        max_stars: usize,
+        measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
         allowed: Option<&[bool]>,
         ring: RingGeometry,
     ) -> PreparedReferenceChannel {
-        let mut ref_seeds = detect_seeds(reference, width, height, max_stars, pool);
-        if let Some(a) = allowed {
-            ref_seeds.retain(|s| allowed_at(a, width, s.x, s.y));
-        }
+        let ref_seeds = reference_seeds(reference, width, height, measure, pool, allowed);
         // F-5 round 4: `fit_stars` with LN's full scale and `allowed` as the
         // aperture correction's footprint (`ln_fit_options`).
         let outcome = fit_stars_at(
@@ -1205,9 +1110,6 @@ impl PreparedReferenceChannel {
             &ln_fit_options(allowed),
             pool,
         );
-
-        let barycentres = link_barycentres(&outcome.fits, &ref_seeds);
-        let (barycentre_tree, barycentre_of_point) = tree_over(&barycentres);
 
         let fit_positions: Vec<Option<(f64, f64)>> =
             outcome.fits.iter().map(|f| Some((f.x, f.y))).collect();
@@ -1225,8 +1127,6 @@ impl PreparedReferenceChannel {
             outcome,
             tree,
             fit_of_point,
-            barycentre_tree,
-            barycentre_of_point,
             ring,
             pair_common,
         }
@@ -1238,310 +1138,6 @@ impl PreparedReferenceChannel {
     pub fn aperture_correction(&self) -> Option<f64> {
         self.outcome.aperture_correction
     }
-}
-
-/// Global relative scale `s = RCR_loc(z_k)`, `z_k = flux_ref,k / flux_tgt,k`
-/// over stars matched within `match_radius_px` of each other (math §4.3),
-/// against an already-[`PreparedReferenceChannel::build`]t reference — the
-/// per-frame half of what [`relative_scale`] used to do in one call.
-/// `z_k` is built from [`StarFit::signal`] (background-subtracted flux
-/// inside the fitted FWTM ellipse), never [`StarFit::mean_flux`]: for a
-/// fixed β the FWTM ellipse encloses a fixed fraction of the profile
-/// regardless of FWHM, so `signal` is width-independent — `mean_flux`
-/// divides by the ellipse's own area (`π·(k/2)²·fwtm_x·fwtm_y`, which
-/// scales as FWTM²) and would leak the two planes' seeing difference
-/// straight into the scale.
-///
-/// The TARGET always fits at the reference's OWN resolved β
-/// (`psf_signal::fit_stars_with_beta`, never a second, independent
-/// `Auto` search) — because β changes the FWTM-enclosed flux fraction
-/// (math §1.4), fitting the two planes at two different β values would
-/// bias the ratio systematically even though `signal` itself is
-/// width-independent for a FIXED β (the original review's finding).
-/// `target` is a row-major `width × height` plane already in the reference
-/// geometry (registered); `max_stars` should be the same `measurement`
-/// config value the frame's own measurement pass used. Fewer than
-/// [`MIN_MATCHES`] surviving pairs is [`LnError::TooFewMatches`] — the
-/// caller excludes the frame from the LN pass rather than trust a scale
-/// from a handful of stars.
-///
-/// `local_scale` is `normalization.local.localScale`: with it on, the
-/// returned [`ScaleResult::local`] carries the local scale spline of
-/// ruling R-M4c-8 (when enough pairs survived — see `fit_local_scale`);
-/// with it off that field is `None` and every number this function returns
-/// is what M2/M3/M4a produced, unchanged.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_scale_against(
-    prepared: &PreparedReferenceChannel,
-    target: &[f32],
-    width: usize,
-    height: usize,
-    max_stars: usize,
-    match_radius_px: f64,
-    rcr_limit: f64,
-    local_scale: bool,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    inputs: &ScaleInputs<'_>,
-) -> Result<ScaleResult, LnError> {
-    relative_scale_against_core(
-        prepared,
-        target,
-        width,
-        height,
-        max_stars,
-        match_radius_px,
-        rcr_limit,
-        local_scale,
-        pool,
-        None,
-        inputs,
-    )
-    .map(|(r, _diag)| r)
-}
-
-/// [`relative_scale_against`] fitted on `allowed` only (plan 6b-3 D6): the
-/// target's seeds outside it are dropped before they are fitted.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_scale_against_masked(
-    prepared: &PreparedReferenceChannel,
-    target: &[f32],
-    width: usize,
-    height: usize,
-    max_stars: usize,
-    match_radius_px: f64,
-    rcr_limit: f64,
-    local_scale: bool,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    allowed: &[bool],
-    inputs: &ScaleInputs<'_>,
-) -> Result<ScaleResult, LnError> {
-    relative_scale_against_core(
-        prepared,
-        target,
-        width,
-        height,
-        max_stars,
-        match_radius_px,
-        rcr_limit,
-        local_scale,
-        pool,
-        Some(allowed),
-        inputs,
-    )
-    .map(|(r, _diag)| r)
-}
-
-/// Diagnostic-only (Tier C Task 2 diagnostics round, ruling C-11): exactly
-/// [`relative_scale_against`]'s own computation — this and it share ONE
-/// body (`relative_scale_against_core`) — but also returning the
-/// per-match [`ScaleMatchDiag`] records, so an external caller (the C-11
-/// probe extension) can compare which pairs two different calls kept
-/// without re-implementing the detect/fit/pairing/RCR chain. Never called
-/// by `normalize_frame` or any other production path.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_scale_against_with_diag(
-    prepared: &PreparedReferenceChannel,
-    target: &[f32],
-    width: usize,
-    height: usize,
-    max_stars: usize,
-    match_radius_px: f64,
-    rcr_limit: f64,
-    local_scale: bool,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    inputs: &ScaleInputs<'_>,
-) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
-    relative_scale_against_core(
-        prepared,
-        target,
-        width,
-        height,
-        max_stars,
-        match_radius_px,
-        rcr_limit,
-        local_scale,
-        pool,
-        None,
-        inputs,
-    )
-}
-
-/// [`relative_scale_against_masked`] with the per-match [`ScaleMatchDiag`]
-/// records, the masked twin of [`relative_scale_against_with_diag`] (one
-/// shared body). Acceptance probes only (the project-member arm); never
-/// called by `normalize_frame`.
-///
-/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_scale_against_masked_with_diag(
-    prepared: &PreparedReferenceChannel,
-    target: &[f32],
-    width: usize,
-    height: usize,
-    max_stars: usize,
-    match_radius_px: f64,
-    rcr_limit: f64,
-    local_scale: bool,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    allowed: &[bool],
-    inputs: &ScaleInputs<'_>,
-) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
-    relative_scale_against_core(
-        prepared,
-        target,
-        width,
-        height,
-        max_stars,
-        match_radius_px,
-        rcr_limit,
-        local_scale,
-        pool,
-        Some(allowed),
-        inputs,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn relative_scale_against_core(
-    prepared: &PreparedReferenceChannel,
-    target: &[f32],
-    width: usize,
-    height: usize,
-    max_stars: usize,
-    match_radius_px: f64,
-    rcr_limit: f64,
-    local_scale: bool,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    allowed: Option<&[bool]>,
-    inputs: &ScaleInputs<'_>,
-) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
-
-    // Perf tier A Task 0 (audit §3.1): wall time per phase, so the LN
-    // stage's own `scale_ms` (ln/mod.rs) splits into where it actually
-    // goes instead of staying one opaque number.
-    let t = Instant::now();
-    let mut tgt_seeds = detect_seeds(target, width, height, max_stars, pool);
-    if let Some(a) = allowed {
-        tgt_seeds.retain(|s| allowed_at(a, width, s.x, s.y));
-    }
-    let detect_ms = t.elapsed().as_millis() as u64;
-
-    let t = Instant::now();
-    // F-5 round 4: `fit_stars_with_beta` with LN's full scale and `allowed`
-    // as the aperture correction's footprint (`ln_fit_options`).
-    let mut tgt_outcome = fit_stars_at(
-        target,
-        width,
-        height,
-        &tgt_seeds,
-        &ln_fit_options(allowed),
-        pool,
-    );
-    // Task 10b, ruling B3: the pair's ring geometry (per-side: as fitted).
-    let ref_fits = ring_matched_reference(
-        prepared,
-        target,
-        width,
-        height,
-        &tgt_seeds,
-        &mut tgt_outcome,
-        allowed,
-        pool,
-    );
-    let fit_ms = t.elapsed().as_millis() as u64;
-
-    let t = Instant::now();
-    // Pass 1 on the PSF-fit centroids; pass 2 (ruling R-M4c-9) on the
-    // DETECTION barycentres, only when pass 1 covered too little of the
-    // TARGET's own fits (review R-T5-2) — `choose_pairing` owns the whole
-    // rule, including the tie that keeps pass 1.
-    let tgt_fit_positions: Vec<Option<(f64, f64)>> =
-        tgt_outcome.fits.iter().map(|f| Some((f.x, f.y))).collect();
-    let (pairs, pass) = choose_pairing(
-        &prepared.tree,
-        &prepared.fit_of_point,
-        &tgt_fit_positions,
-        &prepared.barycentre_tree,
-        &prepared.barycentre_of_point,
-        || link_barycentres(&tgt_outcome.fits, &tgt_seeds),
-        match_radius_px,
-    );
-
-    let MeasuredSample {
-        sample,
-        matches,
-        rule,
-        ref_frames_saturated,
-        aperture_px,
-        common_fwhm_px,
-        growth_factor,
-        growth_pairs,
-        annulus_crowding,
-    } = measured_sample(&ref_fits, &tgt_outcome.fits, &pairs, inputs)?;
-    // Plan B B0 (PB-2): the target's `c` the ring geometry above left, kept for the run summary.
-    let target_aperture_correction = tgt_outcome.aperture_correction;
-
-    let r = crate::stacking::robust::rcr(&sample.ratios, rcr_limit);
-    let local = if local_scale {
-        fit_local_scale(&sample, &r.kept, r.location, r.scale, width, height)
-    } else {
-        None
-    };
-    let match_ms = t.elapsed().as_millis() as u64;
-
-    log_relative_scale(
-        &RelativeScaleLog {
-            scale: r.location,
-            sigma: r.scale,
-            matches,
-            selected: sample.ratios.len(),
-            rule,
-            ref_frames_saturated,
-            rejected: r.rejected,
-            pass,
-            local_nodes: local.as_ref().map_or(0, |s| s.nodes.len()),
-            source: "detected",
-            estimator: inputs.estimator,
-            aperture_px,
-            common_fwhm_px,
-            growth_factor,
-            growth_pairs,
-            annulus_crowding,
-        },
-    );
-    let diag = diag_from_sample(&sample, &r.kept);
-    Ok((
-        ScaleResult {
-            scale: r.location,
-            sigma: r.scale,
-            matches,
-            rejected: r.rejected,
-            selected: sample.ratios.len(),
-            selection: rule,
-            ref_frames_saturated,
-            pass,
-            local,
-            aperture_px,
-            common_fwhm_px,
-            growth_factor,
-            growth_pairs,
-            target_aperture_correction,
-            annulus_crowding,
-            timings: ScaleTimings {
-                detect_ms,
-                refine_ms: 0,
-                fit_ms,
-                match_ms,
-            },
-        },
-        diag,
-    ))
 }
 
 /// Maps one Measure [`StarFit`]'s CENTROID (position only) through `map`
@@ -2067,31 +1663,28 @@ fn relative_scale_from_seeds_core(
     ))
 }
 
-/// Thin wrapper: [`PreparedReferenceChannel::build`] +
-/// [`relative_scale_against`] in one call — used by the probe and by every
-/// existing test that has no group-level `PreparedReferenceChannel` handy.
-/// `normalize_frame` (the real per-frame pipeline, `ln/mod.rs`) calls
-/// [`relative_scale_against`] directly against the group's ONE prepared
-/// reference channel instead, so it never re-detects or re-fits the
-/// reference plane per frame (final fix wave, I2).
+/// Thin wrapper for a probe or a test with no group-level [`PreparedReferenceChannel`] and no frame list at hand:
+/// the reference is prepared ([`PreparedReferenceChannel::build`]) and the target's own list is read by the one measure
+/// path on the target plane ([`measure_plane_detailed`], `measure` the stack's options), then
+/// [`relative_scale_from_seeds`] runs on it with the identity map. `normalize_frame` (the real per-frame pipeline,
+/// `ln/mod.rs`) calls [`relative_scale_from_seeds`] against the group's ONE prepared reference channel and the frame's
+/// stored list instead.
 ///
-/// A PSF-signal TEST/FIXTURE helper (final review M-2): it hard-codes
-/// `LnFluxEstimator::PsfSignal`, and builds its own tile tables. Only this
-/// module's tests and Athenaeum's `ln_probe` example call it, so it stays `pub` under
-/// this name; production code goes through [`relative_scale_against`].
+/// A PSF-signal TEST/FIXTURE helper (final review M-2): it hard-codes `LnFluxEstimator::PsfSignal`, and builds its own
+/// tile tables. Only this module's tests and Athenaeum's `ln_probe` example call it, so it stays `pub` under this name.
 #[allow(clippy::too_many_arguments)]
 pub fn relative_scale(
     reference: &[f32],
     target: &[f32],
     width: usize,
     height: usize,
-    max_stars: usize,
+    measure: &MeasureOptions,
     match_radius_px: f64,
     rcr_limit: f64,
     local_scale: bool,
     selection: LnStarSelection,
 ) -> Result<ScaleResult, LnError> {
-    let prepared = PreparedReferenceChannel::build(reference, width, height, max_stars, None);
+    let prepared = PreparedReferenceChannel::build(reference, width, height, measure, None);
     let ref_noise =
         TileNoise::from_table(&TileTable::measure(reference, width, height, &CLEANING, None));
     let tgt_noise =
@@ -2112,6 +1705,7 @@ pub fn relative_scale(
             height,
             noise: &ref_noise,
             frames_saturation: None,
+            fit_scale: LN_FIT_SCALE,
         },
         target: SelectionSide {
             plane: target,
@@ -2119,14 +1713,20 @@ pub fn relative_scale(
             height,
             noise: &tgt_noise,
             frames_saturation: None,
+            fit_scale: LN_FIT_SCALE,
         },
     };
-    relative_scale_against(
+    let fits = measure_plane_detailed(target, width, height, measure, None).fits;
+    let identity = PixelMap::linear(Linear::identity())
+        .ok_or_else(|| LnError::Other("the identity map does not invert".to_string()))?;
+    relative_scale_from_seeds(
         &prepared,
+        &fits,
+        &identity,
         target,
         width,
         height,
-        max_stars,
+        measure.max_stars,
         match_radius_px,
         rcr_limit,
         local_scale,
@@ -2138,11 +1738,104 @@ pub fn relative_scale(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
     use crate::geometry::ransac::SplitMix64;
-    use crate::test_support::synthetic_star_field;
     use crate::test_support::{
         add_noise, moffat_field, MoffatStar,
     };
+
+    /// The fixtures' star field: Moffat beta 4 stars (the profile the one fit models; a Gaussian star is not what the
+    /// one measure path votes on), `(x, y, peak)` per star, sky 0.08, `noise` sigma. Task 14: the Gaussian
+    /// `synthetic_star_field` of the earlier fixtures became this, as Task 13's did.
+    fn synthetic_star_field(
+        w: usize,
+        h: usize,
+        stars: &[(f64, f64, f64)],
+        fwhm: f64,
+        noise: f32,
+        seed: u64,
+    ) -> Vec<f32> {
+        let alpha = moffat_alpha_for_fwhm(fwhm, 4.0);
+        let moffat: Vec<MoffatStar> = stars
+            .iter()
+            .map(|&(x, y, amp)| MoffatStar { x, y, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 })
+            .collect();
+        let mut data = moffat_field(w, h, &moffat, 4.0, 0.08);
+        if noise > 0.0 {
+            add_noise(&mut data, noise, seed);
+        }
+        data
+    }
+
+    /// The test stand-in of the scale call on a plane with no stored list: the target's own list is read by the one
+    /// measure path ([`measure_plane_detailed`]) and seeds [`relative_scale_from_seeds_core`] through the identity map.
+    #[allow(clippy::too_many_arguments)]
+    fn against_core(
+        prepared: &PreparedReferenceChannel,
+        target: &[f32],
+        width: usize,
+        height: usize,
+        max_stars: usize,
+        match_radius_px: f64,
+        rcr_limit: f64,
+        local_scale: bool,
+        pool: Option<&Arc<rayon::ThreadPool>>,
+        allowed: Option<&[bool]>,
+        inputs: &ScaleInputs<'_>,
+    ) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
+        let fits =
+            measure_plane_detailed(target, width, height, &MeasureOptions::for_test(max_stars), pool).fits;
+        let identity = PixelMap::linear(Linear::identity()).expect("identity must invert");
+        relative_scale_from_seeds_core(
+            prepared, &fits, &identity, target, width, height, max_stars, match_radius_px, rcr_limit, local_scale,
+            pool, allowed, inputs,
+        )
+        .map(|(r, diag, _)| (r, diag))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn against(
+        prepared: &PreparedReferenceChannel, target: &[f32], width: usize, height: usize, max_stars: usize,
+        match_radius_px: f64, rcr_limit: f64, local_scale: bool, pool: Option<&Arc<rayon::ThreadPool>>,
+        inputs: &ScaleInputs<'_>,
+    ) -> Result<ScaleResult, LnError> {
+        against_core(prepared, target, width, height, max_stars, match_radius_px, rcr_limit, local_scale, pool, None, inputs)
+            .map(|(r, _)| r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn against_masked(
+        prepared: &PreparedReferenceChannel, target: &[f32], width: usize, height: usize, max_stars: usize,
+        match_radius_px: f64, rcr_limit: f64, local_scale: bool, pool: Option<&Arc<rayon::ThreadPool>>,
+        allowed: &[bool], inputs: &ScaleInputs<'_>,
+    ) -> Result<ScaleResult, LnError> {
+        against_core(
+            prepared, target, width, height, max_stars, match_radius_px, rcr_limit, local_scale, pool, Some(allowed),
+            inputs,
+        )
+        .map(|(r, _)| r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn against_with_diag(
+        prepared: &PreparedReferenceChannel, target: &[f32], width: usize, height: usize, max_stars: usize,
+        match_radius_px: f64, rcr_limit: f64, local_scale: bool, pool: Option<&Arc<rayon::ThreadPool>>,
+        inputs: &ScaleInputs<'_>,
+    ) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
+        against_core(prepared, target, width, height, max_stars, match_radius_px, rcr_limit, local_scale, pool, None, inputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn against_masked_with_diag(
+        prepared: &PreparedReferenceChannel, target: &[f32], width: usize, height: usize, max_stars: usize,
+        match_radius_px: f64, rcr_limit: f64, local_scale: bool, pool: Option<&Arc<rayon::ThreadPool>>,
+        allowed: &[bool], inputs: &ScaleInputs<'_>,
+    ) -> Result<(ScaleResult, Vec<ScaleMatchDiag>), LnError> {
+        against_core(
+            prepared, target, width, height, max_stars, match_radius_px, rcr_limit, local_scale, pool, Some(allowed),
+            inputs,
+        )
+    }
 
     /// P-13: the pre-existing pins run without a selection. Under
     /// `LnStarSelection::OFF` neither side's plane nor noise is read.
@@ -2167,6 +1860,7 @@ mod tests {
                 height: h,
                 noise,
                 frames_saturation: None,
+                fit_scale: LN_FIT_SCALE,
             },
             target: SelectionSide {
                 plane: t,
@@ -2174,6 +1868,7 @@ mod tests {
                 height: h,
                 noise,
                 frames_saturation: None,
+                fit_scale: LN_FIT_SCALE,
             },
         }
     }
@@ -2227,7 +1922,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2267,7 +1962,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2280,10 +1975,10 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
-        let via_prepared = relative_scale_against(
+        let via_prepared = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
             // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
@@ -2313,12 +2008,12 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
 
         let t = std::time::Instant::now();
-        let r = relative_scale_against(
+        let r = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
             // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
@@ -2366,7 +2061,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2397,7 +2092,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2470,6 +2165,22 @@ mod tests {
         (reference, target)
     }
 
+    /// [`seeing_difference_pair`] plus one bright star (3x the flux, `fwhm` its plane's seeing, in a gap of the grid):
+    /// the aperture correction's clip screen reads `range = plane max - sky`, and a field whose every star has the one
+    /// flux has every star at that max, so no star qualifies and `c` is never measured (Task 14).
+    fn seeing_difference_pair_with_a_bright_star() -> (Vec<f32>, Vec<f32>) {
+        let (mut reference, mut target) = seeing_difference_pair();
+        for (plane, fwhm, flux) in [(&mut reference, 2.5, 1.8 * 3.0), (&mut target, 3.0, 1.8 * 0.8 * 3.0)] {
+            let alpha = moffat_alpha_for_fwhm(fwhm, 4.0);
+            let amp = flux * 3.0 / (PI * alpha * alpha);
+            let star = MoffatStar { x: 256.0, y: 190.0, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 };
+            for (p, extra) in plane.iter_mut().zip(moffat_field(WIDTH, HEIGHT, &[star], 4.0, 0.0)) {
+                *p += extra;
+            }
+        }
+        (reference, target)
+    }
+
     #[test]
     fn seeing_difference_does_not_bias_the_scale() {
         let (reference, target) = seeing_difference_pair();
@@ -2480,7 +2191,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2507,7 +2218,7 @@ mod tests {
     /// fitted. Both orders of the seeing pair (reference F 2.5, target 3.0).
     #[test]
     fn pair_common_reads_both_sides_at_the_larger_frame_fwhm() {
-        let (narrow, broad) = seeing_difference_pair();
+        let (narrow, broad) = seeing_difference_pair_with_a_bright_star();
         let dbg = |f: &[StarFit]| format!("{f:?}");
         let at = |ring: f64| FitStarsOptions {
             ring_fwhm: Some(ring),
@@ -2518,21 +2229,21 @@ mod tests {
                 reference,
                 WIDTH,
                 HEIGHT,
-                200,
+                &MeasureOptions::for_test(200),
                 None,
             );
             let common = PreparedReferenceChannel::build_pair_common(
                 reference,
                 WIDTH,
                 HEIGHT,
-                200,
+                &MeasureOptions::for_test(200),
                 None,
                 None,
             );
             assert_eq!(per_side.ring_geometry(), "per-side");
             assert_eq!(common.ring_geometry(), "pair-common");
             assert_eq!(dbg(&common.outcome.fits), dbg(&per_side.outcome.fits));
-            let tgt_seeds = detect_seeds(target, WIDTH, HEIGHT, 200, None);
+            let tgt_seeds = reference_seeds(target, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None);
             let fitted = fit_stars_at(
                 target,
                 WIDTH,
@@ -2557,7 +2268,7 @@ mod tests {
             let r = ring_matched_reference(
                 &common, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None,
             );
-            let ref_seeds = detect_seeds(reference, WIDTH, HEIGHT, 200, None);
+            let ref_seeds = reference_seeds(reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None);
             let ref_want = fit_stars_at(
                 reference,
                 WIDTH,
@@ -2600,166 +2311,6 @@ mod tests {
         star_grid(seed).iter().map(|&(x, y, _)| (x, y)).collect()
     }
 
-    /// `choose_pairing` on a target whose PSF-FIT centroids all walked
-    /// away from the reference's while the DETECTION barycentres stayed
-    /// where they were: pass 1 pairs nothing, so the rule runs pass 2 on
-    /// the barycentres and its (strictly larger) pairing wins.
-    ///
-    /// **The displacement is 5 px, not the brief's 2.5 px** — deliberately
-    /// larger than `match_radius_px`, which is what it takes to empty pass
-    /// 1 at all (a 2.5 px walk is comfortably INSIDE the 4 px window and
-    /// pass 1 keeps every pair: that is the next test). It is also larger
-    /// than the fitter's own half-maximum centre test allows a real fit to
-    /// walk from its own seed, which is exactly why this pins the RULE on
-    /// synthesized position lists rather than on two rendered planes: no
-    /// achievable pair of real planes can empty the window this way.
-    #[test]
-    fn the_barycentre_pass_recovers_a_pairing_the_fit_positions_lost() {
-        let grid = grid_positions(7);
-        let ref_fits = present(&grid);
-        let ref_bary = present(&grid);
-        let (ref_tree, ref_map) = tree_over(&ref_fits);
-        let (bary_tree, bary_map) = tree_over(&ref_bary);
-
-        let walked: Vec<(f64, f64)> = grid.iter().map(|&(x, y)| (x + 5.0, y)).collect();
-        let tgt_fits = present(&walked);
-        let tgt_bary = present(&grid);
-
-        let (pairs, pass) = choose_pairing(
-            &ref_tree,
-            &ref_map,
-            &tgt_fits,
-            &bary_tree,
-            &bary_map,
-            || tgt_bary,
-            4.0,
-        );
-
-        let pass1 = pair_positions(&ref_tree, &ref_map, &tgt_fits, 4.0);
-        // The denominator is the TARGET's own fit count (R-T5-2), which
-        // here happens to equal the reference's.
-        assert!(
-            (pass1.len() as f64) < LN_BARYCENTRE_PASS_THRESHOLD * tgt_fits.len() as f64,
-            "pass 1 matched {} of the target's {} fits — the second pass would not even run",
-            pass1.len(),
-            tgt_fits.len()
-        );
-        assert_eq!(pass, 2, "the barycentre pairing must win");
-        assert!(
-            pairs.len() as f64 >= 0.9 * grid.len() as f64,
-            "pass 2 matched {} of {}",
-            pairs.len(),
-            grid.len()
-        );
-    }
-
-    /// The negative control at the brief's own 2.5 px: a walk that small
-    /// never leaves the 4 px window, pass 1 covers everything, and the
-    /// barycentre pass does not run at all (`pass == 1`).
-    #[test]
-    fn a_small_fit_walk_keeps_pass_one() {
-        let grid = grid_positions(8);
-        let ref_fits = present(&grid);
-        let (ref_tree, ref_map) = tree_over(&ref_fits);
-        // An EMPTY barycentre side: if pass 2 ran at all it could only
-        // shrink the pairing, so this also pins that it does not run.
-        let (bary_tree, bary_map) = tree_over(&[]);
-
-        let walked: Vec<(f64, f64)> = grid.iter().map(|&(x, y)| (x + 2.5, y)).collect();
-        let tgt_fits = present(&walked);
-
-        let (pairs, pass) = choose_pairing(
-            &ref_tree,
-            &ref_map,
-            &tgt_fits,
-            &bary_tree,
-            &bary_map,
-            || panic!("the barycentre pass must not even be prepared here"),
-            4.0,
-        );
-
-        assert_eq!(pass, 1);
-        assert_eq!(pairs.len(), grid.len());
-    }
-
-    /// A tie keeps pass 1 (ruling R-M4c-9's own wording is "the larger of
-    /// the two pairings"): nothing about a frame pass 1 already handled may
-    /// change because the second pass found the same number of pairs.
-    ///
-    /// Half of the TARGET's own fits sit where no reference star is, so
-    /// pass 1 covers 50 % of them — under the threshold on the R-T5-2
-    /// denominator — and the barycentre pass runs; it is handed the same
-    /// positions, so it ties, and the tie keeps pass 1.
-    #[test]
-    fn a_tie_between_the_two_pairings_keeps_pass_one() {
-        let grid = grid_positions(9);
-        let half = grid.len() / 2;
-        let mut tgt_positions: Vec<(f64, f64)> = grid[..half].to_vec();
-        // The other half, parked far from every reference star (the
-        // frame's own stars are on a 48 px pitch starting at x = 40).
-        tgt_positions.extend(grid[half..].iter().map(|&(_, y)| (-1000.0, y)));
-
-        let ref_fits = present(&grid);
-        let (ref_tree, ref_map) = tree_over(&ref_fits);
-        let (bary_tree, bary_map) = tree_over(&ref_fits);
-        let tgt = present(&tgt_positions);
-
-        let (pairs, pass) = choose_pairing(
-            &ref_tree,
-            &ref_map,
-            &tgt,
-            &bary_tree,
-            &bary_map,
-            || tgt.clone(),
-            4.0,
-        );
-
-        assert!(
-            (half as f64) < LN_BARYCENTRE_PASS_THRESHOLD * tgt.len() as f64,
-            "the scene must put pass 1 under the threshold: {half} of {}",
-            tgt.len()
-        );
-        // … and pass 2 finds exactly as many pairs, which is not larger.
-        assert_eq!(pass, 1);
-        assert_eq!(pairs.len(), half);
-    }
-
-    /// R-T5-2's whole point: a target that matched every one of ITS OWN
-    /// fits stays on pass 1 even though the (deeper) LN reference has many
-    /// more fits than that — which is the ordinary case on real data, and
-    /// what the reference-side denominator got wrong.
-    #[test]
-    fn a_deeper_reference_does_not_trigger_the_barycentre_pass() {
-        let deep = grid_positions(10);
-        // The target sees only the brightest quarter of the reference's
-        // stars — 15 of 60 — but every one of them pairs.
-        let shallow: Vec<(f64, f64)> = deep[..deep.len() / 4].to_vec();
-        let ref_fits = present(&deep);
-        let (ref_tree, ref_map) = tree_over(&ref_fits);
-        let (bary_tree, bary_map) = tree_over(&ref_fits);
-        let tgt = present(&shallow);
-
-        let (pairs, pass) = choose_pairing(
-            &ref_tree,
-            &ref_map,
-            &tgt,
-            &bary_tree,
-            &bary_map,
-            || panic!("a fully-matched target must not reach the barycentre pass"),
-            4.0,
-        );
-
-        assert!(
-            (pairs.len() as f64) < LN_BARYCENTRE_PASS_THRESHOLD * deep.len() as f64,
-            "the scene must be one the OLD reference-side denominator would have tripped: \
-             {} pairs vs the reference's {} fits",
-            pairs.len(),
-            deep.len()
-        );
-        assert_eq!(pass, 1);
-        assert_eq!(pairs.len(), shallow.len());
-    }
-
     /// A [`StarFit`] at `(x, y)` — only the position and a positive
     /// `signal` matter to the pairing machinery under test.
     fn fit_at(x: f64, y: f64) -> StarFit {
@@ -2790,66 +2341,6 @@ mod tests {
             sigma_d: None,
             weight: 1.0,
         }
-    }
-
-    fn seed_at(x: f64, y: f64) -> Seed {
-        Seed {
-            x,
-            y,
-            peak: 1.0,
-            flux: 100.0,
-        }
-    }
-
-    /// Ruling A4-2: a fit links to the nearest seed inside ITS OWN half-maximum contour — the contour of an
-    /// elongated fit reaches along its major axis, not across it — a seed outside every contour links to none (no
-    /// stranger), and the returned positions are the SEEDS', not the fits'.
-    #[test]
-    fn link_barycentres_reads_the_fits_own_half_max_contour() {
-        let seeds = vec![seed_at(100.0, 100.0), seed_at(300.0, 220.0)];
-        let wide = |x: f64, y: f64| StarFit {
-            fwhm_x: 8.0,
-            fwhm_y: 4.0,
-            ..fit_at(x, y)
-        };
-        let fits = vec![
-            // 3 px along the major semi-axis 4: inside.
-            wide(103.0, 100.0),
-            // 3 px across the minor semi-axis 2: outside, though nearer than the major reach.
-            wide(300.0, 223.0),
-            // Round FWHM 3, 1.0 px on both axes (1.41 < 1.5): inside.
-            fit_at(101.0, 101.0),
-            // Far from every seed.
-            fit_at(304.0, 224.0),
-        ];
-
-        let linked = link_barycentres(&fits, &seeds);
-
-        assert_eq!(
-            linked,
-            vec![Some((100.0, 100.0)), None, Some((100.0, 100.0)), None]
-        );
-    }
-
-    /// Review M-4: a seed nearer than the fit's own, but across the minor axis (outside the contour), must not hide
-    /// it — the fit links to the nearest seed that PASSES the contour; with none passing it links to none.
-    #[test]
-    fn link_barycentres_skips_a_nearer_seed_outside_the_contour() {
-        let wide = StarFit {
-            fwhm_x: 8.0,
-            fwhm_y: 4.0,
-            ..fit_at(200.0, 200.0)
-        };
-        // 2.5 px across the minor semi-axis 2 (outside, nearest); 3.5 px along the major semi-axis 4 (inside).
-        let seeds = vec![seed_at(200.0, 202.5), seed_at(203.5, 200.0)];
-        assert_eq!(
-            link_barycentres(std::slice::from_ref(&wide), &seeds),
-            vec![Some((203.5, 200.0))]
-        );
-        assert_eq!(
-            link_barycentres(std::slice::from_ref(&wide), &seeds[..1]),
-            vec![None]
-        );
     }
 
     /// Review m8: the `of_point` map is NOT the identity once some slots
@@ -2937,7 +2428,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -2980,7 +2471,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             true,
@@ -3023,7 +2514,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             false,
@@ -3036,7 +2527,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             true,
@@ -3110,7 +2601,7 @@ mod tests {
                 &target,
                 WIDTH,
                 HEIGHT,
-                200,
+                &MeasureOptions::for_test(200),
                 4.0,
                 0.3,
                 true,
@@ -3130,7 +2621,7 @@ mod tests {
 
             let (gw, gh) = super::super::LnGrid::grid_dims(WIDTH, HEIGHT, STRIDE);
             let (a, used) =
-                super::super::a_grid(Some(spline), r.scale, 1.0, gw, gh, STRIDE, WIDTH, HEIGHT);
+                super::super::a_grid(Some(spline), r.scale, gw, gh, STRIDE, WIDTH, HEIGHT);
             assert!(
                 used,
                 "seed {seed}: the spurious surface sits far inside the safety band, so what \
@@ -3166,7 +2657,7 @@ mod tests {
             &target,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             4.0,
             0.3,
             true,
@@ -3196,8 +2687,7 @@ mod tests {
     /// amplitude/background/signal values) — a stand-in for a real `.athf`
     /// artifact this test module has no fixture run to produce one from.
     fn measure_like_fits(target: &[f32], w: usize, h: usize) -> Vec<StarFit> {
-        let seeds = detect_seeds(target, w, h, 200, None);
-        fit_stars_at(target, w, h, &seeds, &ln_fit_options(None), None).fits
+        measure_plane_detailed(target, w, h, &MeasureOptions::for_test(200), None).fits
     }
 
     fn identity_map() -> PixelMap {
@@ -3328,58 +2818,6 @@ mod tests {
         assert_eq!(pairs.len(), half);
     }
 
-    /// DELTA pin (design §8's own acceptance metric): on a clean uniformly-
-    /// scaled field, `relative_scale_from_seeds` fed Measure-like fits
-    /// (used as seed positions only) must agree with the detection oracle
-    /// (`relative_scale_against`, run on the identical two rendered planes)
-    /// within 0.5%, matching at least 80% as many stars.
-    #[test]
-    fn relative_scale_from_seeds_matches_the_detection_oracle_within_half_a_percent() {
-        let stars = star_grid(31);
-        let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 71);
-        let target_stars = scale_stars(&stars, 0.8);
-        let target = synthetic_star_field(WIDTH, HEIGHT, &target_stars, FWHM, NOISE, 81);
-
-        let prepared = PreparedReferenceChannel::build(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            200,
-            None,
-        );
-
-        let oracle = relative_scale_against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
-        )
-        .expect("the detection oracle must match a clean uniformly-scaled field");
-
-        let fits = measure_like_fits(&target, WIDTH, HEIGHT);
-        let identity = identity_map();
-        let from_seeds = relative_scale_from_seeds(
-            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
-            &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
-        )
-        .expect("seeds from Measure-like fits on the same field must also match");
-
-        let rel = (from_seeds.scale - oracle.scale).abs() / oracle.scale.abs();
-        assert!(
-            rel < 0.005,
-            "scale {} vs oracle {} ({:.4}% off)",
-            from_seeds.scale,
-            oracle.scale,
-            rel * 100.0
-        );
-        assert!(
-            from_seeds.matches as f64 >= 0.8 * oracle.matches as f64,
-            "matched {} vs oracle's {}",
-            from_seeds.matches,
-            oracle.matches
-        );
-    }
-
     #[test]
     fn relative_scale_from_seeds_reports_ln_scale_source_seeds() {
         // A dedicated tracing capture would need this module's own
@@ -3396,7 +2834,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let fits = measure_like_fits(&target, WIDTH, HEIGHT);
@@ -3436,7 +2874,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let identity = identity_map();
@@ -3475,17 +2913,17 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
 
-        let plain = relative_scale_against(
+        let plain = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
             // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean uniformly-scaled field must match");
-        let (diag_result, diag) = relative_scale_against_with_diag(
+        let (diag_result, diag) = against_with_diag(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
             // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
@@ -3535,7 +2973,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let fits = measure_like_fits(&target, WIDTH, HEIGHT);
@@ -3567,16 +3005,6 @@ mod tests {
         assert_eq!(breakdown.in_coverage, breakdown.past_saturation);
     }
 
-    /// Where the bright stars of [`saturated_pair`] sit: every 10th star of
-    /// `star_grid(seed)`.
-    fn bright_positions(seed: u64) -> Vec<(f64, f64)> {
-        star_grid(seed)
-            .iter()
-            .step_by(10)
-            .map(|&(x, y, _)| (x, y))
-            .collect()
-    }
-
     /// The selection pins' field: `star_grid`'s stars, but every 10th one is
     /// bright (amplitude 0.77, peak 0.85 on the reference) - above 0.75 x the
     /// plane maximum yet below the absolute 0.95 guard, so detection keeps it
@@ -3595,18 +3023,6 @@ mod tests {
         let reference = synthetic_star_field(WIDTH, HEIGHT, &ref_stars, FWHM, NOISE, seed + 100);
         let target = synthetic_star_field(WIDTH, HEIGHT, &tgt_stars, FWHM, NOISE, seed + 200);
         (reference, target)
-    }
-
-    /// How many of `diag`'s pairs sit on a bright star of the field.
-    fn bright_in(diag: &[ScaleMatchDiag], seed: u64) -> usize {
-        let bright = bright_positions(seed);
-        diag.iter()
-            .filter(|d| {
-                bright
-                    .iter()
-                    .any(|&(x, y)| (d.ref_x - x).hypot(d.ref_y - y) < 3.0)
-            })
-            .count()
     }
 
     fn measured_inputs<'a>(
@@ -3629,6 +3045,7 @@ mod tests {
                 height: HEIGHT,
                 noise: ref_noise,
                 frames_saturation: None,
+                fit_scale: LN_FIT_SCALE,
             },
             target: SelectionSide {
                 plane: target,
@@ -3636,66 +3053,13 @@ mod tests {
                 height: HEIGHT,
                 noise: tgt_noise,
                 frames_saturation: None,
+                fit_scale: LN_FIT_SCALE,
             },
         }
     }
 
     fn noise_of(plane: &[f32]) -> TileNoise {
         TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, &CLEANING, None))
-    }
-
-    /// L-11: the selection runs on both scale paths. A field with saturated
-    /// stars: the production selection drops exactly the saturated pairs,
-    /// and both paths agree.
-    #[test]
-    fn the_selection_runs_on_the_detection_and_the_seeds_path() {
-        let (reference, target) = saturated_pair(41);
-        let (rn, tn) = (noise_of(&reference), noise_of(&target));
-        let default = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
-        let off = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
-        let prepared = PreparedReferenceChannel::build(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            200,
-            None,
-        );
-        let (_, det_all) = relative_scale_against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &off,
-        )
-        .expect("the unselected detection path must match");
-        assert!(
-            bright_in(&det_all, 41) >= 5,
-            "the bright stars are matched when nothing is selected: {}",
-            bright_in(&det_all, 41)
-        );
-        let (det, det_diag) = relative_scale_against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &default,
-        )
-        .expect("the detection path must match");
-        assert_eq!(det.selection, SelectionRule::Snr);
-        assert!(det.selected < det.matches, "{} of {}", det.selected, det.matches);
-        assert_eq!(bright_in(&det_diag, 41), 0, "relative saturation drops them");
-        assert!((det.scale - 1.25).abs() < 0.01, "scale {}", det.scale);
-
-        let seeds = prepared.outcome.fits.clone();
-        let identity = identity_map();
-        let (from_seeds, seeds_diag) = relative_scale_from_seeds_with_diag(
-            &prepared, &seeds, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            &default,
-        )
-        .expect("the seeds path must match");
-        assert_eq!(from_seeds.selection, SelectionRule::Snr);
-        assert!(from_seeds.selected < from_seeds.matches);
-        assert_eq!(bright_in(&seeds_diag, 41), 0, "on the seeds path too");
-        assert_eq!(from_seeds.selected, det.selected);
-        let rel = (from_seeds.scale - det.scale).abs() / det.scale;
-        assert!(
-            rel < 0.005,
-            "seeds {} vs detection {}",
-            from_seeds.scale,
-            det.scale
-        );
     }
 
     /// T1 (L-23) through the production scale call: stars the
@@ -3706,13 +3070,25 @@ mod tests {
     fn the_reference_frames_mask_drops_its_stars_on_both_scale_paths() {
         let (reference, target) = saturated_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
-        // Six ordinary stars (not the bright ones `saturated_pair` makes).
-        let flagged: Vec<(f64, f64)> = star_grid(41)
-            .iter()
-            .skip(5)
-            .step_by(10)
-            .map(|&(x, y, _)| (x, y))
-            .collect();
+        // The default selection, its SNR cut acting (ruling Z2): the selected plus the masked pairs are the plain count.
+        let selection = LnStarSelection::default();
+        let plain = measured_inputs(&reference, &target, &rn, &tn, selection);
+        let prepared = PreparedReferenceChannel::build(
+            &reference,
+            WIDTH,
+            HEIGHT,
+            &MeasureOptions::for_test(200),
+            None,
+        );
+        let (det, det_diag) = against_with_diag(
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &plain,
+        )
+        .expect("the plain call must match");
+        assert_eq!(det.ref_frames_saturated, 0);
+        // Six of the stars the plain selection keeps (the flagged stars passed the integrated plane's own test, so they
+        // are stars the selection would use).
+        let flagged: Vec<(f64, f64)> = det_diag.iter().step_by(9).take(6).map(|d| (d.ref_x, d.ref_y)).collect();
+        assert_eq!(flagged.len(), 6, "the plain selection holds {} pairs", det_diag.len());
         let map: Vec<f32> = (0..WIDTH * HEIGHT)
             .map(|k| {
                 let (x, y) = ((k % WIDTH) as f64, (k / WIDTH) as f64);
@@ -3725,8 +3101,7 @@ mod tests {
             .collect();
         let mask =
             crate::stacking::ln::reference::reference_saturation_mask(&map, WIDTH, HEIGHT, 0.75);
-        let plain = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
-        let mut masked = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
+        let mut masked = measured_inputs(&reference, &target, &rn, &tn, selection);
         masked.reference.frames_saturation = Some(&mask);
         let in_flagged = |diag: &[ScaleMatchDiag]| {
             diag.iter()
@@ -3737,25 +3112,13 @@ mod tests {
                 })
                 .count()
         };
-        let prepared = PreparedReferenceChannel::build(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            200,
-            None,
-        );
-        let (det, det_diag) = relative_scale_against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &plain,
-        )
-        .expect("the detection path must match");
-        assert_eq!(det.ref_frames_saturated, 0);
         let selected_flagged = in_flagged(&det_diag);
         assert!(selected_flagged >= 5, "the plain selection keeps them: {selected_flagged}");
 
-        let (det_m, det_m_diag) = relative_scale_against_with_diag(
+        let (det_m, det_m_diag) = against_with_diag(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &masked,
         )
-        .expect("the detection path must match with the mask");
+        .expect("the masked call must match");
         assert_eq!(in_flagged(&det_m_diag), 0, "the mask drops them");
         assert_eq!(det_m.ref_frames_saturated, selected_flagged);
         assert_eq!(det_m.selected + det_m.ref_frames_saturated, det.selected);
@@ -3771,6 +3134,45 @@ mod tests {
         assert_eq!(from_seeds.ref_frames_saturated, selected_flagged);
     }
 
+    /// Task 14 r4, ruling Z2: the peak signal-to-noise cut compares the fits (working units) with the noise
+    /// (native units) in one unit system. On a field of bright stars and faint ones (peak SNR 30, under the default
+    /// bar of 40) through the production scale call, the faint stars are measured and then cut, the bright ones pass,
+    /// and the rule is the SNR rule, not the bright-quarter fallback a cut that never passes a star falls to.
+    #[test]
+    fn the_peak_snr_cut_acts_on_the_production_path_and_the_fallback_is_not_taken() {
+        const SIGMA: f32 = 0.001;
+        let bright = star_grid(7);
+        let faint: Vec<(f64, f64, f64)> = bright.iter().map(|&(x, y, _)| (x + 24.0, y + 30.0, 0.03)).collect();
+        // One brighter anchor so the relative-saturation test (a fraction of the plane maximum) drops no star but itself.
+        let anchor = (500.0, 368.0, 0.90);
+        let field = |scale: f64, seed: u64| {
+            let mut stars = scale_stars(&bright, scale);
+            stars.extend(scale_stars(&faint, scale));
+            stars.push(anchor);
+            synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, SIGMA, seed)
+        };
+        let (reference, target) = (field(1.0, 31), field(0.8, 32));
+        let (rn, tn) = (noise_of(&reference), noise_of(&target));
+        let inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
+        let prepared = PreparedReferenceChannel::build(
+            &reference,
+            WIDTH,
+            HEIGHT,
+            &MeasureOptions::for_test(200),
+            None,
+        );
+        let near = |x: f64, y: f64, set: &[(f64, f64, f64)]| set.iter().any(|&(sx, sy, _)| (x - sx).hypot(y - sy) < 3.0);
+        let faint_measured = prepared.outcome.fits.iter().filter(|f| near(f.x, f.y, &faint)).count();
+        assert!(faint_measured >= 30, "the faint stars must reach the selection to be cut: {faint_measured}");
+        let (r, diag) = against_with_diag(&prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs)
+            .expect("the field must match");
+        assert_eq!(r.selection, SelectionRule::Snr, "no star passed the cut: the fallback was taken");
+        assert!(r.selected >= MIN_MATCHES, "selected {}", r.selected);
+        assert_eq!(diag.iter().filter(|d| near(d.ref_x, d.ref_y, &faint)).count(), 0, "a faint star passed the cut");
+        assert!(diag.iter().filter(|d| near(d.ref_x, d.ref_y, &bright)).count() >= MIN_MATCHES);
+        assert!((r.scale - 1.25).abs() < 0.02, "scale {}", r.scale);
+    }
+
     /// The masked diag wrapper is the masked call plus the diag: on the
     /// selection fixture, restricted to its left half, both give one result.
     #[test]
@@ -3781,16 +3183,16 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let allowed: Vec<bool> = (0..WIDTH * HEIGHT).map(|i| i % WIDTH < WIDTH / 2).collect();
         let inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
-        let plain = relative_scale_against_masked(
+        let plain = against_masked(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &allowed, &inputs,
         )
         .expect("the masked call must match");
-        let (with_diag, diag) = relative_scale_against_masked_with_diag(
+        let (with_diag, diag) = against_masked_with_diag(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &allowed, &inputs,
         )
         .expect("the masked diag call must match");
@@ -3807,12 +3209,12 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let run = |selection: LnStarSelection| {
             let inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
-            relative_scale_against(
+            against(
                 &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
             )
             .expect("the field must match")
@@ -3852,7 +3254,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let run = |estimator: LnFluxEstimator| {
@@ -3860,7 +3262,7 @@ mod tests {
                 measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
             inputs.estimator = estimator;
             inputs.aperture = LnAperture::Fwhm3;
-            relative_scale_against(
+            against(
                 &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
             )
             .expect("the field must match")
@@ -3901,14 +3303,14 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let run = |estimator: LnFluxEstimator| {
             let mut inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
             inputs.estimator = estimator;
             inputs.aperture = LnAperture::Fwhm2;
-            relative_scale_against(
+            against(
                 &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
             )
             .expect("the field must match")
@@ -3951,7 +3353,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let run = |aperture: LnAperture| {
@@ -3960,7 +3362,7 @@ mod tests {
             inputs.aperture = aperture;
             inputs.reference_present = &ref_mask;
             inputs.target_present = &tgt_mask;
-            relative_scale_against(
+            against(
                 &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
             )
             .expect("the 2F sample must form")
@@ -3980,7 +3382,7 @@ mod tests {
         let mut inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
         inputs.estimator = LnFluxEstimator::CommonAperture;
         inputs.aperture = LnAperture::GrowthCurve;
-        let open = relative_scale_against(
+        let open = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
         )
         .expect("the open field must match");
@@ -4006,7 +3408,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let mut inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
@@ -4014,7 +3416,7 @@ mod tests {
         inputs.aperture = LnAperture::GrowthCurve;
         inputs.reference_present = &ref_mask;
         inputs.target_present = &tgt_mask;
-        let err = relative_scale_against(
+        let err = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
         )
         .expect_err("a 100 x 100 corner cannot hold 20 whole apertures");
@@ -4039,7 +3441,7 @@ mod tests {
         // The PSF-signal path keeps its own variant and text.
         let mut psf = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
         psf.target_present = &tgt_mask;
-        assert!(relative_scale_against(
+        assert!(against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &psf,
         )
         .is_ok());
@@ -4074,7 +3476,7 @@ mod tests {
             &reference,
             WIDTH,
             HEIGHT,
-            200,
+            &MeasureOptions::for_test(200),
             None,
         );
         let mut inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
@@ -4082,7 +3484,7 @@ mod tests {
         inputs.aperture = LnAperture::GrowthCurve;
         inputs.reference_present = &ref_mask;
         inputs.target_present = &tgt_mask;
-        let r = relative_scale_against(
+        let r = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
         )
         .expect("the 2F sample must form");
@@ -4092,7 +3494,7 @@ mod tests {
         assert_ne!(r.growth_factor, Some(1.0), "c is kept as computed");
         // Not the growth arm: no count.
         inputs.aperture = LnAperture::Fwhm2;
-        let plain = relative_scale_against(
+        let plain = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
         )
         .unwrap();
@@ -4104,10 +3506,140 @@ mod tests {
             i.aperture = LnAperture::GrowthCurve;
             i
         };
-        let open = relative_scale_against(
+        let open = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &open_inputs,
         )
         .unwrap();
         assert!(open.growth_pairs.unwrap() > 4, "{:?}", open.growth_pairs);
+    }
+
+    // ---- The truth test of the one path (Task 14, controller rulings 2026-12-13) --------------------------------------
+
+    /// Plane size and star grid of the truth field: 44 x 23 = 1012 stars.
+    const TRUTH_W: usize = 2048;
+    const TRUTH_H: usize = 1600;
+
+    /// A field of 1012 Moffat (beta 4, FWHM 4 px) stars on a 2048 x 1600 plane, jittered grid, log-uniform aperture
+    /// SNR 30 to 500 (SNR of the flux in a circle of radius 2 FWHM over the plane's own noise), sky 0.08, `sigma` 0.001
+    /// noise. `k` scales every star's flux (the sky and the noise do not move); `noise_seed` seeds the noise.
+    fn truth_field(k: f64, noise_seed: u64) -> Vec<f32> {
+        const SIGMA: f32 = 0.001;
+        const FWHM_PX: f64 = 4.0;
+        const BETA: f64 = 4.0;
+        let alpha = moffat_alpha_for_fwhm(FWHM_PX, BETA);
+        let n_ap = PI * (2.0 * FWHM_PX).powi(2);
+        // The stars are one fixed set: the rng below is not seeded by `noise_seed`.
+        let mut rng = SplitMix64(0x7121_0001);
+        let mut stars = Vec::new();
+        for j in 0..23 {
+            for i in 0..44 {
+                let x = 24.0 + i as f64 * 46.0 + (rng.next_f64() - 0.5) * 16.0;
+                let y = 30.0 + j as f64 * 68.0 + (rng.next_f64() - 0.5) * 16.0;
+                let snr = 30.0 * (500.0f64 / 30.0).powf(rng.next_f64());
+                let flux = k * snr * SIGMA as f64 * n_ap.sqrt();
+                let amp = flux * (BETA - 1.0) / (PI * alpha * alpha);
+                stars.push(MoffatStar { x, y, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 });
+            }
+        }
+        assert!(stars.len() >= 1000);
+        let mut data = moffat_field(TRUTH_W, TRUTH_H, &stars, BETA, 0.08);
+        add_noise(&mut data, SIGMA, noise_seed);
+        data
+    }
+
+    /// One truth run: for each of the two known scales (target flux x 0.8 gives the scale 1.25, x 1.25 gives 0.8) and
+    /// `seeds` noise draws (reference noise 100 + i, target 200 + i: fixed, so the run is deterministic), the error
+    /// (measured / truth - 1) of the production estimator (common aperture with the growth curve, the default star
+    /// selection). Prints per scale the mean, the SD and the standard error of the mean. Returns, per scale, the
+    /// errors in order. `with_arms` also prints two other arms (production without selection, PSF signal) per scale.
+    fn truth_run(seeds: u64, with_arms: bool) -> Vec<(f64, Vec<f64>)> {
+        let (w, h) = (TRUTH_W, TRUTH_H);
+        let measure = MeasureOptions::for_test(9000);
+        let present = FiniteMask::all(w, h);
+        let noise_of_plane =
+            |p: &[f32]| TileNoise::from_table(&TileTable::measure(p, w, h, &CLEANING, None));
+        let mut out = Vec::new();
+        for (target_flux, truth) in [(0.8, 1.25), (1.25, 0.8)] {
+            let all_arms: [(&str, LnFluxEstimator, LnAperture, LnStarSelection); 3] = [
+                ("production", LnFluxEstimator::CommonAperture, LnAperture::GrowthCurve, LnStarSelection::default()),
+                ("production, no selection", LnFluxEstimator::CommonAperture, LnAperture::GrowthCurve, LnStarSelection::OFF),
+                ("psf signal, no selection", LnFluxEstimator::PsfSignal, LnAperture::Fwhm3, LnStarSelection::OFF),
+            ];
+            let arms = if with_arms { &all_arms[..] } else { &all_arms[..1] };
+            let mut errors: Vec<Vec<f64>> = vec![Vec::new(); arms.len()];
+            for seed in 0..seeds {
+                let reference = truth_field(1.0, 100 + seed);
+                let target = truth_field(target_flux, 200 + seed);
+                let (rn, tn) = (noise_of_plane(&reference), noise_of_plane(&target));
+                let prepared = PreparedReferenceChannel::build(&reference, w, h, &measure, None);
+                for (a, (name, estimator, aperture, selection)) in arms.iter().enumerate() {
+                    let inputs = ScaleInputs {
+                        selection: *selection,
+                        estimator: *estimator,
+                        aperture: *aperture,
+                        reference_present: &present,
+                        target_present: &present,
+                        reference: SelectionSide { plane: &reference, width: w, height: h, noise: &rn, frames_saturation: None, fit_scale: LN_FIT_SCALE },
+                        target: SelectionSide { plane: &target, width: w, height: h, noise: &tn, frames_saturation: None, fit_scale: LN_FIT_SCALE },
+                    };
+                    let r = against(&prepared, &target, w, h, measure.max_stars, 4.0, 0.3, false, None, &inputs)
+                        .unwrap_or_else(|e| panic!("{name}: scale {truth} seed {seed}: {e}"));
+                    let err = r.scale / truth - 1.0;
+                    println!(
+                        "truth {truth} {name:26} seed {seed}: scale {:.5} error {:+.4} % (matches {}, selected {}, rejected {})",
+                        r.scale, err * 100.0, r.matches, r.selected, r.rejected
+                    );
+                    errors[a].push(err);
+                }
+            }
+            for (a, (name, ..)) in arms.iter().enumerate() {
+                let n = errors[a].len() as f64;
+                let mean = errors[a].iter().sum::<f64>() / n;
+                let sd = if n > 1.0 {
+                    (errors[a].iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()
+                } else {
+                    0.0
+                };
+                println!(
+                    "truth {truth} {name:26} n {n}: MEAN {:+.4} %, SD {:.4} %, SE {:.4} %",
+                    mean * 100.0, sd * 100.0, sd / n.sqrt() * 100.0
+                );
+            }
+            out.push((truth, errors.swap_remove(0)));
+        }
+        out
+    }
+
+    fn mean_sd_se(e: &[f64]) -> (f64, f64, f64) {
+        let n = e.len() as f64;
+        let mean = e.iter().sum::<f64>() / n;
+        let sd = (e.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        (mean, sd, sd / n.sqrt())
+    }
+
+    /// The truth test of the one path, and the proof that the seeds calibration of ruling C-14 is not missed: a pair of
+    /// planes with a KNOWN flux ratio, 1012 Moffat beta 4 stars over SNR 30 to 500 with sky and noise. The scale the
+    /// production estimator returns must have |mean error| <= 0.1 % per scale over 100 noise draws, and the mean's
+    /// standard error must be <= 0.035 % (the gate has the power to see a 0.1 % bias). Too slow for the debug suite:
+    /// run once with `--release --ignored --nocapture` (output cited in the commit body); the sanity twin below stays.
+    #[test]
+    #[ignore = "release truth run"]
+    fn ln_scale_recovers_a_known_scale_within_a_tenth_of_a_percent() {
+        for (truth, errors) in truth_run(100, true) {
+            let (mean, sd, se) = mean_sd_se(&errors);
+            println!("GATE truth {truth}: mean {:+.4} %, SD {:.4} %, SE {:.4} % over {} seeds", mean * 100.0, sd * 100.0, se * 100.0, errors.len());
+            assert!(se <= 0.00035, "scale {truth}: the standard error {:.4} % is over 0.035 %: the gate lacks power", se * 100.0);
+            assert!(mean.abs() <= 0.001, "scale {truth}: the mean error is {:+.4} %, over 0.1 %", mean * 100.0);
+        }
+    }
+
+    /// The in-suite twin of the truth test: 3 noise draws per scale, every error within 1 % of the truth.
+    #[test]
+    fn ln_scale_is_near_a_known_scale_on_three_draws() {
+        for (truth, errors) in truth_run(3, false) {
+            for e in &errors {
+                assert!(e.abs() <= 0.01, "scale {truth}: error {:+.4} % over 1 %", e * 100.0);
+            }
+        }
     }
 }
