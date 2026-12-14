@@ -88,16 +88,16 @@ struct Computed {
 
 /// The recorded rows, upstream first. A row is recorded by hand (see the module doc).
 const GOLDENS: &[Golden] = &[
-    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion), rows recorded at rustafits 1.9.0 (a8e6b79); `Cargo.lock` now locks rustafits 1.10.0 (`MEASURE_VERSION` 8 unchanged) and the rows hold unchanged.
-    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x15dfd60956642ce3 },
-    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
+    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion): the stages the one yardstick changed (measure, register, ln_model, integrate, snr_gain, pipeline) re-recorded at rustafits a41b70b (`MEASURE_VERSION` 9, branch feat/one-yardstick); the other rows hold from rustafits 1.9.0 (a8e6b79). The x86_64 rows below are still the 0.3.0 ones: they are re-recorded from one CI run (the common run after the workspace builds again).
+    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x59dc8a4f83b5df70 },
+    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x9e7bb9b8e0bf1ed0 },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
     Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 6), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x5481d4324684baf9 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
     Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 4)], checksum: 0xeb9895c1d88f9741 },
-    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xcad258e262200dce },
+    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 3), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0xa471f2dc6c12c870 },
     Golden { stage: "drizzle", platform: "aarch64-macos", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
@@ -109,7 +109,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 6), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 4), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 3), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x57f79534a3ac7583 },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand.
     Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xfafe9a98e9d255cb },

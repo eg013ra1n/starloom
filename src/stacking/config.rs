@@ -472,7 +472,7 @@ pub fn measurement_subtree_with_fits_artifact_version(
 /// Folds starloom's [`MEASURE_STAGE_VERSION`] into a subtree that reads the measure stage's numbers, as
 /// `measureStageVersion`, only when it is not 1: at 1 the key is absent, so every hash keeps the bytes it had before
 /// the version existed (starloom phase 1, P1-R1). A bump recomputes the measurement, registration and normalization
-/// artifacts, and is raised together with `PASS1_ARTIFACT_VERSION`.
+/// artifacts.
 // doc(hidden): public only for Athenaeum core's pinned hash tests; a stage hash built at another version
 // is not API, so the CLI never calls it.
 #[doc(hidden)]

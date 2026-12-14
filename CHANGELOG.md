@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
+is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
+again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
+`MEASURE_VERSION` 9. Versions that move: `MEASURE_STAGE_VERSION` 2, `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 2, `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
+`PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
+
+### Changed
+
+- **One star list per frame.** `measure` fits each star once and keeps that list; every figure of the frame is read from
+  it: the FWHM, eccentricity and SNR, the PSF-signal weight, the common star set, the seeds of local normalization and
+  the stars registration matches. Before, a frame was measured twice (a first pass to pick a group Moffat beta, a second
+  at that beta), and registration and normalization ran detections of their own, so one frame could carry several
+  different star counts and widths. Now they agree by construction. Frames of one set no longer share a fitted beta.
+- **Not measured is explicit.** A frame with fewer than ten voting stars gets no FWHM, eccentricity or beta: they are
+  empty (`null` in `measure.json`, an empty cell in `measure.csv`), never 0, and the frame is not measured. The weight
+  selection leaves it out with the reason "not measured", a set maximum FWHM or eccentricity never passes it, and it is
+  never ranked as the sharpest frame. A master's figures in the stack statistics and the drizzle statistics are
+  explicit in the same way (`null` when not measured); a stored document with numbers still reads.
+- **One PSF weight per frame.** An OSC frame's three channels carry the same PSF-signal weight, computed from the
+  frame's one list and its noise; noise-family weights stay per channel. The common star set has one member per frame
+  and reads weight-1 voters; the SNR gain reads weight-1 voters only, and a pair with a side that is not measured is not
+  measured (gain 0, with the reason).
+- **Registration reads the frame's list.** `register` runs no star detection of its own: it reads the frame's `.athf`
+  list (a missing list is an error that names the frame), and a reference outside the stack is measured on the fly with
+  the stack's Measure options. Local normalization seeds from the same list and refits with the one fit on the native
+  plane; its seeds calibration is gone. The issue #4 retry below runs on these lists.
+- **OSC frames are measured on the mosaic.** `calibrate` always keeps the calibrated mosaic beside a debayered frame
+  (`c_<stem>.fits` next to `c_<stem>_d.fits`), and `measure` reads it; a debayered frame whose mosaic is missing is an
+  error, never a silent fall back to the debayered planes. The file decides what a frame is (planes, Bayer pattern,
+  `SLM_CDBM`), never its name. A calibration that writes a frame without a debayer removes the stale `_d` frame an
+  earlier run left beside it.
+- **The star limit and the detection threshold.** `measurement.maxStars` is the stacking star limit, counted in voting
+  stars: default 9000, 10 to 1 000 000 (`--set` refuses a value outside the range; a stored config is clamped with a
+  warning). `measurement.detectionThreshold` is the detection threshold in sigma, default 6, clamped to 2..20. Before, the
+  threshold that reached the detector was the old `seedThreshold`; a stored config without the new key takes its
+  `seedThreshold`.
+
+### Breaking
+
+- **Config keys removed.** `measurement.psfModel`, `seedSource`, `seedDetector`, `seedThreshold`, `seedPrefilter`,
+  `fitStars` and `detectionSigma`, and `normalization.local.psfModel`. A stored config or an Athenaeum stacking config
+  that still has them loads, and the keys are dropped; `--set` of one of them is refused as an unknown key.
+- **Command line.** `--psf` is removed from `measure` and `run` (it exits 2 as an unknown argument). `--keep-mosaic`
+  is still accepted, hidden, and warns that it is implied.
+- **`.athf` version 4.** Each star record stores the vote SNR and the weight and its flags carry the voter, block and
+  Gaussian bits; the header gains the frame's `whole` flag. A version 3 file is refused (measure again).
+- **`measure.json` version 2.** The group beta and the one-pass leftovers are gone, the figures may be `null`, and a
+  version 1 report is refused. `normalize.json` is version 3 (it no longer records a reference beta or calibration
+  frames) and still reads versions 1 and 2.
+- **Registration and normalization stage hashes move** (the measurement subtree has the new keys and the stage version),
+  so every cached registration and normalization is redone once.
+- **Library API.** Removed: the pass-1 artifact, seed sources, the group beta, the structure and prefilter modules, the
+  seeds calibration and its types, and `register::detect::detect_stars`. `MeasureOptions` has no `Default` (use the
+  constructor or `for_test`). `GroupStats::master_fwhm_px`, `master_eccentricity` and the drizzle statistics' `fwhm_px`
+  and `eccentricity` are `Vec<Option<f64>>`. `normalize_frame` and the LN reference builders take the stack's
+  `MeasureOptions`; `read_fits` returns the list with its `whole` flag and `write_fits` takes it.
+
 ### Fixed
 
 - **Registration of a frame with far fewer stars than the reference** (issue #4). The quad seed matched the whole star

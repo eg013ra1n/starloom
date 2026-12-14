@@ -110,7 +110,7 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
     assert_eq!(report.frames.len(), 3);
     assert!(report.frames.iter().all(|f| f.hot_pixels_replaced.is_some()), "the hot-pixel pass ran from the built master dark");
 
-    // `measure` on star frames, two passes with a spilled first pass: the fits and the fan-out run on the caller's pool.
+    // `measure` on star frames, one pass, one star list per frame: the fits and the fan-out run on the caller's pool.
     // The frames are one star field moved by a few pixels, so `register` can align them.
     let stars = tmp.path().join("stars");
     std::fs::create_dir_all(&stars).unwrap();
