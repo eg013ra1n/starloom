@@ -2,8 +2,8 @@
 //!
 //! Nothing reads it back to compare (P2-R24); `stack` reads its per-frame statuses and its group status. It records what
 //! Athenaeum's local-normalization hashes fold: the anchor,
-//! the frames the LN reference was built from (ranked as the stage ranked them), the frames the seeds calibration was
-//! measured over and its factor `k` per plane, plus the LN scale. A later command finds a frame's `.athln` by its name
+//! the frames the LN reference was built from (ranked as the stage ranked them), plus the LN scale. (Versions before 3 also
+//! carried the frames of the seeds calibration and its factor `k` per plane; they decode and are ignored.) A later command finds a frame's `.athln` by its name
 //! ([`athln_path`](crate::pipeline::athln_path)).
 //!
 //! Versions 1 and 2 are read. Version 1 also recorded `referenceBeta`, the β the reference was fitted at; version 2 does
@@ -77,8 +77,9 @@ pub struct NormalizeFrame {
     pub scale: Option<f64>,
     /// The star pairs the scale rests on (summed over planes), when normalized.
     pub matches: Option<usize>,
-    /// `seeds` (Measure's fits seeded the scale) or `detected` (at least one plane fell back to detection), when
-    /// normalized.
+    /// `seeds` (the frame's stored list seeded the scale), when normalized. Task 14 removed the detection fallback, so
+    /// `detected` is no longer written; the field stays a free string so a report written before it, carrying
+    /// `detected`, still decodes.
     pub scale_source: Option<String>,
     /// The overlap with the LN reference, 0 to 1, for [`FrameStatus::GlobalLowOverlap`].
     pub overlap: Option<f64>,

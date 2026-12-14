@@ -47,7 +47,7 @@ impl FrameKey {
 ///   `\\?\UNC\server\share\a.fit` is `\\server\share\a.fit`;
 /// - a path that begins with two separators (a network share) keeps that mark, so `\\server\share` is never taken for
 ///   the relative `server\share`;
-/// - every character is folded by [`fold_char`], which approximates the upcase table NTFS compares names with.
+/// - every character is folded by `fold_char`, which approximates the upcase table NTFS compares names with.
 pub fn windows_key(path: &str) -> String {
     let path = path.replace('/', "\\");
     let verbatim_share = path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"));

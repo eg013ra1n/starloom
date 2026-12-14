@@ -65,7 +65,7 @@ pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool
 const FWHM_TO_SIGMA: f64 = 2.354_820_045_030_949_3;
 
 /// Turn the frame's star list into its registration stars (spec 5.3): the weight-1 fits chosen by the stored flags
-/// and never by testing a weight (F2 #8), [`passes_register_cuts`] applied per fit, sorted brightest-first and
+/// and never by testing a weight (F2 #8), `passes_register_cuts` applied per fit, sorted brightest-first and
 /// truncated to `max_stars`.
 ///
 /// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every accepted fit. A
@@ -199,10 +199,9 @@ mod tests {
         assert_eq!((s.x, s.y), (fit.x, fit.y));
         // Ruling C-18, item 2: native domain (`fit.signal / ADU_SCALE`),
         // the SAME domain the old detector stored (`s.flux / ADU_SCALE`) —
-        // not the raw ADU-scaled `fit.signal`, which `ln::scale::to_seed`
-        // (and any other caller reading `Star.flux` absolutely, not just
-        // as a same-list ranking key) would otherwise read ~65535x too
-        // large.
+        // not the raw ADU-scaled `fit.signal`, which any caller reading
+        // `Star.flux` absolutely (not just as a same-list ranking key)
+        // would otherwise read ~65535x too large.
         assert_eq!(s.flux, fit.signal / ADU_SCALE as f64);
         assert!(
             s.flux < 2.0,

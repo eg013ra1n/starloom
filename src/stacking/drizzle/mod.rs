@@ -325,10 +325,9 @@ impl From<IntegrationError> for DrizzleError {
 /// Peak RAM [`drizzle_group`] needs — ruling R-M3-7, AMENDED by ruling
 /// R-M3-16 (was R-M3-15 through fix round 1; renumbered B5, M3 final fix
 /// wave, which folds in two more allocations the review found still
-/// unaccounted: the single-pass star detector's own working copy inside
-/// `measure_plane`'s `detect_fast_data` call — a `lum` buffer the same size
-/// as `measure_plane`'s own scaled copy, always made (mono `channels == 1`
-/// call) regardless of seed source — and one frame's `RejBitmap` held in RAM
+/// unaccounted: a second plane-sized working copy inside `measure_plane`
+/// (written for the single-pass detector's `lum` buffer, which no longer
+/// exists; the allowance is kept) — and one frame's `RejBitmap` held in RAM
 /// while `deposit_band` reads it (`channels * height * ceil(width / 64) * 8`
 /// bytes; at most one is ever live at a time — a fresh frame's bitmap
 /// replaces the last). Fix round 1's own amendment (originally R-M3-15)
@@ -373,7 +372,7 @@ pub fn estimate_memory_bytes(
         need += channels as u64 * out_w * out_h * 4;
     }
     need += out_w * out_h * 4; // measure_plane's own ADU-scaled copy
-    need += out_w * out_h * 4; // B5: detect_fast_data's own `lum` working copy
+    need += out_w * out_h * 4; // B5: a second plane-sized working copy (the retired detector's `lum`; allowance kept)
                                // Task 13c L2: TWO source planes live at once — the one being deposited
                                // and the next frame's, which the prefetch helper has read (or is
                                // reading) meanwhile.

@@ -809,6 +809,54 @@ mod tests {
     use super::*;
     use crate::test_support::capture_logs;
 
+    /// Task 14: `normalization.local.psfModel` (the one fit has no model choice) is accepted on decode and dropped,
+    /// whatever its shape; the config reads as if it had never been there and does not write it back.
+    #[test]
+    fn a_config_with_local_psf_model_decodes() {
+        let with: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "scale": 512, "psfModel": { "moffat4": null } } }
+        }))
+        .expect("a config with a local psfModel decodes");
+        let without: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "scale": 512 } }
+        }))
+        .unwrap();
+        assert_eq!(with, without);
+        let plain: AlgorithmConfig =
+            serde_json::from_value(serde_json::json!({ "normalization": { "local": {} } })).unwrap();
+        assert!(with.normalization.local.enabled);
+        assert_eq!(with.normalization.local.scale, 512);
+        for shape in [serde_json::json!("moffat4"), serde_json::json!(3), serde_json::Value::Null] {
+            let odd: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+                "normalization": { "local": { "psfModel": shape } }
+            }))
+            .expect("a psfModel of any shape decodes");
+            assert_eq!(odd, plain);
+        }
+        let written = serde_json::to_string(&with).unwrap();
+        assert!(!written.contains("psfModel"), "{written}");
+    }
+
+    /// Task 14: the LN hashes fold no β and no PSF model: a config that still carries `psfModel` hashes as one that
+    /// never did, and nothing in the folded subtree names a model or a β.
+    #[test]
+    fn the_ln_hash_folds_no_beta() {
+        let with: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "psfModel": { "moffat": 3.0 }, "referenceBeta": 3.0 } }
+        }))
+        .unwrap();
+        let without: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true } }
+        }))
+        .unwrap();
+        let (a, b) = (normalization_subtree(&with), normalization_subtree(&without));
+        assert_eq!(a, b);
+        let text = a.to_string().to_lowercase();
+        for word in ["beta", "psfmodel", "moffat"] {
+            assert!(!text.contains(word), "the subtree names {word}: {text}");
+        }
+    }
+
     /// A whole Athenaeum stacking configuration document parses into the algorithm sections: the other sections
     /// (grouping, reference, output, paths and the version) are ignored, and the seven it reads come out as the defaults.
     #[test]

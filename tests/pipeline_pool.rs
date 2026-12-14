@@ -149,8 +149,8 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
     let in_stack = register(&ctx, &frames, &report, &ReferenceChoice::Auto, &cfg, false).unwrap();
     assert!(in_stack.transforms.frames.iter().all(|t| t.ok));
 
-    // `normalize` builds the LN reference (an integration and its saturation map), models its background, detects and fits
-    // its stars, measures the seeds calibration and normalizes every frame, all on the caller's pool.
+    // `normalize` builds the LN reference (an integration and its saturation map), models its background, measures and fits
+    // its stars once with the one fit, and normalizes every frame from its stored list, all on the caller's pool.
     let normalized = normalize(&ctx, &frames, &report, &in_stack, &cfg).unwrap();
     assert!(
         normalized.frames.iter().all(|f| f.athln.is_some()),

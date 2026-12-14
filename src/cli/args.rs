@@ -1,7 +1,7 @@
 //! The command line's grammar: one struct per command, the global flags, and the short flags that are sugar for a
 //! `--set`.
 //!
-//! Every short flag that changes the algorithm is one `--set path=value` ([`sugar`](MeasureArgs::sugar) on each
+//! Every short flag that changes the algorithm is one `--set path=value` (the `sugar` method on each
 //! command), and the command's log file holds the effective config at debug level, so what a flag did is on record. A
 //! flag that is not a config value (a file to read, a place to write, `--gain`) is not sugar.
 //!

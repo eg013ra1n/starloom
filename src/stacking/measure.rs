@@ -594,7 +594,7 @@ fn list_plane(n_planes: usize) -> usize {
     1.min(n_planes.saturating_sub(1))
 }
 
-/// The one multi-plane entry: the frame's ONE star list (a mosaic's green sites, else the plane [`list_plane`] names as
+/// The one multi-plane entry: the frame's ONE star list (a mosaic's green sites, else the plane `list_plane` names as
 /// the one path measures a plane), mapped onto every plane's [`ChannelMeasurement`]. The star-derived fields are the
 /// list's and equal on every channel; the noise-family fields are each plane's own (the list plane's are the module's;
 /// the mosaic's list is read on its green phase, and the planes read their own).

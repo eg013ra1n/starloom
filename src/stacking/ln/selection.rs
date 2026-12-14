@@ -1,13 +1,13 @@
 //! The star selection for the LN scale (spec 2026-10-04 §3, L-11, L-12,
 //! L-14): relative saturation, peak SNR, the brightest by the reference's
 //! flux, capped on PAIRS, and the bright-quarter fallback. It runs after
-//! pairing and before the flux ratio, on both scale paths, both
-//! estimators, both seeds-calibration arms and the local-scale input — all
-//! through `scale.rs`'s two `_core` bodies.
+//! pairing and before the flux ratio, in legacy and masked mode, for both
+//! estimators and the local-scale input — all through `scale.rs`'s `relative_scale_from_seeds_core`, on the
+//! refit of the frame's one list.
 
 use super::aperture::FiniteMask;
 use super::background::TileNoise;
-use super::scale::MIN_MATCHES;
+use super::scale::{LN_FIT_SCALE, MIN_MATCHES};
 use super::LnError;
 use crate::stacking::integrate::LnStarSelection;
 use crate::stacking::psf_signal::StarFit;
@@ -47,7 +47,7 @@ impl SaturationMask {
     }
 }
 
-/// One side of a pair: the plane the scale reads (sanitized for detection),
+/// One side of a pair: the plane the scale reads (sanitized of NaN),
 /// and its background model's noise and maximum.
 #[derive(Clone, Copy)]
 pub struct SelectionSide<'a> {
@@ -71,7 +71,35 @@ pub struct SelectionSide<'a> {
     /// are `Domain::Calibrated`, so production sets [`crate::stacking::measure::ADU_SCALE`]; a side whose fits are
     /// already native sets 1.0. The peak signal-to-noise cut divides `peak5 - background` by it, so the
     /// comparison with the native noise is made in one unit system, here.
-    pub fit_scale: f64,
+    ///
+    /// Private: a side is built by [`SelectionSide::from_the_one_fit`] (production, sets [`LN_FIT_SCALE`]) or
+    /// [`SelectionSide::native`] (hand-built, 1.0), so the factor is set in one place per kind.
+    fit_scale: f64,
+}
+
+impl<'a> SelectionSide<'a> {
+    /// A side whose fits are the one fit's, in working units: `fit_scale` is [`LN_FIT_SCALE`], the factor LN's fit
+    /// options ([`super::scale::ln_fit_options`]) put on every intensity. Every production side is built here.
+    pub fn from_the_one_fit(
+        plane: &'a [f32],
+        width: usize,
+        height: usize,
+        noise: &'a TileNoise,
+        frames_saturation: Option<&'a SaturationMask>,
+    ) -> Self {
+        Self { plane, width, height, noise, frames_saturation, fit_scale: LN_FIT_SCALE }
+    }
+
+    /// A hand-built side whose fits are already native (`fit_scale` 1.0): a test's synthetic fits, not the one fit's.
+    pub fn native(
+        plane: &'a [f32],
+        width: usize,
+        height: usize,
+        noise: &'a TileNoise,
+        frames_saturation: Option<&'a SaturationMask>,
+    ) -> Self {
+        Self { plane, width, height, noise, frames_saturation, fit_scale: 1.0 }
+    }
 }
 
 /// Which rule produced the candidate list: stars that pass the peak signal-to-noise cut, or the
@@ -328,14 +356,7 @@ mod tests {
     }
 
     fn side<'a>(plane: &'a [f32], noise: &'a TileNoise) -> SelectionSide<'a> {
-        SelectionSide {
-            plane,
-            width: W,
-            height: H,
-            noise,
-            frames_saturation: None,
-            fit_scale: 1.0,
-        }
+        SelectionSide::native(plane, W, H, noise, None)
     }
 
     /// A 5 × 5 core of `v` centred on the fit (a real core, not a hot pixel:
@@ -417,7 +438,6 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&mask),
-                fit_scale: 1.0,
                 ..side(&integrated, &ref_noise)
             },
             &side(&target, &tgt_noise),
@@ -448,7 +468,6 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&full),
-                fit_scale: 1.0,
                 ..side(&plane, &noise)
             },
             &side(&plane, &noise),
@@ -464,7 +483,6 @@ mod tests {
             &tf,
             &SelectionSide {
                 frames_saturation: Some(&full),
-                fit_scale: 1.0,
                 ..side(&plane, &noise)
             },
             &side(&plane, &noise),
@@ -545,19 +563,17 @@ mod tests {
     }
 
     /// Ruling Z2: the one fit's intensities are in working units (native x `fit_scale`) and the noise is native; the
-    /// cut divides the factor out. The same SNR-30 and SNR-50 stars as above, written in working units on a side with
-    /// `fit_scale` 65 535, are cut and kept alike; with the factor left at 1.0 every star would pass (the unit mix).
+    /// cut divides the factor out. The same SNR-30 and SNR-50 stars as above, written in working units on a side built
+    /// the way production builds it ([`SelectionSide::from_the_one_fit`]), are cut and kept alike; on a side built
+    /// native (factor 1.0) every star would pass (the unit mix).
     #[test]
     fn peak_snr_compares_working_unit_fits_with_native_noise_in_one_unit_system() {
         const S: f64 = 65_535.0;
+        assert_eq!(LN_FIT_SCALE, S, "the working-per-native factor of a Calibrated fit");
         let noise = TileNoise::uniform(0.001, 1.0);
         let plane = flat();
         let working = |native: f64| native * S;
-        let scaled_side = |fit_scale: f64| SelectionSide {
-            fit_scale,
-            ..side(&plane, &noise)
-        };
-        let run = |fit_scale: f64, target_excess: f64| {
+        let run = |production: bool, target_excess: f64| {
             let mut rf = clean(26);
             let mut tf = clean(26);
             for f in rf.iter_mut().chain(tf.iter_mut()) {
@@ -565,25 +581,24 @@ mod tests {
                 f.peak5 = working(0.3);
             }
             tf[25].peak5 = working(0.1 + target_excess);
-            rank_candidates(
-                &diagonal(26),
-                &rf,
-                &tf,
-                &scaled_side(fit_scale),
-                &scaled_side(fit_scale),
-                &LnStarSelection::default(),
-            )
-            .unwrap()
+            let side = || {
+                if production {
+                    SelectionSide::from_the_one_fit(&plane, W, H, &noise, None)
+                } else {
+                    SelectionSide::native(&plane, W, H, &noise, None)
+                }
+            };
+            rank_candidates(&diagonal(26), &rf, &tf, &side(), &side(), &LnStarSelection::default()).unwrap()
         };
-        let cut = run(S, 0.03); // native SNR 30 < 40
+        let cut = run(true, 0.03); // native SNR 30 < 40
         assert_eq!(cut.rule, SelectionRule::Snr);
         assert!(!cut.ranked.contains(&(25, 25)));
         assert_eq!(cut.ranked.len(), 25);
-        let kept = run(S, 0.05); // native SNR 50
+        let kept = run(true, 0.05); // native SNR 50
         assert!(kept.ranked.contains(&(25, 25)));
         assert_eq!(kept.ranked.len(), 26);
         // Mixed units: the faint star passes on a wrong factor.
-        assert!(run(1.0, 0.03).ranked.contains(&(25, 25)));
+        assert!(run(false, 0.03).ranked.contains(&(25, 25)));
     }
 
     #[test]

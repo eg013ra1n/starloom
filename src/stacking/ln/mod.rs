@@ -203,16 +203,16 @@ pub enum LnError {
     /// unless its rejection algorithm is not `local`, in which case the frame
     /// keeps global normalization instead and this is logged as a warning.
     TooFewMatches {
-        /// Star pairs that survived matching (fewer than the minimum of 20).
+        /// Star pairs that survived matching (fewer than the minimum of 20); when the frame's own list is shorter than
+        /// the minimum, the stars it lists (no pairing runs then).
         matches: usize,
     },
     /// The common aperture (spec §4.1) could not measure [`scale::MIN_MATCHES`]
     /// pairs: `valid` pairs had a whole circle and a half-present sky annulus
     /// on both frames out of `matched` valid PSF-signal pairs
     /// (`fwhm_known = false`: no finite fitted FWHM sized the aperture at
-    /// all). Treated exactly like [`Self::TooFewMatches`] everywhere (seeds
-    /// fall back to detection, the run excludes the frame); only the text
-    /// differs, so the cause is named.
+    /// all). Treated exactly like [`Self::TooFewMatches`] everywhere (the run
+    /// excludes the frame); only the text differs, so the cause is named.
     CommonApertureShortfall {
         /// Pairs with a whole circle and a half-present sky annulus on both frames.
         valid: usize,
@@ -328,43 +328,31 @@ pub struct LnFrameOutcome {
     /// Wall time (ms) writing the `.athln` sidecar — once for the whole
     /// frame, not per channel.
     pub write_ms: u64,
-    /// Of `scale_ms`, how much was the target's own star detection inside
-    /// `scale::relative_scale_against` (perf tier A Task 0, audit §3.1) —
-    /// summed across every channel, same contract as `scale_ms` itself.
+    /// Of `scale_ms`, how much was mapping and pre-selecting the target's seeds from the frame's list inside
+    /// [`scale::relative_scale_from_seeds`] (the step that was a detection before Task 14; perf tier A Task 0,
+    /// audit §3.1) — summed across every channel, same contract as `scale_ms` itself.
     pub detect_ms: u64,
-    /// Reserved for the centroid-refine LM step Task 3 splits out of
-    /// detection; always `0` until then.
+    /// Reserved; always `0`.
     pub refine_ms: u64,
-    /// Of `scale_ms`, how much was the target's PSF fit at the reference's
-    /// resolved β, summed across every channel.
+    /// Of `scale_ms`, how much was the one fit of the target's seeds, summed across every channel.
     pub fit_ms: u64,
     /// Of `scale_ms`, how much was matching + RCR (and, when on, the local
     /// scale spline), summed across every channel.
     pub match_ms: u64,
-    /// Where the frame's relative scales came from: `"seeds"` or `"detected"`.
+    /// Where the frame's relative scales came from: always `"seeds"` since Task 14 (the frame's one stored list,
+    /// refitted on the warped plane by [`scale::relative_scale_from_seeds`]); a frame with too few stars is an
+    /// error, never a different source.
     ///
-    /// Perf tier C Task 2: `"seeds"` when every channel's relative scale
-    /// came from Measure's persisted fits used as seed positions
-    /// ([`scale::relative_scale_from_seeds`]); `"detected"` when at least
-    /// one channel fell back to full detection
-    /// ([`scale::relative_scale_against`]) — a frame's own log/summary is
-    /// one value, so a mixed OSC frame reads as the worst case. Named
-    /// `ln_scale_source` (fix round 4, ruling C-14 item 4) after the
-    /// logging dictionary's own `ln_` prefix rule, and to keep it clearly
-    /// apart from `stacking::groups::GroupFrame::scale_source`, which is
-    /// M4b's PIXEL-scale provenance and an unrelated thing.
+    /// `"detected"` is no longer written. The pipeline's persisted `NormalizeRow::scale_source`
+    /// (`pipeline/formats/normalize.rs`) is a free string and DECODES any value, so a report written before Task 14
+    /// that carries `"detected"` still loads. Named `ln_scale_source` (fix round 4, ruling C-14 item 4) after the
+    /// logging dictionary's own `ln_` prefix rule, and to keep it clearly apart from
+    /// `stacking::groups::GroupFrame::scale_source`, which is M4b's PIXEL-scale provenance and an unrelated thing.
     pub ln_scale_source: &'static str,
     /// Each channel's own final relative scale — the constant term of that
-    /// channel's `A`, with the group's seeds calibration already applied
-    /// (`scale` above is their mean). Indexed like the LN reference's
-    /// planes.
+    /// channel's `A` (`scale` above is their mean). Indexed like the LN
+    /// reference's planes.
     pub channel_scales: Vec<f64>,
-    /// Per channel, whether its scale came from the seeds path (`true`) or
-    /// from full detection (`false`). The seeds calibration reads this to
-    /// decide which channels contribute a ratio — a channel that fell back
-    /// compared detection against detection and has nothing to say about
-    /// the seeds path's own bias.
-    pub channel_from_seeds: Vec<bool>,
     /// The growth-curve correction factor, unitless, kept for the run summary.
     ///
     /// Plan B B0 (PB-2), kept on the run summary: F1's growth-curve factor ([`scale::ScaleResult::growth_factor`]),
@@ -518,12 +506,12 @@ fn a_grid(
 /// frame.
 ///
 /// `prepared[p]` (final fix wave, I2) is channel `p`'s
-/// [`scale::PreparedReferenceChannel`] — the reference-side star detection
-/// + PSF fit + match tree `scale::relative_scale` used to redo on EVERY
+/// [`scale::PreparedReferenceChannel`] — the reference side's measured stars,
+/// their one fit and the match tree `scale::relative_scale` used to redo on EVERY
 /// `normalize_frame` call, hoisted here for the same reason
 /// `sanitized_planes`/`locations` already are: the reference is immutable
 /// for the whole group, so this is built once and read by every frame's
-/// [`scale::relative_scale_against`] call instead.
+/// [`scale::relative_scale_from_seeds`] call instead.
 ///
 /// The median sanitizing described here applies to [`LnOverlap::Legacy`]
 /// only; [`Self::build_masked`] fills non-finite pixels with 0.0.
@@ -688,7 +676,7 @@ impl<'a> LnReferenceForDetection<'a> {
 /// rename, so a reader never observes a half-written sidecar).
 ///
 /// With `cfg.local_scale` on (ruling R-M4c-8) `A` is no longer that one
-/// number: [`scale::relative_scale_against`] also fits a thin-plate spline
+/// number: [`scale::relative_scale_from_seeds`] also fits a thin-plate spline
 /// through the matched stars' scale residuals and `a_grid` samples it at
 /// every node, so `A` varies smoothly over the frame. Nothing else about
 /// the sidecar changes — the format has always carried a full `A` grid —
@@ -799,7 +787,6 @@ pub fn normalize_frame(
 
     let mut grids = Vec::with_capacity(channels);
     let mut scales = Vec::with_capacity(channels);
-    let mut from_seeds_per_channel = Vec::with_capacity(channels);
     let mut matches_total = 0usize;
     // Plan B B0 (PB-2): F1's growth factor and pairs and the target side's `c`, per channel; folded into the outcome by
     // `fold_plane_readings` once every channel is done.
@@ -1001,12 +988,11 @@ pub fn normalize_frame(
         // registration shift leaves a strip outside the source frame's own
         // extent) — `RegisteredSource::fill_frame` fills exactly that strip
         // with NaN (see its own doc: "band maps outside the source"). The
-        // detector underneath `relative_scale` is not NaN-safe — a NaN
-        // reaching its own median/HFD math violates the total order Rust's
-        // sort requires and panics — so detection needs a place-holder
-        // value in that strip regardless; the plane's own finite median
-        // (not a flat `0.0`) keeps a large strip from dragging the
-        // detector's global background/σ estimate.
+        // scale call's readers are not NaN-safe (a NaN reaching a median
+        // violates the total order Rust's sort requires), so the plane
+        // needs a place-holder value in that strip regardless; the plane's
+        // own finite median (not a flat `0.0`) keeps a large strip from
+        // dragging the global background/σ estimate.
         // `fill`: see [`LnOverlap`] for why Masked uses 0.0 and Legacy the median.
         let fill = if masked { 0.0f32 } else { location_tgt as f32 };
         if !target.iter().all(|v| v.is_finite()) {
@@ -1017,20 +1003,14 @@ pub fn normalize_frame(
             }
         }
 
-        // I2 (final fix wave): the reference side (detection + PSF fit +
-        // match tree) was already prepared ONCE for the whole group by
-        // `LnReferenceForDetection::build` — `relative_scale_against` only
-        // re-detects/re-fits the TARGET, not the reference, on every call.
+        // I2 (final fix wave): the reference side (its measured stars, the one fit and the match tree) was
+        // already prepared ONCE for the whole group by `LnReferenceForDetection::build`; the scale call below only
+        // fits the TARGET, on every call.
         //
-        // Perf tier C Task 2 (ruling C-12): a plane with a usable `fits`
-        // list (Measure's own accepted stars, mapped through `frame.map`
-        // and used as SEED POSITIONS ONLY) skips the expensive full-frame
-        // detection but still runs the PSF fit itself, over that
-        // pre-selected seed list (`scale::relative_scale_from_seeds`);
-        // anything else — no fits for this plane, or that call itself
-        // reporting too few matches after mapping/pre-selection — falls
-        // back to the full-detection path on the warped `target` plane,
-        // with exactly one `warn!` for the whole frame.
+        // Task 14 (the one yardstick): the target's seeds are the frame's one stored list (every kept fit, the same
+        // for every plane), mapped through `frame.map` and used as SEED POSITIONS ONLY; the one fit reads the flux
+        // afresh on the warped plane (`scale::relative_scale_from_seeds`). There is no detection on the warped frame
+        // and no fallback to one: a list or a pairing under `MIN_MATCHES` is the frame's too-few outcome.
         // P-7: on a project member the reference side is the member's
         // restricted model (its plane maximum and tile sigma).
         let ref_model_for_scale = member_ref_model.as_ref().unwrap_or(&ref_models[p]);
@@ -1051,26 +1031,18 @@ pub fn normalize_frame(
             aperture: cfg.aperture,
             reference_present: ref_present,
             target_present: &tgt_present,
-            reference: SelectionSide {
-                plane: &reference_for_detection.sanitized_planes[p],
-                width: reference.width,
-                height: reference.height,
-                noise: &ref_noise,
-                // L-23: the same mask in legacy and masked mode.
-                frames_saturation: reference_for_detection
+            // L-23: the same reference-frames mask in legacy and masked mode.
+            reference: SelectionSide::from_the_one_fit(
+                &reference_for_detection.sanitized_planes[p],
+                reference.width,
+                reference.height,
+                &ref_noise,
+                reference_for_detection
                     .ref_frames_saturation
                     .as_ref()
                     .map(|m| &m[p]),
-                fit_scale: scale::LN_FIT_SCALE,
-            },
-            target: SelectionSide {
-                plane: &target,
-                width: reference.width,
-                height: reference.height,
-                noise: &tgt_noise,
-                frames_saturation: None,
-                fit_scale: scale::LN_FIT_SCALE,
-            },
+            ),
+            target: SelectionSide::from_the_one_fit(&target, reference.width, reference.height, &tgt_noise, None),
         };
         let t = Instant::now();
         // The frame's one list, mapped, refitted on the warped plane with the one fit; too few stars or pairs is the
@@ -1125,7 +1097,6 @@ pub fn normalize_frame(
             target_aperture_correction: scale_result.target_aperture_correction,
         });
         scales.push(channel_scale);
-        from_seeds_per_channel.push(true);
 
         // Fix round 1, item 8: a real length check, not just the mesh the
         // two surfaces were evaluated on. `zip` would otherwise silently
@@ -1226,7 +1197,6 @@ pub fn normalize_frame(
         match_ms,
         ln_scale_source: frame_scale_source,
         channel_scales: scales,
-        channel_from_seeds: from_seeds_per_channel,
         growth_factor: folded.growth_factor,
         growth_pairs: folded.growth_pairs,
         target_aperture_correction: folded.target_aperture_correction,
@@ -1573,7 +1543,7 @@ mod tests {
     /// `RegisteredSource` with `set_plane` must warp each channel
     /// bit-for-bit identically to the old per-channel shape (a fresh
     /// `RegisteredSource::open` per channel). Everything `normalize_frame`
-    /// does past the warp (the background model, `relative_scale_against`, the
+    /// does past the warp (the background model, the scale call, the
     /// `.athln` grid it writes) is a pure function of the warped `target`
     /// buffer, so comparing `target` directly — rather than the sidecar
     /// bytes `normalize_frame` itself produces, which would need a second
@@ -1916,7 +1886,9 @@ mod tests {
             &cfg,
             cfg.scale,
             &measure,
-            Interpolation::BicubicBSpline,
+            // Bilinear at the identity map reproduces the plane exactly, so the B pin below can rebuild the target's
+            // background from the unwarped plane.
+            Interpolation::Bilinear,
             0.3,
             &sidecar,
             None,
@@ -1925,15 +1897,34 @@ mod tests {
         .expect("a clean synthetic field must normalize");
         let grids = LnFrameGrids::read(&sidecar).expect("the sidecar reads back");
         assert_eq!(outcome.ln_scale_source, "seeds");
-        assert_eq!(outcome.channel_from_seeds, vec![true]);
 
         let s = outcome.channel_scales[0];
         assert!((s - 1.0 / 0.9).abs() < 0.02, "the scale of a 0.9 target is 1/0.9, got {s}");
         let g = &grids.channels[0];
         assert!(g.a.iter().all(|&v| v == s as f32), "A = s at every node, no calibration factor");
         assert_eq!(g.global_scale, s, "the sidecar's own global scale is the measured one");
-        // B = B_ref - A*B_tgt, written next to that A: a finite grid, and B_ref - B is A times a finite background.
+        // B = B_ref - A*B_tgt, written next to that A, node by node: the two background models are rebuilt here the
+        // way `normalize_frame` builds them (the identity registration leaves the target plane as it is), and
+        // B_ref - B must be A times the target's own node.
         assert!(g.b.iter().all(|v| v.is_finite()));
+        let target_model = BackgroundModel::fit(
+            TileTable::measure(&target_plane, W, H, &CLEANING, None),
+            cfg.scale,
+        )
+        .expect("the target's background model");
+        let pair = background::shared_refit(&ref_bg[0], &target_model);
+        let (ref_nodes, tgt_nodes) = (pair.reference.nodes(g.stride()), pair.target.nodes(g.stride()));
+        assert_eq!((ref_nodes.len(), tgt_nodes.len()), (g.b.len(), g.b.len()));
+        let mut checked = 0usize;
+        for (i, ((&br, &bt), &b)) in ref_nodes.iter().zip(&tgt_nodes).zip(&g.b).enumerate() {
+            let d = (br - b) as f64; // = A * B_tgt
+            let expected = s * bt as f64;
+            assert!((d - expected).abs() <= 1e-4 * expected.abs().max(1e-3), "node {i}: B_ref - B = {d}, A * B_tgt = {expected}");
+            if expected.abs() > 1e-3 {
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "the B pin must have checked real nodes");
     }
 
     /// Plan 6b-3 D6: erosion by `margin` keeps a pixel only when every
@@ -2503,11 +2494,214 @@ mod tests {
         Ok((outcome, LnFrameGrids::read(&sidecar).unwrap()))
     }
 
+    /// The star list the Task 14 tests hand `normalize_frame`: plane 0 of the fixture below measured as a one-plane
+    /// file (the frame's one list).
+    struct ListFixture {
+        list: Vec<StarFit>,
+    }
+
+    const FX_W: usize = 512;
+    const FX_H: usize = 384;
+
+    /// A 10 x 6 grid of Moffat stars, jittered, comfortably past `MIN_MATCHES`.
+    fn fixture_stars() -> Vec<(f64, f64, f64)> {
+        let mut stars = Vec::new();
+        for row in 0..6 {
+            for col in 0..10 {
+                let x = 26.0 + col as f64 * 46.0 + ((row * 7 + col) % 5) as f64;
+                let y = 24.0 + row as f64 * 58.0 + ((row * 3 + col) % 4) as f64;
+                stars.push((x, y, 0.10 + ((row * 10 + col) % 9) as f64 * 0.02));
+            }
+        }
+        stars
+    }
+
+    /// Runs `normalize_frame` on a `planes`-plane frame: the reference plane `k` is the field (own noise seed), the
+    /// member's plane `k` is `(field - 0.03) / truth[k]` (so plane `k`'s scale is `truth[k]`), identity registration,
+    /// legacy overlap. `lists` is turned into the seeds from the list measured on the member's plane 0 alone, which
+    /// is what `LnScaleSeeds::Measured` carries (a slice of one is the frame's one list).
+    fn run_planes(
+        truth: &[f64],
+        lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
+    ) -> Result<LnFrameOutcome, LnError> {
+        run_field(&fixture_stars(), truth, lists)
+    }
+
+    /// [`run_planes`] on the given star field.
+    fn run_field(
+        stars: &[(f64, f64, f64)],
+        truth: &[f64],
+        lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
+    ) -> Result<LnFrameOutcome, LnError> {
+        use crate::fits_writer::write_fits_f32;
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::FrameMeasurement;
+        use crate::stacking::weights::FrameWeight;
+
+        let planes = truth.len();
+        let fields: Vec<Vec<f32>> =
+            (0..planes).map(|k| moffat_star_field(FX_W, FX_H, stars, 4.2, 0.002, 11 + k as u64)).collect();
+        let targets: Vec<Vec<f32>> = fields
+            .iter()
+            .zip(truth)
+            .map(|(f, &t)| f.iter().map(|&v| (v - 0.03) / t as f32).collect())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.fits");
+        write_fits_f32(&path, FX_W, FX_H, planes, &targets.concat(), &[]).unwrap();
+        let first = dir.path().join("first.fits");
+        write_fits_f32(&first, FX_W, FX_H, 1, &targets[0], &[]).unwrap();
+
+        let measure = crate::stacking::measure::MeasureOptions::for_test(200);
+        let cancel = AtomicBool::new(false);
+        let list = crate::stacking::measure::measure_frame_with_fits(&first, &measure, None, &cancel)
+            .expect("measuring plane 0")
+            .1;
+        let seeds = lists(ListFixture { list });
+
+        let reference = LnReference { width: FX_W, height: FX_H, planes: fields, frames_used: Vec::new() };
+        let cfg = LocalNormalizationConfig { enabled: true, scale: 256, ..LocalNormalizationConfig::default() };
+        let for_detection = LnReferenceForDetection::build(&reference, &measure, None, None);
+        let ref_bg = ref_models(&reference, cfg.scale);
+        let frame = StackFrame {
+            path,
+            map: PixelMap::linear(Linear::identity()).unwrap(),
+            measurement: FrameMeasurement {
+                width: FX_W,
+                height: FX_H,
+                channels: vec![Default::default(); planes],
+                duration_ms: 0,
+            },
+            weight: FrameWeight {
+                channels: vec![1.0; planes],
+                normalized: vec![1.0; planes],
+                mean: 1.0,
+                normalized_mean: 1.0,
+                missing: None,
+            },
+            exposure_s: 180.0,
+            date_obs: None,
+            frame_id: 1,
+            registered_path: None,
+        };
+        normalize_frame(
+            &reference,
+            &for_detection,
+            &ref_bg,
+            &frame,
+            LnScaleSeeds::Measured(&seeds),
+            &cfg,
+            cfg.scale,
+            &measure,
+            crate::resample::Interpolation::Bilinear,
+            0.3,
+            &dir.path().join("member.athln"),
+            None,
+            &cancel,
+        )
+    }
+
+    /// Task 14: the frame's one list seeds EVERY plane. A 3-plane frame whose planes carry different scales is handed
+    /// the one list (a slice of one entry, as the pipeline's `.p0.athf` reader gives it); each plane must read entry
+    /// 0 (`plane_fits`'s fallback) and recover its own scale. A plane that read nothing would be the too-few outcome.
+    #[test]
+    fn ln_seeds_come_from_the_frame_list_on_every_plane() {
+        let truth = [1.25, 1.5, 1.8];
+        let outcome = run_planes(&truth, |fx| vec![fx.list]).expect("every plane reads the frame's one list");
+        assert_eq!(outcome.channel_scales.len(), 3);
+        for (k, (&got, &want)) in outcome.channel_scales.iter().zip(&truth).enumerate() {
+            assert!((got / want - 1.0).abs() < 0.015, "plane {k}: scale {got}, truth {want}");
+        }
+    }
+
+    /// Task 14: the stored list is positions only; the one fit reads every flux afresh on the warped plane. Every
+    /// stored value but the position and the flux ORDER is made wrong (flux and amplitude by one factor, the fitted
+    /// widths and the exponent scrambled) and the scale is bit-for-bit the one of the honest list.
+    #[test]
+    fn ln_refits_with_the_one_fit() {
+        let honest = run_planes(&[1.25], |fx| vec![fx.list]).expect("the honest list normalizes");
+        let scrambled = run_planes(&[1.25], |fx| {
+            vec![fx
+                .list
+                .into_iter()
+                .map(|f| StarFit {
+                    signal: f.signal * 7.0,
+                    amplitude: f.amplitude * 7.0,
+                    fwhm_x: f.fwhm_x * 3.0,
+                    fwhm_y: f.fwhm_y * 0.5,
+                    beta: 1.5,
+                    background: 99.0,
+                    ..f
+                })
+                .collect()]
+        })
+        .expect("a list with scrambled values normalizes");
+        assert_eq!(honest.scale, scrambled.scale, "the stored values never reach the scale");
+        assert!((honest.scale / 1.25 - 1.0).abs() < 0.015, "scale {}", honest.scale);
+    }
+
+    /// Task 14: a frame whose list holds fewer than `MIN_MATCHES` stars takes the too-few outcome at once, counting
+    /// the stars it lists, and runs no fit. Four of the 19 stars lie off the canvas: had the early return not been
+    /// there, the mapping would drop them and the call would report 15.
+    #[test]
+    fn a_frame_under_min_matches_takes_the_too_few_outcome() {
+        let result = run_planes(&[1.25], |fx| {
+            let mut list: Vec<StarFit> = fx.list.into_iter().take(15).collect();
+            let off: Vec<StarFit> =
+                list.iter().take(4).map(|f| StarFit { x: -50.0 - f.x, ..*f }).collect();
+            list.extend(off);
+            assert_eq!(list.len(), 19);
+            vec![list]
+        });
+        match result {
+            Err(LnError::TooFewMatches { matches }) => assert_eq!(matches, 19),
+            other => panic!("expected the too-few outcome counting 19 listed stars, got {other:?}"),
+        }
+        // The same list with the minimum reached does not take it.
+        let ok = run_planes(&[1.25], |fx| vec![fx.list]);
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// Ruling Z2 where production sets it: `normalize_frame`'s sides carry the one fit's working-per-native factor,
+    /// so the default selection's peak signal-to-noise cut (40) reads the one fit's working-unit intensities against
+    /// the native noise in one unit system. A field of 40 bright stars (peak signal-to-noise 50 and up) and 20 faint
+    /// ones (about 15) selects at most the bright ones (the scale call's `ln_selected`: no more than half of the 60 matches); with the factor left at 1.0 the
+    /// cut would pass every star.
+    #[test]
+    fn normalize_frame_cuts_the_faint_stars_in_one_unit_system() {
+        let stars: Vec<(f64, f64, f64)> = fixture_stars()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y, a))| (x, y, if i % 3 == 0 { 0.03 } else { a.max(0.12) }))
+            .collect();
+        let (outcome, logs) = crate::test_support::capture_logs(|| run_field(&stars, &[1.25], |fx| vec![fx.list]));
+        let outcome = outcome.expect("the field normalizes");
+        let selected: usize = logs
+            .split("ln_selected=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no ln_selected in the logs: {logs}"));
+        assert!(outcome.matches >= 55, "the fit finds the faint stars too: {} matches", outcome.matches);
+        // Measured: 20 selected with the factor, 37 without it (the aperture rules drop the rest of the 60 either way).
+        assert!(
+            selected * 2 <= outcome.matches,
+            "the faint stars are cut, so at most the 40 bright ones are selected: {selected} selected of {} matches",
+            outcome.matches
+        );
+    }
+
+    /// Task 14: the model version is 6, and the normalization hash folds it.
+    #[test]
+    fn ln_model_version_is_6() {
+        assert_eq!(LN_MODEL_VERSION, 6);
+        let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(6));
+    }
+
     /// L-23 through `normalize_frame`: the reference-frames masks reach the
-    /// reference side of the selection in legacy AND masked mode, on the
-    /// seeds path and the detection path. A mask with every bit set leaves
-    /// no pair (the seeds path falls back to detection, which has none
-    /// either); an empty mask changes nothing against no mask; a mask list
+    /// reference side of the selection in legacy AND masked mode. A mask
+    /// with every bit set leaves no pair (the too-few outcome); an empty mask changes nothing against no mask; a mask list
     /// that does not match the reference's planes is refused.
     #[test]
     fn the_reference_frames_masks_reach_the_selection_in_both_modes() {
@@ -2623,7 +2817,6 @@ mod tests {
         let (outcome, grids) =
             masked_probe(Interpolation::Bilinear, 420, 100, LnOverlap::Masked);
         assert_eq!(outcome.ln_scale_source, "seeds");
-        assert_eq!(outcome.channel_from_seeds, vec![true]);
         assert!(
             (outcome.scale - 1.25).abs() < 0.0125,
             "scale {}",
