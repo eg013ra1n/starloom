@@ -612,13 +612,16 @@ pub struct GroupInput<'a> {
     pub common_stars: Option<&'a [Option<Vec<(f64, f64)>>]>,
 }
 
-/// [`GroupStats::snr_gain_version`] of a gain measured now: `2` = the paired SNR factor `√(PSF SNR master / PSF SNR
+/// [`GroupStats::snr_gain_version`] of a gain measured now: `3` = the one yardstick's gain (spec 5.6): the master crop
+/// and the warped best sub are each measured on their own star list by the one path (Mixed noise, the stacking star
+/// limit, no width hint), a side reads the weight-1 voters of its own list only (`whole` as stored), and a pair with a
+/// side that is not measured is not measured (gain `0.0`, reason "not measured"). `2` = the paired SNR factor `√(PSF SNR master / PSF SNR
 /// best sub)` read over the group's frame-common star set only (Plan D D1b, PD-3, PD-7), both sides on one aperture
 /// correction `c`: a side at floor (i), which carries no `c`, reads with the other side's (`paired_c_stand_ins`; Plan D
 /// D1 fix r4 joined v2 before v2 shipped, so it did not bump). `1` = the same paired factor over every star of the two
 /// images (v0.7.0), each side on its own `c`. Absent (`0`) = the pre-v0.7.0 unpaired power ratio. Bump it when the
 /// formula changes again, and teach `src/components/stacking/snrGain.ts` the new value.
-pub const SNR_GAIN_VERSION: u32 = 2;
+pub const SNR_GAIN_VERSION: u32 = 3;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
@@ -719,17 +722,19 @@ pub struct GroupStats {
     pub snr_gain: Vec<f64>,
     /// Which formula [`Self::snr_gain`] was measured with:
     /// [`SNR_GAIN_VERSION`] for the paired SNR factor above (`1` = over every
-    /// star of the two images, v0.7.0; `2` = over the frame-common star set).
+    /// star of the two images, v0.7.0; `2` = over the frame-common star set;
+    /// `3` = the one yardstick: each side's own list, weight-1 voters, no width hint).
     /// A stats document stored before v0.7.0 has no such key and reads `0`: its
     /// `snr_gain` is the old unpaired power ratio (set 109's 751.98×), so the
     /// Results panel shows "—" for it instead of passing it off as the same
     /// metric; a `1` shows "—" too, "measured with an older formula".
     #[serde(default)]
     pub snr_gain_version: u32,
-    /// The master's star FWHM per plane, in pixels.
-    pub master_fwhm_px: Vec<f64>,
-    /// The master's mean star eccentricity per plane (0 is round, towards 1 is elongated).
-    pub master_eccentricity: Vec<f64>,
+    /// The master's star FWHM per plane, in pixels; `None` = the master is not measured (too few voters, or a verdict
+    /// that withholds figures), serialized `null`. A stored document with numbers reads as `Some`.
+    pub master_fwhm_px: Vec<Option<f64>>,
+    /// The master's mean star eccentricity per plane (0 is round, towards 1 is elongated); `None` = not measured.
+    pub master_eccentricity: Vec<Option<f64>>,
     /// `Σ exposure_i · weight_i` over included frames, `weight_i` the mean
     /// over planes of frame i's normalized weight (`FrameWeight::normalized_mean`).
     pub weighted_exposure_s: f64,
@@ -903,9 +908,8 @@ fn common_signals(
     other_fwhm: f64,
     noise_native: f64,
     c_stand_in: f64,
-    // The plane count no longer picks the flux term (one flux, the list's `signal`); the callers still pass it until the
-    // gain's task takes it out of `common_psf_snr`'s signature (Task 17).
-    _planes: usize,
+    // The image's list is whole (`ChannelMeasurement::whole`, as stored): only weight-1 voters are read (spec 5.4).
+    whole: bool,
 ) -> Vec<Option<f64>> {
     let Some(map) = PixelMap::linear(Linear::identity()) else {
         tracing::error!("common set: the identity map has no inverse; no star matched");
@@ -930,8 +934,7 @@ fn common_signals(
             fwhm_px: own_fwhm,
             noise: noise_native,
             c_stand_in,
-            // `match_member` reads neither; the gain's side is a list as stored.
-            whole: true,
+            whole,
         },
     )
     .into_iter()
@@ -961,7 +964,8 @@ pub fn positions_in_crop(
 /// the image's `fits` ([`common_signals`]; `origin` as there, `field_fwhm` the image's own) - the channel's own
 /// `psf_snr` formula on the set's stars only, in native units (signals divided by `ADU_SCALE`, `noise_native` the
 /// channel's `noise`), so the master's figure and the best sub's `ChannelMeasurement::psf_snr` (the common-set value
-/// after D1w) are on one scale. Returns the figure and how many stars were matched; `Err(matched)` under
+/// after D1w) are on one scale. `whole` is the image's `ChannelMeasurement::whole`: a list that is not whole is read at
+/// its weight-1 voters only. Returns the figure and how many stars were matched; `Err(matched)` under
 /// [`COMMON_MIN_STARS`] of them.
 // doc(hidden): read by Athenaeum's run tests, which compare a master's figure with the best sub's
 #[doc(hidden)]
@@ -971,9 +975,9 @@ pub fn common_psf_snr(
     origin: (usize, usize),
     noise_native: f64,
     field_fwhm: f64,
-    planes: usize,
+    whole: bool,
 ) -> Result<(f64, usize), usize> {
-    let signals = common_signals(fits, positions, origin, field_fwhm, field_fwhm, noise_native, 1.0, planes);
+    let signals = common_signals(fits, positions, origin, field_fwhm, field_fwhm, noise_native, 1.0, whole);
     let n = signals.iter().flatten().count();
     if n < COMMON_MIN_STARS {
         return Err(n);
@@ -1016,8 +1020,19 @@ fn paired_c_stand_ins(
     }
 }
 
+/// Why [`paired_common_snr`] gave no pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairFault {
+    /// A side has no frame figure (`fwhm_px` is `None`): it is not measured, so the pair is not (spec 4.5, 5.6).
+    NotMeasured,
+    /// Under [`COMMON_MIN_STARS`] stars paired.
+    Paired(usize),
+}
+
 /// One plane's PSF SNRs on the stars matched and usable in BOTH crops (`rect` is the crop's place in the grid): the
-/// master's, the best sub's, and how many stars paired. `Err(paired)` under [`COMMON_MIN_STARS`] of them. The match
+/// master's, the best sub's, and how many stars paired. `Err(PairFault::Paired(n))` under [`COMMON_MIN_STARS`] of them,
+/// `Err(PairFault::NotMeasured)` when a side has no frame figure. Each side reads the weight-1 voters of its own list
+/// (`ChannelMeasurement::whole`, spec 5.4). The match
 /// radius reads the larger of the two crops' field FWHMs for both, as `match_member` reads the larger of the anchor's
 /// and the member's. Both are on one aperture correction ([`paired_c_stand_ins`]); `plane` and `frame_id` (the best
 /// sub) name the pair in that warn.
@@ -1028,16 +1043,17 @@ fn paired_common_snr(
     sub: &PlaneMeasurement,
     plane: usize,
     frame_id: i64,
-    planes: usize,
-) -> Result<(f64, f64, usize), usize> {
+) -> Result<(f64, f64, usize), PairFault> {
     let origin = (rect.x0, rect.y0);
     let inside = positions_in_crop(positions, origin, (rect.width, rect.height));
     let (mc, sc) = (&master.channel, &sub.channel);
     let (master_c, sub_c) = paired_c_stand_ins(mc, sc, plane, frame_id);
-    // Task 11a's smallest repair: a width the frame did not measure is today's 0 (Task 15 decides what a pair without one is).
-    let (mf, sf) = (mc.fwhm_px.unwrap_or(0.0), sc.fwhm_px.unwrap_or(0.0));
-    let in_master = common_signals(&master.fits, &inside, origin, mf, sf, mc.noise, master_c, planes);
-    let in_sub = common_signals(&sub.fits, &inside, origin, sf, mf, sc.noise, sub_c, planes);
+    // A side that is not measured makes the pair not measured: no width is invented for it.
+    let (Some(mf), Some(sf)) = (mc.fwhm_px, sc.fwhm_px) else {
+        return Err(PairFault::NotMeasured);
+    };
+    let in_master = common_signals(&master.fits, &inside, origin, mf, sf, mc.noise, master_c, mc.whole);
+    let in_sub = common_signals(&sub.fits, &inside, origin, sf, mf, sc.noise, sub_c, sc.whole);
     let (mut master_sum, mut sub_sum, mut paired) = (0.0, 0.0, 0usize);
     for (m, s) in in_master.iter().zip(&in_sub) {
         if let (Some(m), Some(s)) = (m, s) {
@@ -1047,7 +1063,7 @@ fn paired_common_snr(
         }
     }
     if paired < COMMON_MIN_STARS {
-        return Err(paired);
+        return Err(PairFault::Paired(paired));
     }
     Ok((
         psf_signal::psf_snr(master_sum, mc.noise),
@@ -1146,21 +1162,18 @@ fn registered_sub_crop(
 /// clipped star, a blend or a wider PSF's extra flux outside the set cannot move
 /// it, and it does not grow with the best sub's width.
 ///
-/// The best sub is read warped and so measured as `Mixed` (no 3x3 detection median, which a resampled plane's noise
-/// does not allow), and a sub with more single-pixel defects than stars - an un-darked 120 s narrowband light - would
-/// then read its field width off the warped defects (the clamp floor) and flag every star extended: nothing pairs, the
-/// gain is `0.0` (hc11 G, Plan D D1 r2). So its detection is handed the width Measure read on the same sub
-/// ([`best_sub_width_hints`]) as a RESCUE (r3): the detection reads its own width first and keeps it unless it is at
-/// the clamp floor or under 0.715 of the hint; a healthy read, an undersampled sub's among them (the resampler widens
-/// its stars past the hint), is never replaced. The master keeps its own estimate, where rejection has removed the
-/// defects.
+/// The master crop and the best sub are measured the same way: by the one path (`Mixed` noise, since both are resampled:
+/// no 3x3 detection median, which a resampled plane's noise does not allow), at the stacking star limit, each on its own
+/// star list and with no width hint (v3, spec 5.6; the rescue by the width Measure read on the sub is gone with the
+/// hint). Each side reads the weight-1 voters of its own list ([`ChannelMeasurement::whole`]). A side that is not
+/// measured (no frame figure) makes the pair not measured.
 ///
 /// One frame plane resident at a time (plus its crop). `0.0` for every
 /// plane, with a warn, when the common rectangle is under
 /// [`MIN_STATS_RECT_PX`]; `0.0` for a plane without a common set (`reason`
 /// "no positions": the plane fell back at the reweigh, or the group was never
 /// reweighed) or with fewer than [`COMMON_MIN_STARS`] stars paired (`reason` "under 20
-/// paired"); `0.0` for a plane whose pair has no usable PSF SNR.
+/// paired", or "not measured" when a side has no frame figure); `0.0` for a plane whose pair has no usable PSF SNR.
 fn paired_snr_gain(
     input: &GroupInput<'_>,
     best: &StackFrame,
@@ -1222,9 +1235,18 @@ fn paired_snr_gain(
                 return 0.0;
             };
             let (master_snr, sub_snr, paired) =
-                match paired_common_snr(set, r, &m.measurement, &s.measurement, p, best.frame_id, channels) {
+                match paired_common_snr(set, r, &m.measurement, &s.measurement, p, best.frame_id) {
                     Ok(pair) => pair,
-                    Err(paired) => {
+                    Err(PairFault::NotMeasured) => {
+                        warn!(
+                            plane = p,
+                            frame_id = best.frame_id,
+                            reason = "not measured",
+                            "snr_gain not measured: the master or the best sub has no star figure; reporting 0.0"
+                        );
+                        return 0.0;
+                    }
+                    Err(PairFault::Paired(paired)) => {
                         warn!(
                             plane = p,
                             frame_id = best.frame_id,
@@ -2237,18 +2259,27 @@ pub fn integrate_group(
         master_noise.push(cm.noise);
         master_location.push(cm.location);
         master_scale.push(cm.scale);
-        // Task 11a's smallest repair: a figure the master did not measure is stored as today's 0 (Task 15).
-        master_fwhm_px.push(cm.fwhm_px.unwrap_or(0.0));
-        master_eccentricity.push(cm.eccentricity.unwrap_or(0.0));
+        // A figure the master did not measure is stored as absent, never as 0.
+        master_fwhm_px.push(cm.fwhm_px);
+        master_eccentricity.push(cm.eccentricity);
         // Plan D D1b: over the frame-common stars when the plane has them (the stars the master matches, in the
         // crop's own pixels), else every star of the master.
-        let master_snr = match common_positions(input, p) {
-            None => cm.psf_snr,
-            Some(set) => {
+        let master_snr = match (common_positions(input, p), cm.fwhm_px) {
+            (None, _) => cm.psf_snr,
+            (Some(set), None) => {
+                warn!(
+                    plane = p,
+                    common_stars = set.len(),
+                    reason = "not measured",
+                    "master psf snr over every star: the master has no star figure"
+                );
+                cm.psf_snr
+            }
+            (Some(set), Some(field_fwhm)) => {
                 let origin = crop.map_or((0, 0), |r| (r.x0, r.y0));
                 let inside = positions_in_crop(set, origin, (measure_w, measure_h));
                 let fits = &measured.measurement.fits;
-                match common_psf_snr(fits, &inside, origin, cm.noise, cm.fwhm_px.unwrap_or(0.0), input.channels) {
+                match common_psf_snr(fits, &inside, origin, cm.noise, field_fwhm, cm.whole) {
                     Ok((snr, _)) => snr,
                     Err(matched) => {
                         warn!(
@@ -2380,7 +2411,7 @@ mod tests {
     use crate::integration::storage_class::StorageClass;
     use crate::stacking::measure::{measure_frame, measure_plane, ChannelMeasurement};
     use crate::stacking::rej::RejBitmap;
-    use crate::test_support::{add_noise, centroid, gaussian_field};
+    use crate::test_support::{add_noise, centroid, moffat_stars_field};
 
     fn pool() -> Arc<rayon::ThreadPool> {
         Arc::new(
@@ -3005,12 +3036,14 @@ mod tests {
         let old: GroupStats = serde_json::from_str(legacy).unwrap();
         assert_eq!(old.snr_gain_version, 0);
         assert_eq!(old.snr_gain, vec![751.98]);
+        // A document stored with numbers still reads: the master's figures are `Some`.
+        assert_eq!((old.master_fwhm_px.clone(), old.master_eccentricity.clone()), (vec![Some(2.5)], vec![Some(0.4)]));
 
         let mut now = old;
         now.snr_gain_version = SNR_GAIN_VERSION;
         let json = serde_json::to_string(&now).unwrap();
-        // Plan D D1b: the gain over the frame-common set is version 2 (1 = over every star).
-        assert!(json.contains(r#""snrGainVersion":2"#), "{json}");
+        // The one yardstick's gain is version 3 (2 = over the frame-common set, 1 = over every star).
+        assert!(json.contains(r#""snrGainVersion":3"#), "{json}");
         let back: GroupStats = serde_json::from_str(&json).unwrap();
         assert_eq!(back.snr_gain_version, SNR_GAIN_VERSION);
     }
@@ -3144,6 +3177,10 @@ mod tests {
     ];
     /// The best sub of the gain fixtures: the one frame weighing 1.0 against the others' 0.5.
     const GAIN_BEST: usize = 3;
+    /// The stars of the fixtures are Moffat of this exponent (the wings a real star has; Gaussians do not vote).
+    const GAIN_BETA: f64 = 4.0;
+    /// A Gaussian's FWHM per sigma, 2 sqrt(2 ln 2): the fixtures state a width as a sigma.
+    const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
 
     /// The frame-common set of the gain fixtures, in the delivered grid's coordinates (frame 0's, which is not
     /// shifted): 6 x 5 = 30 stars, above `COMMON_MIN_STARS`.
@@ -3179,9 +3216,6 @@ mod tests {
         /// Every frame's PSF width relative to the fixture's (sigma 1.8 px, FWHM 4.24): 0.52 is an undersampled field
         /// of FWHM 2.2 px.
         field_width: f64,
-        /// Round Moffat stars of this beta, of the same FWHM as the Gaussians would have, in place of the Gaussians: the
-        /// heavy wing real stars have (beta 2.5-4).
-        moffat_beta: Option<f64>,
     }
 
     impl Default for GainSpec {
@@ -3194,8 +3228,6 @@ mod tests {
                 rest_weight: 0.5,
                 best_hot_pixels: 0,
                 field_width: 1.0,
-                // Gaussian stars do not vote (spec 4.5), and the common set reads voters: Moffat stars of beta 4.
-                moffat_beta: Some(4.0),
             }
         }
     }
@@ -3246,25 +3278,16 @@ mod tests {
                     stars.extend(spec.best_only.iter().map(|&(x, y, a)| (x + dx, y + dy, a * k)));
                 }
                 let sigma = 1.8 * spec.field_width * width;
-                let mut data = match spec.moffat_beta {
-                    None => gaussian_field(GAIN_W, GAIN_H, &stars, sigma, 0.08),
-                    Some(beta) => {
-                        // The Gaussian's FWHM, 2.3548 sigma, as a Moffat's: alpha = FWHM / (2 sqrt(2^(1/beta) - 1)).
-                        let alpha = 2.354_820_045 * sigma / (2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt());
-                        let moffats: Vec<crate::test_support::MoffatStar> = stars
-                            .iter()
-                            .map(|&(x, y, amp)| crate::test_support::MoffatStar {
-                                x,
-                                y,
-                                amp,
-                                alpha_x: alpha,
-                                alpha_y: alpha,
-                                theta: 0.0,
-                            })
-                            .collect();
-                        crate::test_support::moffat_field(GAIN_W, GAIN_H, &moffats, beta, 0.08)
-                    }
-                };
+                // Gaussian stars do not vote (spec 4.5), and the common set reads voters: Moffat stars of beta 4, of the
+                // FWHM a Gaussian of `sigma` has.
+                let mut data = crate::test_support::moffat_stars_field(
+                    GAIN_W,
+                    GAIN_H,
+                    &stars,
+                    GAUSSIAN_FWHM_PER_SIGMA * sigma,
+                    GAIN_BETA,
+                    0.08,
+                );
                 if best {
                     for (x, y) in gain_hot_pixels(spec.best_hot_pixels, (dx, dy)) {
                         data[y * GAIN_W + x] += HOT_PIXEL_ADU;
@@ -3304,9 +3327,17 @@ mod tests {
         frames: &[StackFrame],
         set: Option<&[Option<Vec<(f64, f64)>>]>,
     ) -> (GroupOutput, String) {
-        let integration = IntegrationConfig::default();
-        let normalization = NormalizationConfig::default();
-        let input = GroupInput {
+        gain_run_with(frames, set, &MeasureOptions::for_test(9_000))
+    }
+
+    /// The gain fixture's group input over `frames`, `set` as the group's common stars.
+    fn gain_input<'a>(
+        frames: &'a [StackFrame],
+        set: Option<&'a [Option<Vec<(f64, f64)>>]>,
+        integration: &'a IntegrationConfig,
+        normalization: &'a NormalizationConfig,
+    ) -> GroupInput<'a> {
+        GroupInput {
             frames,
             reference: 0,
             width: GAIN_W,
@@ -3314,15 +3345,26 @@ mod tests {
             channels: 1,
             interpolation: Interpolation::BicubicBSpline,
             clamping: 0.3,
-            integration: &integration,
-            normalization: &normalization,
+            integration,
+            normalization,
             ln: None,
             rej: None,
             second_pass_bitmaps: false,
             coverage_map: false,
             stats_on_covered: false,
             common_stars: set,
-        };
+        }
+    }
+
+    /// [`gain_run`] with the master's measurement options stated.
+    fn gain_run_with(
+        frames: &[StackFrame],
+        set: Option<&[Option<Vec<(f64, f64)>>]>,
+        measure: &MeasureOptions,
+    ) -> (GroupOutput, String) {
+        let integration = IntegrationConfig::default();
+        let normalization = NormalizationConfig::default();
+        let input = gain_input(frames, set, &integration, &normalization);
         let on_plane = nop_plane();
         let on_band = nop_band();
         let progress = GroupProgress {
@@ -3336,7 +3378,7 @@ mod tests {
         let (out, log) = crate::test_support::capture_logs(|| {
             integrate_group(
                 &input,
-                &MeasureOptions::for_test(9_000),
+                measure,
                 &pool,
                 &AtomicBool::new(false),
                 &progress,
@@ -3491,7 +3533,6 @@ mod tests {
         // 30 of 36 equal stars: the flux sum is 5/6, the power (5/6)^2 = 0.69.
         assert!(ratio > 0.55 && ratio < 0.85, "common / whole-field = {ratio}");
         assert_eq!(with.stats.snr_gain_version, SNR_GAIN_VERSION);
-        assert_eq!(SNR_GAIN_VERSION, 2);
     }
 
     /// The master's fallback warn names how many of the set's stars the master matched (the count that fell under 20),
@@ -3518,7 +3559,7 @@ mod tests {
     #[test]
     fn common_psf_snr_is_on_the_channels_own_scale() {
         let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
-        let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, 1.8, 0.08);
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
         add_noise(&mut data, 0.01, 4242);
         let m = measure_planes_diagnosed(
             1,
@@ -3535,7 +3576,7 @@ mod tests {
         let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
         assert_eq!(fits.len(), 30);
         assert!(fits.iter().all(|f| f.flags.in_statistic()));
-        let (snr, n) = common_psf_snr(fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px.expect("measured"), 1).expect("30 stars");
+        let (snr, n) = common_psf_snr(fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px.expect("measured"), ch.whole).expect("30 stars");
         assert_eq!(n, 30);
         assert!(ch.psf_snr > 0.0 && ch.noise < 0.1, "noise {}", ch.noise);
         assert!(
@@ -3551,12 +3592,12 @@ mod tests {
     /// refused `Blend`, the other is kept, and every set star is still fitted.
     #[test]
     fn the_master_measurement_refuses_a_resolved_blend() {
-        let sigma = 1.8;
-        let sep = 1.7 * sigma * 2.0 * (2.0f64 * std::f64::consts::LN_2).sqrt();
+        let fwhm = GAUSSIAN_FWHM_PER_SIGMA * 1.8;
+        let sep = 1.7 * fwhm;
         let mut stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
         stars.push((72.0, 122.0, 0.25));
         stars.push((72.0 + sep, 122.0, 0.15));
-        let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, sigma, 0.08);
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, fwhm, GAIN_BETA, 0.08);
         add_noise(&mut data, 0.01, 4244);
         // The master's options, as `integrate_group` builds them.
         let master_measure = MeasureOptions::for_test(9_000);
@@ -3584,53 +3625,19 @@ mod tests {
         }
     }
 
-    /// Plan D D2d (PD-32): the paired gain and the master's common PSF SNR read the set the weight was taken on. A fit carrying
-    /// `SIBLING_POINT` (extended, rescued by a point-like seed of another plane) is in the set of a three-plane image and not
-    /// in a one- or two-plane image's, the rule the module had before D2c; `common_psf_snr` hands the image's plane count down.
-    #[test]
-    fn the_paired_set_takes_the_rescued_fits_on_three_planes_only() {
-        let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
-        let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, 1.8, 0.08);
-        add_noise(&mut data, 0.01, 4243);
-        let m = measure_planes_diagnosed(
-            1,
-            GAIN_W,
-            GAIN_H,
-            &MeasureOptions::for_test(9_000),
-            None,
-            crate::star_measure::PixelNoise::Mixed,
-            None,
-            None,
-            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
-        )
-        .unwrap();
-        let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
-        assert_eq!(fits.len(), 30);
-        let mut fits = fits.clone();
-        for f in fits.iter_mut().take(4) {
-            f.flags = crate::star_measure::StarFlags::EXTENDED | crate::star_measure::StarFlags::SIBLING_POINT;
-        }
-        let matched = |planes: usize| {
-            common_psf_snr(&fits, &gain_set(), (0, 0), ch.noise, ch.fwhm_px.expect("measured"), planes)
-                .expect("26 stars at least")
-                .1
-        };
-        assert_eq!(matched(3), 30);
-        assert_eq!((matched(1), matched(2)), (26, 26));
-    }
-
     /// A cropped master (`measure_rect`): the group's positions are matched in the crop at its own origin, and only
     /// the positions inside the crop are asked for.
     #[test]
     fn common_psf_snr_maps_group_positions_through_the_crops_origin() {
         let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
-        let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, 1.8, 0.08);
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
         add_noise(&mut data, 0.01, 4243);
         let rect = crate::stacking::crop::CropRect {
             x0: 17,
             y0: 11,
             width: 360,
-            height: 260,
+            // Tall enough that no set star is within the fitter's border margin of the crop's edge.
+            height: 280,
         };
         let crop = crate::stacking::crop::crop_plane(&data, GAIN_W, rect);
         let m = measure_planes_diagnosed(
@@ -3648,12 +3655,12 @@ mod tests {
         let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
         let inside = positions_in_crop(&gain_set(), (rect.x0, rect.y0), (rect.width, rect.height));
         assert_eq!(inside.len(), 30);
-        let (_, n) = common_psf_snr(fits, &inside, (rect.x0, rect.y0), ch.noise, ch.fwhm_px.expect("measured"), 1)
+        let (_, n) = common_psf_snr(fits, &inside, (rect.x0, rect.y0), ch.noise, ch.fwhm_px.expect("measured"), ch.whole)
             .expect("30 stars at the crop's origin");
         assert_eq!(n, 30);
         // At the wrong origin the positions are 17 and 11 px off: no star is matched.
         assert!(
-            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px.expect("measured"), 1), Err(n) if n < COMMON_MIN_STARS),
+            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px.expect("measured"), ch.whole), Err(n) if n < COMMON_MIN_STARS),
             "no star is matched at the wrong origin"
         );
         // A narrower crop leaves the stars outside it out of the request.
@@ -3670,7 +3677,7 @@ mod tests {
     #[test]
     fn the_paired_common_snr_puts_both_sides_on_one_c() {
         let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
-        let mut data = gaussian_field(GAIN_W, GAIN_H, &stars, 1.8, 0.08);
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
         add_noise(&mut data, 0.01, 4244);
         let base = measure_planes_diagnosed(
             1,
@@ -3687,7 +3694,7 @@ mod tests {
         .remove(0)
         .measurement;
         assert!(base.channel.aperture_correction.is_some() && base.channel.stars_fitted >= 25.0);
-        let (own, n) = common_psf_snr(&base.fits, &gain_set(), (0, 0), base.channel.noise, base.channel.fwhm_px.expect("measured"), 1)
+        let (own, n) = common_psf_snr(&base.fits, &gain_set(), (0, 0), base.channel.noise, base.channel.fwhm_px.expect("measured"), base.channel.whole)
             .expect("30 stars");
         assert!(n >= 25);
         let rect = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
@@ -3699,7 +3706,7 @@ mod tests {
         };
         let read = |master_c: Option<f64>, sub_c: Option<f64>| {
             let (read, log) = crate::test_support::capture_logs(|| {
-                paired_common_snr(&gain_set(), rect, &side(master_c), &side(sub_c), 0, 7, 1)
+                paired_common_snr(&gain_set(), rect, &side(master_c), &side(sub_c), 0, 7)
             });
             let (master, sub, paired) = read.expect("the stars pair");
             assert_eq!(paired, n);
@@ -3766,7 +3773,7 @@ mod tests {
                     .iter()
                     .map(|&(x, y, a)| (x + dx, y + dy, a * scale))
                     .collect();
-                let mut data = gaussian_field(FW, FH, &shifted, SIGMA, BG * scale as f32);
+                let mut data = moffat_stars_field(FW, FH, &shifted, GAUSSIAN_FWHM_PER_SIGMA * SIGMA, GAIN_BETA, BG * scale as f32);
                 // The brighter frame's noise scales with its level too — a
                 // frame that is "twice the level" is twice the level end to
                 // end, which is what actually exercises the
@@ -4095,13 +4102,22 @@ mod tests {
             "a partial rectangle: {rect:?}"
         );
         let sub = crate::stacking::crop::crop_plane(&out.data, 400, rect);
-        let expect = measure_plane(
-            &sub,
+        // The master's own path: mixed pixels (ruling C-10), on the covered rectangle.
+        let expect = measure_planes_diagnosed(
+            1,
             rect.width,
             rect.height,
             &MeasureOptions::for_test(9_000),
             None,
-        );
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            None,
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(sub.as_slice())),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement
+        .channel;
         assert_eq!(out.stats.master_noise[0].to_bits(), expect.noise.to_bits());
         assert_eq!(
             out.stats.master_psf_snr[0].to_bits(),
@@ -4381,19 +4397,17 @@ mod tests {
         assert_eq!(*planes_seen.lock().unwrap(), vec![(0, 3), (1, 3), (2, 3)]);
     }
 
-    /// Plan A Task 8 fix wave (owner ruling 2026-10-09, review I-1): a 3-plane master's statistics are the multi-plane
-    /// entry's. (One list per frame, Task 11a: the clipped-on-G cross flag the test once also pinned is gone with the
-    /// flag; the master reads the list the multi-plane entry reads.)
-    #[test]
-    fn a_three_plane_masters_statistics_go_through_the_multi_plane_entry() {
-        // Three planes of 24 Gaussian stars (sigma 1.8 px) on a 6x4 grid of a 320x256 plane, background 0.08.
+    /// A group of three identical frames of three planes, the planes' stars drawn where `star_planes` says (24 Moffat
+    /// stars, FWHM 4.24 px, beta 4, on a 6x4 grid of a 320x256 plane, background 0.08), integrated; the master and its size.
+    fn integrate_three_planes(star_planes: [bool; 3]) -> (GroupOutput, usize, usize) {
         let (w, h) = (320usize, 256usize);
         let grid: Vec<(f64, f64, f64)> = (0..4)
             .flat_map(|j| (0..6).map(move |i| (35.0 + 50.0 * i as f64, 30.0 + 45.0 * j as f64, 0.2)))
             .collect();
         let planes: Vec<Vec<f32>> = (0..3u64)
             .map(|p| {
-                let mut d = gaussian_field(w, h, &grid, 1.8, 0.08);
+                let stars: &[(f64, f64, f64)] = if star_planes[p as usize] { &grid } else { &[] };
+                let mut d = moffat_stars_field(w, h, stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
                 add_noise(&mut d, 0.002, 31 + p);
                 d
             })
@@ -4460,6 +4474,15 @@ mod tests {
             io(1 << 24),
         )
         .unwrap();
+        (out, w, h)
+    }
+
+    /// Plan A Task 8 fix wave (owner ruling 2026-10-09, review I-1): a 3-plane master's statistics are the multi-plane
+    /// entry's. (One list per frame, Task 11a: the clipped-on-G cross flag the test once also pinned is gone with the
+    /// flag; the master reads the list the multi-plane entry reads.)
+    #[test]
+    fn a_three_plane_masters_statistics_go_through_the_multi_plane_entry() {
+        let (out, w, h) = integrate_three_planes([true; 3]);
         let n = w * h;
         let master = |p: usize| &out.data[p * n..(p + 1) * n];
         let multi = measure_planes_diagnosed(
@@ -4477,16 +4500,204 @@ mod tests {
         for p in 0..3 {
             let c = &multi[p].measurement.channel;
             assert_eq!(
-                out.stats.master_fwhm_px[p].to_bits(),
-                c.fwhm_px.unwrap_or(0.0).to_bits(),
+                out.stats.master_fwhm_px[p].map(f64::to_bits),
+                c.fwhm_px.map(f64::to_bits),
                 "plane {p}"
             );
+            assert!(c.fwhm_px.is_some(), "plane {p}: the premise, a measured master");
             assert_eq!(
-                out.stats.master_eccentricity[p].to_bits(),
-                c.eccentricity.unwrap_or(0.0).to_bits(),
+                out.stats.master_eccentricity[p].map(f64::to_bits),
+                c.eccentricity.map(f64::to_bits),
                 "plane {p}"
             );
         }
+    }
+
+    /// Spec 5.6: a master of three planes is measured on its G plane (plane 1): the list is read there and mapped onto
+    /// every plane. Stars in G alone give every plane a figure, the same one; stars in R and B alone give none.
+    #[test]
+    fn an_rgb_master_is_measured_on_its_g_plane() {
+        let (g_only, ..) = integrate_three_planes([false, true, false]);
+        let (fwhm, ecc) = (&g_only.stats.master_fwhm_px, &g_only.stats.master_eccentricity);
+        assert!(fwhm.iter().all(Option::is_some) && ecc.iter().all(Option::is_some), "{fwhm:?} {ecc:?}");
+        assert!(fwhm.iter().all(|f| f.map(f64::to_bits) == fwhm[0].map(f64::to_bits)), "one list: {fwhm:?}");
+        let (not_g, ..) = integrate_three_planes([true, false, true]);
+        assert_eq!(not_g.stats.master_fwhm_px, vec![None; 3], "the R and B stars are not the master's list");
+        assert_eq!(not_g.stats.master_eccentricity, vec![None; 3]);
+    }
+
+    /// Spec 5.6: a master takes the stacking limit (`measure.max_stars`), as every frame does: the master's figures are
+    /// the one path's at that limit on the master plane, and a lower limit moves them.
+    #[test]
+    fn a_master_takes_the_stacking_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = gain_frames(dir.path(), &GainSpec::default());
+        let (full, _) = gain_run_with(&frames, None, &MeasureOptions::for_test(9_000));
+        let limited = MeasureOptions::for_test(12);
+        let (low, _) = gain_run_with(&frames, None, &limited);
+        let direct = measure_planes_diagnosed(
+            1,
+            GAIN_W,
+            GAIN_H,
+            &limited,
+            None,
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            None,
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(low.data.as_slice())),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement
+        .channel;
+        assert_eq!(low.stats.master_psf_snr[0].to_bits(), direct.psf_snr.to_bits());
+        assert_eq!(low.stats.master_fwhm_px[0].map(f64::to_bits), direct.fwhm_px.map(f64::to_bits));
+        assert_ne!(
+            low.stats.master_psf_snr[0].to_bits(),
+            full.stats.master_psf_snr[0].to_bits(),
+            "the limit reaches the master: 12 stars against every star"
+        );
+    }
+
+    /// Spec 5.6: the gain's two images are each measured on their own list, with no width hint. The best sub carries more
+    /// single-pixel defects than the field has stars (an un-darked sub): the gain is the paired factor of the two
+    /// independent measurements of the crops, bit for bit, and is measured.
+    #[test]
+    fn the_snr_gain_passes_no_width_hint() {
+        let spec = GainSpec { best_hot_pixels: 60, ..GainSpec::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let frames = gain_frames(dir.path(), &spec);
+        let set = vec![Some(gain_set())];
+        let (out, log) = gain_run(&frames, Some(&set));
+        let integration = IntegrationConfig::default();
+        let normalization = NormalizationConfig::default();
+        let input = gain_input(&frames, Some(&set), &integration, &normalization);
+        let (pool, cancel) = (pool(), AtomicBool::new(false));
+        let base = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
+        let best = &frames[GAIN_BEST];
+        let (rect, sub) = registered_sub_crop(&input, best, &out.data, base, &pool, &cancel)
+            .unwrap()
+            .expect("the sub and the master cover the grid");
+        let measure = |d: &[f32]| {
+            measure_planes_diagnosed(
+                1,
+                rect.width,
+                rect.height,
+                &MeasureOptions::for_test(9_000),
+                None,
+                crate::star_measure::PixelNoise::Mixed,
+                None,
+                None,
+                |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(d)),
+            )
+            .unwrap()
+            .remove(0)
+            .measurement
+        };
+        let master_crop = crate::stacking::crop::crop_plane(&out.data, GAIN_W, rect);
+        let (m, s, _) = paired_common_snr(&gain_set(), rect, &measure(&master_crop), &measure(&sub[0]), 0, best.frame_id)
+            .expect("the stars pair");
+        assert!(out.stats.snr_gain[0] > 0.0, "{log}");
+        assert_eq!(out.stats.snr_gain[0].to_bits(), (m / s).sqrt().to_bits());
+    }
+
+    /// Spec 5.6: `SNR_GAIN_VERSION` is 3, and a gain measured now says so.
+    #[test]
+    fn snr_gain_version_is_3() {
+        assert_eq!(SNR_GAIN_VERSION, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let frames = gain_frames(dir.path(), &GainSpec::default());
+        let (out, _) = gain_run(&frames, Some(&[Some(gain_set())]));
+        assert_eq!(out.stats.snr_gain_version, 3);
+    }
+
+    /// Controller ruling 1 (spec 5.4): the gain reads weight-1 voters only. A side whose list is not whole has a rest
+    /// fit at a set position, and that fit is not read; the same fit on a whole list is.
+    #[test]
+    fn the_gain_reads_weight_one_voters_only() {
+        let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
+        add_noise(&mut data, 0.01, 4245);
+        let mut base = measure_planes_diagnosed(
+            1,
+            GAIN_W,
+            GAIN_H,
+            &MeasureOptions::for_test(9_000),
+            None,
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            None,
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement;
+        assert!(base.channel.whole && base.fits.len() == 30);
+        let voters = base.fits.iter().filter(|f| f.flags.contains(crate::star_measure::StarFlags::VOTER)).count();
+        assert!(voters >= 26, "premise: a field of voters, {voters}");
+        // The list binds: its first four voters are rest fits (no block bit).
+        for f in base.fits.iter_mut().filter(|f| f.flags.contains(crate::star_measure::StarFlags::VOTER)).take(4) {
+            f.flags = crate::star_measure::StarFlags(f.flags.0 & !crate::star_measure::StarFlags::BLOCK.0);
+        }
+        let bound = {
+            let mut p = base.clone();
+            p.channel.whole = false;
+            p
+        };
+        let rect = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
+        let (_, _, whole_n) = paired_common_snr(&gain_set(), rect, &base, &base, 0, 7).expect("30 stars pair");
+        let (_, _, bound_n) = paired_common_snr(&gain_set(), rect, &bound, &bound, 0, 7).expect("the block's stars pair");
+        assert_eq!(whole_n, voters, "a whole list reads every voter");
+        assert_eq!(bound_n, voters - 4, "a list that binds reads its block");
+        let (_, n) = common_psf_snr(&bound.fits, &gain_set(), (0, 0), bound.channel.noise, bound.channel.fwhm_px.unwrap(), false)
+            .expect("the block's stars");
+        assert_eq!(n, voters - 4, "the master's common PSF SNR reads the same rule");
+    }
+
+    /// Controller ruling 2: a pair with a side that is not measured is not measured (no width is invented for it).
+    #[test]
+    fn a_pair_with_a_side_not_measured_is_not_measured() {
+        let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
+        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, GAUSSIAN_FWHM_PER_SIGMA * 1.8, GAIN_BETA, 0.08);
+        add_noise(&mut data, 0.01, 4246);
+        let base = measure_planes_diagnosed(
+            1,
+            GAIN_W,
+            GAIN_H,
+            &MeasureOptions::for_test(9_000),
+            None,
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            None,
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement;
+        let mut absent = base.clone();
+        absent.channel.fwhm_px = None;
+        let rect = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
+        for (m, s) in [(&absent, &base), (&base, &absent)] {
+            assert_eq!(paired_common_snr(&gain_set(), rect, m, s, 0, 7).unwrap_err(), PairFault::NotMeasured);
+        }
+        assert!(paired_common_snr(&gain_set(), rect, &base, &base, 0, 7).is_ok());
+    }
+
+    /// Controller ruling 3: a master's figures are explicit. A document stored with numbers still reads, and a figure
+    /// that is absent is `null`.
+    #[test]
+    fn a_masters_figures_are_explicit_and_an_old_document_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = gain_frames(dir.path(), &GainSpec::default());
+        let (out, _) = gain_run(&frames, None);
+        let mut v = serde_json::to_value(&out.stats).unwrap();
+        v["masterFwhmPx"] = serde_json::json!([3.5]);
+        v["masterEccentricity"] = serde_json::json!([null]);
+        let back: GroupStats = serde_json::from_value(v).unwrap();
+        assert_eq!(back.master_fwhm_px, vec![Some(3.5)]);
+        assert_eq!(back.master_eccentricity, vec![None]);
+        let text = serde_json::to_string(&back).unwrap();
+        assert!(text.contains("\"masterEccentricity\":[null]"), "{text}");
     }
 
     /// M3 Task 2, brief tests (g) + (h): `integrate_group` with a real

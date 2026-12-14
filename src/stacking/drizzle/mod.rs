@@ -221,10 +221,12 @@ pub struct DrizzleStats {
     /// Of `frames`, how many actually had their LN grids applied (`0` when
     /// local normalization was off for the run).
     pub ln_frames: usize,
-    /// Per plane, measured on the drizzled (output-grid) planes.
-    pub fwhm_px: Vec<f64>,
-    /// Per plane, the eccentricity of the drizzled planes' stars (0 round, toward 1 elongated; unitless).
-    pub eccentricity: Vec<f64>,
+    /// Per plane, measured on the drizzled (output-grid) planes; `None` = the drizzled master is not measured (serialized
+    /// `null`; a stored document with numbers reads as `Some`).
+    pub fwhm_px: Vec<Option<f64>>,
+    /// Per plane, the eccentricity of the drizzled planes' stars (0 round, toward 1 elongated; unitless); `None` = not
+    /// measured.
+    pub eccentricity: Vec<Option<f64>>,
     /// Per plane, the noise sigma of the drizzled plane, in normalized units.
     pub noise: Vec<f64>,
     /// Per plane, the fraction of output pixels with `W > 0`.
@@ -1359,9 +1361,9 @@ fn drizzle_group_impl(
     })?;
     for m in &measured {
         let cm = &m.measurement.channel;
-        // Task 11a's smallest repair: a figure the master did not measure is stored as today's 0 (Task 15 states it).
-        fwhm_px.push(cm.fwhm_px.unwrap_or(0.0));
-        eccentricity.push(cm.eccentricity.unwrap_or(0.0));
+        // A figure the drizzled master did not measure is stored as absent, never as 0.
+        fwhm_px.push(cm.fwhm_px);
+        eccentricity.push(cm.eccentricity);
         noise.push(cm.noise);
     }
 
@@ -2263,16 +2265,23 @@ mod tests {
     // "shift-and-add" case, on the same output grid. ──
 
     fn dithered_fwhm(sigma: f64, drop_shrink: f64) -> f64 {
+        const SW: usize = 192;
+        const SH: usize = 144;
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         let mut maps = Vec::new();
         for j in 0..3usize {
             for i in 0..3usize {
-                let cx = 20.0 + i as f64 / 3.0;
-                let cy = 20.0 + j as f64 / 3.0;
-                let data = gaussian_field(W, H, &[(cx, cy, 0.5)], sigma, 0.01);
+                // Twelve identical stars (the one path measures a frame from ten voters), each dithered by (i/3, j/3).
+                let stars: Vec<(f64, f64, f64)> = (0..3usize)
+                    .flat_map(|b| (0..4usize).map(move |a| (30.0 + 40.0 * a as f64 + i as f64 / 3.0, 30.0 + 40.0 * b as f64 + j as f64 / 3.0, 0.3)))
+                    .collect();
+                // Moffat beta 4 of the Gaussian's FWHM: a Gaussian does not vote (spec 4.5), a real star has wings.
+                let mut data = crate::test_support::moffat_stars_field(SW, SH, &stars, 2.354_820_045_030_949_3 * sigma, 4.0, 0.01);
+                // A noiseless plane has no noise to detect against: a little, seeded per frame.
+                crate::test_support::add_noise(&mut data, 0.002, 7_000 + (3 * j + i) as u64);
                 let name = format!("f{i}{j}.fits");
-                paths.push(write_mono(dir.path(), &name, W, H, &data));
+                paths.push(write_mono(dir.path(), &name, SW, SH, &data));
                 // `translation_map(dx, dy)` maps subject x to reference x − dx (its
                 // matrix carries −dx), so (i/3, j/3) brings this frame's star at
                 // (20 + i/3, 20 + j/3) to reference (20, 20). The call used to pass
@@ -2295,28 +2304,13 @@ mod tests {
         input.scale = 2;
         input.drop_shrink = drop_shrink;
         input.write_weight_map = false;
+        input.width = SW;
+        input.height = SH;
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
-        // Plan A Task 8 (F-3, ruling R-OSP-5): this fixture's lone star is its plane's brightest, so its saturation
-        // verdict fit tops the plane's range and it is flagged by design (spec §2.1's false positive); the frame
-        // statistic `stats.fwhm_px` reads the unflagged fits only and is 0.0 here. The test is about the drizzled
-        // star's width, so it reads that star's own accepted fit on the same output plane: the number `stats.fwhm_px`
-        // read before Task 8 (the fit did not move; the four widths read 3.2782, 3.3921, 2.2538, 2.3562 as round 3's).
-        assert_eq!(
-            out.stats.fwhm_px[0], 0.0,
-            "the lone, flagged star is out of the frame statistic"
-        );
-        let n = out.width * out.height;
-        let pm = crate::stacking::measure::measure_plane_detailed(
-            &out.data[..n],
-            out.width,
-            out.height,
-            &measure,
-            None,
-        );
-        assert_eq!(pm.fits.len(), 1, "the drizzled star is fitted");
-        assert!(pm.fits[0].flags.saturated(), "and flagged");
-        pm.fits[0].fwhm()
+        // The frame figure of the drizzled plane: twelve stars of one width (Plan A Task 6b's single star is no longer
+        // a measured frame: the one path measures one from ten voters).
+        out.stats.fwhm_px[0].expect("twelve voting stars: the drizzled plane is measured")
     }
 
     // R-M3-14 (fix round 1, review-confirmed): `measure_plane` runs on the
@@ -2369,32 +2363,16 @@ mod tests {
         assert!(ratio_07 < 1.0, "ratio_07={ratio_07}");
         assert!(ratio_045 < 1.0, "ratio_045={ratio_045}");
 
-        // Plan A Task 6b (round 4a): the four measured widths against truth. The truths are the lab's point fits (a
-        // Gaussian and a free-beta Moffat) of the exact noiseless registered output of this fixture, in output px;
-        // t06a is the width the measurement read before Task 6b. The assertion: no width is further from EITHER
-        // truth than t06a's was (the ratios above cannot see a width that moved away from truth, as the ratio-only
-        // reading of round 1 did not). The readings, (t06a, round 3, truths gauss / moffat_free):
-        //   sigma 0.7,  ds 0.6: 3.2343, 3.2782 (truth 3.4785 / 3.4784)
-        //   sigma 0.7,  ds 1.0: 3.3352, 3.3921 (truth 3.6167 / 3.5756)
-        //   sigma 0.45, ds 0.6: 2.2394, 2.2538 (truth 2.4410 / 2.4410)
-        //   sigma 0.45, ds 1.0: 2.3435, 2.3562 (truth 2.5514 / 2.4885)
-        // Every width reads 5-8 % LOW against truth: a model bias of the fit on a drizzled, spiky, non-Moffat star
-        // that predates Task 6b (t06a reads 5.8-8.3 % low, round 3 5.1-7.7 %). It is carried to Task 9 and the
-        // real-data checkpoint, not fixed here.
-        let widths = [
-            (fwhm_07_06, 3.2343, 3.4785, 3.4784),
-            (fwhm_07_10, 3.3352, 3.6167, 3.5756),
-            (fwhm_045_06, 2.2394, 2.4410, 2.4410),
-            (fwhm_045_10, 2.3435, 2.5514, 2.4885),
-        ];
-        for (k, (now, t06a, gauss, moffat)) in widths.into_iter().enumerate() {
+        // Plan A Task 6b (round 4a) pinned the four widths against the lab's fits of a Gaussian star's exact output. The
+        // fixture's stars are Moffat beta 4 now (a Gaussian does not vote, spec 4.5), so those truths are not this
+        // field's and are not carried over. What holds for any star: the drizzle cannot sharpen past the input star's
+        // own width (in output px: the input FWHM times the scale), and its drop's blur widens it by no more than 30 %.
+        let widths = [(fwhm_07_06, 0.7), (fwhm_07_10, 0.7), (fwhm_045_06, 0.45), (fwhm_045_10, 0.45)];
+        for (k, (now, sigma)) in widths.into_iter().enumerate() {
+            let input_fwhm = 2.354_820_045_030_949_3 * sigma * 2.0;
             assert!(
-                (now - gauss).abs() <= (t06a - gauss).abs(),
-                "width {k}: {now} is further from the Gaussian truth {gauss} than t06a's {t06a}"
-            );
-            assert!(
-                (now - moffat).abs() <= (t06a - moffat).abs(),
-                "width {k}: {now} is further from the free-Moffat truth {moffat} than t06a's {t06a}"
+                now >= input_fwhm && now <= 1.3 * input_fwhm,
+                "width {k}: {now} is outside [{input_fwhm}, 1.3 x that]"
             );
         }
     }
@@ -2968,8 +2946,8 @@ mod tests {
         let whole_ref = measure_plane(&whole.data[..out_w * out_h], out_w, out_h, &measure, None);
         assert_eq!(whole.stats.noise[0].to_bits(), whole_ref.noise.to_bits());
         assert_eq!(
-            whole.stats.fwhm_px[0].to_bits(),
-            whole_ref.fwhm_px.unwrap_or(0.0).to_bits() // Task 15 ends the None -> 0 mapping
+            whole.stats.fwhm_px[0].map(f64::to_bits),
+            whole_ref.fwhm_px.map(f64::to_bits)
         );
 
         // The master rectangle: the drizzle's covered rectangle in master
@@ -2998,11 +2976,10 @@ mod tests {
         let r = master_rect.scaled(2);
         let want = measure_plane(&sub, r.width, r.height, &measure, None);
         assert_eq!(grid.stats.noise[0].to_bits(), want.noise.to_bits());
-        // Task 15 ends the None -> 0 mapping of the stats.
-        assert_eq!(grid.stats.fwhm_px[0].to_bits(), want.fwhm_px.unwrap_or(0.0).to_bits());
+        assert_eq!(grid.stats.fwhm_px[0].map(f64::to_bits), want.fwhm_px.map(f64::to_bits));
         assert_eq!(
-            grid.stats.eccentricity[0].to_bits(),
-            want.eccentricity.unwrap_or(0.0).to_bits()
+            grid.stats.eccentricity[0].map(f64::to_bits),
+            want.eccentricity.map(f64::to_bits)
         );
         assert_ne!(
             grid.stats.noise[0].to_bits(),
@@ -3896,13 +3873,13 @@ mod tests {
                 "plane {c}"
             );
             assert_eq!(
-                out.stats.fwhm_px[c].to_bits(),
-                cm.fwhm_px.unwrap_or(0.0).to_bits(),
+                out.stats.fwhm_px[c].map(f64::to_bits),
+                cm.fwhm_px.map(f64::to_bits),
                 "plane {c}"
             );
             assert_eq!(
-                out.stats.eccentricity[c].to_bits(),
-                cm.eccentricity.unwrap_or(0.0).to_bits(),
+                out.stats.eccentricity[c].map(f64::to_bits),
+                cm.eccentricity.map(f64::to_bits),
                 "plane {c}"
             );
         }
