@@ -167,7 +167,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 
 | Constant | Value | Layer | Enters |
 | ---- | ---- | ---- | ---- |
-| `ALIGN_VERSION` (`stacking/register/align.rs`) | 2 | `stack` | the registration stage hash and the two-pass key (hash) |
+| `ALIGN_VERSION` (`stacking/register/align.rs`) | 2 | `stack` | the registration stage hash, and the key of a host's reference pick (Athenaeum's two-pass pick) |
 | `LN_MODEL_VERSION` (`stacking/ln/mod.rs`) | 6 | `stack` | the normalization stage hash (hash) |
 | `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 3 | `stack` | the group statistics and the run summary |
 | `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |

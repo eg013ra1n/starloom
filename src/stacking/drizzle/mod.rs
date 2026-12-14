@@ -1794,7 +1794,6 @@ mod tests {
     use crate::geometry::{Linear, LinearKind};
     use crate::integration::source::RejectionBitSink;
     use crate::stacking::ln::grid::LnGrid;
-    use crate::stacking::measure::measure_plane;
     use crate::stacking::rej::RejBitmapSet;
     use crate::test_support::gaussian_field;
 
@@ -2327,10 +2326,7 @@ mod tests {
         let fwhm_07_10 = dithered_fwhm(0.7, 1.0);
         let ratio_07 = fwhm_07_06 / fwhm_07_10;
 
-        // The undersampled variant: the drop's own blur is a LARGER
-        // fraction of an undersampled star's total width, so the coarser
-        // drop_shrink=1.0 deposit should hurt it more — ratio(0.45) should
-        // sit below ratio(0.7).
+        // The undersampled variant (its bound is stated below).
         let fwhm_045_06 = dithered_fwhm(0.45, 0.6);
         let fwhm_045_10 = dithered_fwhm(0.45, 1.0);
         let ratio_045 = fwhm_045_06 / fwhm_045_10;
@@ -2349,30 +2345,26 @@ mod tests {
             "sigma=0.45: fwhm must be > 0 (star must be detected)"
         );
 
-        // Plan A Task 6b round 1 (ruling R1; reported to the controller): the star measurement's width start became
-        // the star's own half-maximum width, which on a drizzled drop_shrink-0.6 output reads the pixel spike of nine
-        // dithered noiseless frames (2.08 output px against a fitted FWHM of 4.40; drop_shrink 1.0: 3.37 against 4.45),
-        // so the fit's region starts smaller and ds 0.6 reads 4.40 where the box moments read 4.31: ratio_07 0.9897
-        // where it read 0.9690 (ratio_045 0.9695 where 0.9587). The margin 0.985 was the moments' region; what the
-        // test states — drop_shrink 0.6 sharpens, and more so for the undersampled star — holds and stays asserted.
-        // Task 6b round 3 (ruling R9: the fit's start shape from the region's starting square; reported to the
-        // controller, the drizzled-master FWHM item): on these spiky, model-mismatched outputs the fit settles on a
-        // start-dependent width — the undersampled σ 0.45 star's ds-0.6 output now reads 4.019 against ds 1.0's 4.029
-        // (ratio_045 0.9975, round 1 0.9695), while σ 0.7 is unchanged (0.9897). The direction — drop_shrink 0.6
-        // sharpens both — is asserted; the ordering and the 0.97 margin, which the fit no longer resolves, are not.
-        assert!(ratio_07 < 1.0, "ratio_07={ratio_07}");
+        // Truth bounds (Task 15 review; controller ruling 2026-12-15). The expected widths are the exact output of the
+        // fixture's star through the drop, in output px: sigma 0.7 reads 3.51 (ds 0.6) and 3.76 (ds 1.0); sigma 0.45
+        // reads 2.46 and 2.80 (truth ratio 0.879). The well-sampled case judges the kernel: its widths within 4 % of
+        // truth and ratio_07 in [0.91, 0.96] (measured 2026-12-15: +0.6 % / -1.1 %, 0.9493). The undersampled sigma
+        // 0.45 case (input FWHM about 1.06 px, a box-convolved profile the Moffat fit reads with a model mismatch)
+        // asserts only the direction and each width within 8 % of its truth (measured: +3.5 % / -5.2 %, ratio_045
+        // 0.959 against the truth 0.879); the fit does not resolve it, so the old ordering ratio_045 < ratio_07 is
+        // dropped.
+        assert!(ratio_07 >= 0.91 && ratio_07 <= 0.96, "ratio_07={ratio_07}");
         assert!(ratio_045 < 1.0, "ratio_045={ratio_045}");
-
-        // Plan A Task 6b (round 4a) pinned the four widths against the lab's fits of a Gaussian star's exact output. The
-        // fixture's stars are Moffat beta 4 now (a Gaussian does not vote, spec 4.5), so those truths are not this
-        // field's and are not carried over. What holds for any star: the drizzle cannot sharpen past the input star's
-        // own width (in output px: the input FWHM times the scale), and its drop's blur widens it by no more than 30 %.
-        let widths = [(fwhm_07_06, 0.7), (fwhm_07_10, 0.7), (fwhm_045_06, 0.45), (fwhm_045_10, 0.45)];
-        for (k, (now, sigma)) in widths.into_iter().enumerate() {
-            let input_fwhm = 2.354_820_045_030_949_3 * sigma * 2.0;
+        let widths = [
+            (fwhm_07_06, 3.51, 0.04),
+            (fwhm_07_10, 3.76, 0.04),
+            (fwhm_045_06, 2.46, 0.08),
+            (fwhm_045_10, 2.80, 0.08),
+        ];
+        for (k, (now, truth, bound)) in widths.into_iter().enumerate() {
             assert!(
-                now >= input_fwhm && now <= 1.3 * input_fwhm,
-                "width {k}: {now} is outside [{input_fwhm}, 1.3 x that]"
+                (now / truth - 1.0).abs() <= bound,
+                "width {k}: {now} is not within {bound} of its truth {truth}"
             );
         }
     }
@@ -2873,7 +2865,10 @@ mod tests {
 
     /// A deterministic noisy star field: a flat background, noise whose
     /// amplitude rises across x (so a crop and the whole plane disagree),
-    /// and a grid of Gaussian stars.
+    /// and a grid of Moffat beta 4 stars (stars that vote).
+    const GRID_W: usize = 160;
+    const GRID_H: usize = 120;
+
     fn noisy_star_field(seed: u64) -> Vec<f32> {
         let mut state = seed
             .wrapping_mul(6364136223846793005)
@@ -2884,21 +2879,18 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
         };
-        let mut v = vec![0f32; W * H];
-        for y in 0..H {
-            for x in 0..W {
-                v[y * W + x] = 0.1 + next() * 0.002 * (1.0 + x as f32 / 8.0);
+        // Moffat beta 4 stars (a Gaussian star does not vote, spec 4.5): the measurement needs ten voters, so the
+        // field is larger than the module's `W x H` (`GRID_W x GRID_H`).
+        let mut stars = Vec::new();
+        for sy in (16..GRID_H - 10).step_by(24) {
+            for sx in (24..GRID_W - 10).step_by(24) {
+                stars.push((sx as f64, sy as f64, 0.4));
             }
         }
-        for sy in (8..H - 6).step_by(14) {
-            for sx in (8..W - 6).step_by(14) {
-                for dy in -5i32..=5 {
-                    for dx in -5i32..=5 {
-                        let (x, y) = ((sx as i32 + dx) as usize, (sy as i32 + dy) as usize);
-                        let r2 = (dx * dx + dy * dy) as f32;
-                        v[y * W + x] += 0.4 * (-r2 / (2.0 * 1.5 * 1.5)).exp();
-                    }
-                }
+        let mut v = crate::test_support::moffat_stars_field(GRID_W, GRID_H, &stars, 4.2, 4.0, 0.1);
+        for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                v[y * GRID_W + x] += next() * 0.002 * (1.0 + x as f32 / 8.0);
             }
         }
         v
@@ -2921,8 +2913,8 @@ mod tests {
                 write_mono(
                     dir.path(),
                     &format!("f{i}.fits"),
-                    W,
-                    H,
+                    GRID_W,
+                    GRID_H,
                     &noisy_star_field(11 + i as u64),
                 )
             })
@@ -2930,20 +2922,40 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let measure = MeasureOptions::for_test(9_000);
-        let moved = translation_map(20.0, 0.0);
+        let moved = translation_map(8.0, 0.0);
         let frames: Vec<_> = paths
             .iter()
             .map(|p| frame(p, &moved, &weight, &pair))
             .collect();
-        let (out_w, out_h) = (W * 2, H * 2);
+        let (out_w, out_h) = (GRID_W * 2, GRID_H * 2);
+        // The reference is the master's own path (`PixelNoise::Mixed`), not the frame's (White).
+        let master_measure = |data: &[f32], w: usize, h: usize| {
+            measure_planes_diagnosed(
+                1,
+                w,
+                h,
+                &measure,
+                None,
+                crate::star_measure::PixelNoise::Mixed,
+                None,
+                None,
+                |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data)),
+            )
+            .unwrap()
+            .remove(0)
+            .measurement
+            .channel
+        };
 
         // The frame-set path first: whole-plane statistics, unchanged. Its
         // coverage plane also yields the master rectangle for the grid run.
         let mut input = base_input(&frames, &measure);
+        (input.width, input.height) = (GRID_W, GRID_H);
         input.write_coverage = true;
         let whole =
             drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
-        let whole_ref = measure_plane(&whole.data[..out_w * out_h], out_w, out_h, &measure, None);
+        let whole_ref = master_measure(&whole.data[..out_w * out_h], out_w, out_h);
+        assert!(whole_ref.fwhm_px.is_some(), "the whole plane figures are measured: {whole_ref:?}");
         assert_eq!(whole.stats.noise[0].to_bits(), whole_ref.noise.to_bits());
         assert_eq!(
             whole.stats.fwhm_px[0].map(f64::to_bits),
@@ -2962,7 +2974,7 @@ mod tests {
             width: (d.x0 + d.width) / 2 - x0,
             height: (d.y0 + d.height) / 2 - y0,
         };
-        assert!(!master_rect.is_full(W, H) && master_rect.width >= MIN_STATS_RECT_PX);
+        assert!(!master_rect.is_full(GRID_W, GRID_H) && master_rect.width >= MIN_STATS_RECT_PX);
 
         input.stats_on_covered = true;
         input.stats_rect = Some(master_rect);
@@ -2974,7 +2986,13 @@ mod tests {
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         let sub = crop_plane(&grid.data[..out_w * out_h], out_w, master_rect.scaled(2));
         let r = master_rect.scaled(2);
-        let want = measure_plane(&sub, r.width, r.height, &measure, None);
+        let want = master_measure(&sub, r.width, r.height);
+        assert!(
+            want.fwhm_px.is_some() && want.eccentricity.is_some() && grid.stats.fwhm_px[0].is_some(),
+            "the figures are measured on both sides: {:?} / {:?}",
+            want.fwhm_px,
+            grid.stats.fwhm_px[0]
+        );
         assert_eq!(grid.stats.noise[0].to_bits(), want.noise.to_bits());
         assert_eq!(grid.stats.fwhm_px[0].map(f64::to_bits), want.fwhm_px.map(f64::to_bits));
         assert_eq!(
@@ -2990,6 +3008,7 @@ mod tests {
         // The defensive arm, a too-small rectangle and one off the grid.
         let refuse = |rect: Option<CropRect>, what: &str| {
             let mut i = base_input(&frames, &measure);
+            (i.width, i.height) = (GRID_W, GRID_H);
             i.stats_on_covered = true;
             i.stats_rect = rect;
             match drizzle_group(&i, &pool(), &AtomicBool::new(false), &no_progress()) {
@@ -3012,7 +3031,7 @@ mod tests {
         );
         refuse(
             Some(CropRect {
-                x0: W - 4,
+                x0: GRID_W - 4,
                 y0: 0,
                 width: 20,
                 height: 20,

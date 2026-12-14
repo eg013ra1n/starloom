@@ -1047,11 +1047,12 @@ fn paired_common_snr(
     let origin = (rect.x0, rect.y0);
     let inside = positions_in_crop(positions, origin, (rect.width, rect.height));
     let (mc, sc) = (&master.channel, &sub.channel);
-    let (master_c, sub_c) = paired_c_stand_ins(mc, sc, plane, frame_id);
-    // A side that is not measured makes the pair not measured: no width is invented for it.
+    // A side that is not measured makes the pair not measured: no width is invented for it, and no c stand-in is
+    // warned about for a pair that is not read.
     let (Some(mf), Some(sf)) = (mc.fwhm_px, sc.fwhm_px) else {
         return Err(PairFault::NotMeasured);
     };
+    let (master_c, sub_c) = paired_c_stand_ins(mc, sc, plane, frame_id);
     let in_master = common_signals(&master.fits, &inside, origin, mf, sf, mc.noise, master_c, mc.whole);
     let in_sub = common_signals(&sub.fits, &inside, origin, sf, mf, sc.noise, sub_c, sc.whole);
     let (mut master_sum, mut sub_sum, mut paired) = (0.0, 0.0, 0usize);
@@ -2409,7 +2410,7 @@ mod tests {
     use crate::fits_writer::write_fits_f32;
     use crate::geometry::{Linear, LinearKind};
     use crate::integration::storage_class::StorageClass;
-    use crate::stacking::measure::{measure_frame, measure_plane, ChannelMeasurement};
+    use crate::stacking::measure::{measure_frame, ChannelMeasurement};
     use crate::stacking::rej::RejBitmap;
     use crate::test_support::{add_noise, centroid, moffat_stars_field};
 
@@ -3586,43 +3587,82 @@ mod tests {
         );
     }
 
-    /// Plan D D3 (PD-10): the master's own measurement refuses a resolved blend. The master is measured as
-    /// [`integrate_group`] builds it (`PixelNoise::Mixed`): thirty set
-    /// stars and a pair 1.7 F apart (amplitudes 0.25 and 0.15), both seeded by the detector. One fit of the pair is
-    /// refused `Blend`, the other is kept, and every set star is still fitted.
+    /// Plan D D3 (PD-10), as a truth test (controller ruling 2026-12-15): the master's own measurement
+    /// ([`integrate_group`]'s path, `PixelNoise::Mixed`, the master's options) keeps a resolved pair (1.7 F apart,
+    /// amplitudes 0.25 and 0.15) as two clean stars. The path refuses a blend only for a seed inside the
+    /// half-maximum ellipse of its neighbour, so neither star of the pair is refused. Each star's fit is held to
+    /// the SAME star measured alone (its partner removed, the same noise seed): FWHM and signal within 5 % for
+    /// the brighter star (a ceiling for the fainter, see the comment at the loop); and
+    /// the master's FWHM figure to the pair-free field's within 1 %.
     #[test]
-    fn the_master_measurement_refuses_a_resolved_blend() {
+    fn the_master_measurement_keeps_a_resolved_pair_as_two_clean_stars() {
         let fwhm = GAUSSIAN_FWHM_PER_SIGMA * 1.8;
         let sep = 1.7 * fwhm;
-        let mut stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
-        stars.push((72.0, 122.0, 0.25));
-        stars.push((72.0 + sep, 122.0, 0.15));
-        let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, fwhm, GAIN_BETA, 0.08);
-        add_noise(&mut data, 0.01, 4244);
-        // The master's options, as `integrate_group` builds them.
-        let master_measure = MeasureOptions::for_test(9_000);
-        let m = measure_planes_diagnosed(
-            1,
-            GAIN_W,
-            GAIN_H,
-            &master_measure,
-            None,
-            crate::star_measure::PixelNoise::Mixed,
-            None,
-            None,
-            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
-        )
-        .unwrap();
-        let (ch, fits) = (&m[0].measurement.channel, &m[0].measurement.fits);
+        let (a, b) = ((72.0, 122.0, 0.25), (72.0 + sep, 122.0, 0.15));
+        let set: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
+        let measure = |extra: &[(f64, f64, f64)]| {
+            let mut stars = set.clone();
+            stars.extend_from_slice(extra);
+            let mut data = moffat_stars_field(GAIN_W, GAIN_H, &stars, fwhm, GAIN_BETA, 0.08);
+            // The same seed and length: the noise is the same pixel for pixel in every field.
+            add_noise(&mut data, 0.01, 4244);
+            measure_planes_diagnosed(
+                1,
+                GAIN_W,
+                GAIN_H,
+                &MeasureOptions::for_test(9_000),
+                None,
+                crate::star_measure::PixelNoise::Mixed,
+                None,
+                None,
+                |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data.as_slice())),
+            )
+            .unwrap()
+            .remove(0)
+            .measurement
+        };
+        let pair = measure(&[a, b]);
+        let alone_a = measure(&[a]);
+        let alone_b = measure(&[b]);
+        let free = measure(&[]);
+        let (ch, fits) = (&pair.channel, &pair.fits);
         assert_eq!(ch.stars_detected, 32, "premise: the detector seeds both stars of the pair");
-        assert_eq!(ch.refused_by_reason.get("blend"), Some(&1), "{:?}", ch.refused_by_reason);
-        assert_eq!(fits.len(), 31, "one star of the pair is kept: {:?}", ch.refused_by_reason);
+        assert_eq!(ch.refused_by_reason.get("blend"), None, "{:?}", ch.refused_by_reason);
+        assert_eq!(fits.len(), 32, "{:?}", ch.refused_by_reason);
         for (x, y) in gain_set() {
             assert!(
                 fits.iter().any(|f| (f.x - x).abs() < 1.0 && (f.y - y).abs() < 1.0),
                 "set star ({x}, {y}) is fitted"
             );
         }
+        let find = |m: &PlaneMeasurement, s: (f64, f64, f64)| {
+            m.fits
+                .iter()
+                .find(|f| (f.x - s.0).abs() < 1.0 && (f.y - s.1).abs() < 1.0)
+                .copied()
+                .unwrap_or_else(|| panic!("star ({}, {}) is fitted", s.0, s.1))
+        };
+        // The brighter star is a truth bound (5 %); the fainter is a regression ceiling, not a truth bound: the one
+        // fit does not model a neighbour, and the fainter star sits in the brighter one's wing (measured 2026-12-15:
+        // FWHM +10.7 %, signal +16.4 % against the star alone). The common set excludes a non-isolated fit (isolation
+        // 6 F) and LN measures flux by aperture photometry, so the master's figures do not read it.
+        for (name, star, alone, fwhm_bound, signal_bound) in
+            [("a", a, &alone_a, 0.05, 0.05), ("b", b, &alone_b, 0.15, 0.25)]
+        {
+            let (inpair, solo) = (find(&pair, star), find(alone, star));
+            let (w_pair, w_solo) = ((inpair.fwhm_x * inpair.fwhm_y).sqrt(), (solo.fwhm_x * solo.fwhm_y).sqrt());
+            println!("pair star {name}: fwhm {w_pair:.4} vs alone {w_solo:.4}; signal {:.5} vs {:.5}", inpair.signal, solo.signal);
+            assert!((w_pair / w_solo - 1.0).abs() <= fwhm_bound, "star {name}: fwhm {w_pair} vs alone {w_solo}");
+            assert!(
+                (inpair.signal / solo.signal - 1.0).abs() <= signal_bound,
+                "star {name}: signal {} vs alone {}",
+                inpair.signal,
+                solo.signal
+            );
+        }
+        let (m, f) = (ch.fwhm_px.expect("measured"), free.channel.fwhm_px.expect("measured"));
+        println!("master fwhm {m:.4} vs pair-free {f:.4}");
+        assert!((m / f - 1.0).abs() <= 0.01, "master fwhm {m} vs pair-free {f}");
     }
 
     /// A cropped master (`measure_rect`): the group's positions are matched in the crop at its own origin, and only
@@ -4123,12 +4163,32 @@ mod tests {
             out.stats.master_psf_snr[0].to_bits(),
             expect.psf_snr.to_bits()
         );
-        let whole = measure_plane(&out.data, 400, 300, &MeasureOptions::for_test(9_000), None);
+        let whole = master_channel(&out.data, 400, 300);
         assert_ne!(
             out.stats.master_noise[0].to_bits(),
             whole.noise.to_bits(),
             "the fixture discriminates the rectangle from the whole plane"
         );
+    }
+
+    /// One plane measured as the master is (`PixelNoise::Mixed`, the master's options): the figure the master's
+    /// statistics are held to, and the discriminators' too.
+    fn master_channel(data: &[f32], w: usize, h: usize) -> ChannelMeasurement {
+        measure_planes_diagnosed(
+            1,
+            w,
+            h,
+            &MeasureOptions::for_test(9_000),
+            None,
+            crate::star_measure::PixelNoise::Mixed,
+            None,
+            None,
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data)),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement
+        .channel
     }
 
     /// `stats_on_covered` and a coverage map over one source file placed at
@@ -4216,22 +4276,10 @@ mod tests {
         );
         assert_eq!(out.measure_rect, Some(deep), "k = ceil(5 / 2) = 3");
         let sub = crate::stacking::crop::crop_plane(&out.data, 400, deep);
-        let expect = measure_plane(
-            &sub,
-            deep.width,
-            deep.height,
-            &MeasureOptions::for_test(9_000),
-            None,
-        );
+        let expect = master_channel(&sub, deep.width, deep.height);
         assert_eq!(out.stats.master_noise[0].to_bits(), expect.noise.to_bits());
         let sub_wide = crate::stacking::crop::crop_plane(&out.data, 400, wide);
-        let on_wide = measure_plane(
-            &sub_wide,
-            wide.width,
-            wide.height,
-            &MeasureOptions::for_test(9_000),
-            None,
-        );
+        let on_wide = master_channel(&sub_wide, wide.width, wide.height);
         assert_ne!(
             out.stats.master_noise[0].to_bits(),
             on_wide.noise.to_bits(),
@@ -4681,6 +4729,25 @@ mod tests {
             assert_eq!(paired_common_snr(&gain_set(), rect, m, s, 0, 7).unwrap_err(), PairFault::NotMeasured);
         }
         assert!(paired_common_snr(&gain_set(), rect, &base, &base, 0, 7).is_ok());
+    }
+
+    /// Controller ruling 2, end to end: a best sub whose crop is not measured (its stars clipped flat just above the sky,
+    /// so no star votes) stores a gain of 0.0 and warns "not measured" (the `WARN` names the reason; nothing about a
+    /// c stand-in is logged for a pair that is not read).
+    #[test]
+    fn a_best_sub_that_is_not_measured_stores_a_zero_gain_and_warns() {
+        let spec = GainSpec { best_ceiling: Some(0.085), ..GainSpec::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let frames = gain_frames(dir.path(), &spec);
+        let set = vec![Some(gain_set())];
+        let (out, log) = gain_run(&frames, Some(&set));
+        assert_eq!(out.stats.snr_gain, vec![0.0], "{log}");
+        let line = log
+            .lines()
+            .find(|l| l.contains("snr_gain not measured"))
+            .unwrap_or_else(|| panic!("no line: {log}"));
+        assert!(line.contains("WARN") && line.contains("reason=\"not measured\""), "{line}");
+        assert!(!log.contains("c_stand_in"), "{log}");
     }
 
     /// Controller ruling 3: a master's figures are explicit. A document stored with numbers still reads, and a figure
