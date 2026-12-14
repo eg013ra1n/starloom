@@ -1759,6 +1759,70 @@ fn register_recovers_the_injected_shifts() {
 
 /// A reference outside the frames is measured on the fly with the stack's Measure options (a feature, README): it
 /// registers with no star list of its own in the working folder, and none is written there for it.
+/// Task 13x (Task 12 review, finding 1): an outside reference that shares a stack frame's file stem is still the OUTSIDE
+/// file. `register` decides on the frame's identity (`ref_idx`), never on a list existing at the stem: the stars come
+/// from measuring the outside file, the stack frame's own list is read for that frame alone and is left as it was.
+#[test]
+fn an_outside_reference_with_a_stack_frames_stem_is_measured_not_read_from_the_frames_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
+    // The same stem as frame 0, another folder, the field one pixel away from the unshifted one.
+    let outside = field_frame(&tmp.path().join("elsewhere").join("c_Light_0000.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &[]);
+    assert_ne!(outside, frames[0]);
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let list_of_frame_0 = std::fs::read(athf_path(&work, &frames[0], 0)).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside.clone()), &c, false).unwrap();
+
+    assert_eq!(report.transforms.reference, outside);
+    let (cx, cy) = (384.0, 256.0);
+    for (k, row) in report.transforms.frames.iter().enumerate() {
+        assert!(row.ok, "{:?}", row.error);
+        let (x, y) = row.map.as_ref().unwrap().forward_exact(cx, cy);
+        // Against frame 0's own list every frame would land on frame 0's field and frame 0 on the identity.
+        let (dx, dy) = (SHIFTS[k].0 - 1.0, SHIFTS[k].1 - 1.0);
+        assert!((x - (cx - dx)).abs() < 0.05 && (y - (cy - dy)).abs() < 0.05, "frame {k}: ({x}, {y})");
+    }
+    let row0 = report.transforms.frames[0].map.as_ref().unwrap().forward_exact(cx, cy);
+    assert!(row0 != (cx, cy), "frame 0 got the identity: it was registered onto its own list");
+    assert_eq!(std::fs::read(athf_path(&work, &frames[0], 0)).unwrap(), list_of_frame_0, "the outside file wrote nothing into the frames' folder");
+}
+
+/// Task 13x (Task 12 review, nit): a pinned reference that Measure left out is told Measure's own reason, never "run
+/// measure first": measure ran. A frame with no measurement at all is refused by the pin itself with that reason; a frame
+/// measure measured but left out, whose list is gone, is told so by the missing list's error.
+#[test]
+fn a_pinned_reference_that_measure_left_out_is_told_measures_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+
+    // No measurement: the pin names the frame and Measure's reason.
+    let mut refused = measured.clone();
+    refused.frames[3].measurement = None;
+    refused.frames[3].weight = None;
+    refused.frames[3].included = false;
+    refused.frames[3].reason = Some("measure failed: boom".to_string());
+    let err = format!("{:#}", register(&env.ctx(&work), &frames, &refused, &ReferenceChoice::File(frames[3].clone()), &c, false).unwrap_err());
+    assert!(err.contains("the named reference frame") && err.contains("c_Light_0003.fits is excluded: measure failed: boom"), "{err}");
+    assert!(!err.contains("run measure first"), "{err}");
+
+    // Measured but left out, and its list is not there: the error carries the reason.
+    let mut left_out = measured.clone();
+    left_out.frames[3].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
+    let mut selective = c.clone();
+    selective.selection.min_stars = Some(10);
+    std::fs::remove_file(athf_path(&work, &frames[3], 0)).unwrap();
+    let err = format!("{:#}", register(&env.ctx(&work), &frames, &left_out, &ReferenceChoice::File(frames[3].clone()), &selective, false).unwrap_err());
+    assert!(err.contains("c_Light_0003.fits") && err.contains("measure left the frame out (2 stars below 10)"), "{err}");
+    assert!(!err.contains("run measure first"), "{err}");
+}
+
 #[test]
 fn register_accepts_a_reference_outside_the_frames() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2010,6 +2074,48 @@ fn doctor_fits(work: &Path, frame: &Path) {
         f.x += 0.5;
     }
     starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
+}
+
+/// Task 13x (review r1 finding 3): the reweigh passes "any member of the group is not whole" to the anchor's candidates.
+/// Frame 0 is the anchor (the sharpest, with the most stars); its stored list carries the block bit on its 100 brightest
+/// fits alone. With every member whole the candidates are all its voters; with frame 3 not whole (its measurement says so)
+/// they are the block's 100, so the set cannot grow past them.
+#[test]
+fn a_bound_member_gives_the_common_set_the_anchors_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"));
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    // Frame 0 is the anchor: the most unsaturated stars, the sharpest.
+    let mut group = measured.clone();
+    for (k, f) in group.frames.iter_mut().enumerate() {
+        let ch = &mut f.measurement.as_mut().unwrap().channels[0];
+        if k == 0 {
+            ch.stars_unsaturated = 1.0e6;
+        } else {
+            ch.fwhm_px = ch.fwhm_px.map(|w| w + 5.0);
+        }
+    }
+    // The anchor's list: the block bit on the 100 brightest fits only (a list is stored brightest first).
+    let path = athf_path(&work, &frames[0], 0);
+    let mut artifact = read_fits(&path).unwrap();
+    assert!(artifact.fits.len() > 120, "{} fits", artifact.fits.len());
+    for f in artifact.fits.iter_mut().skip(100) {
+        f.flags = starloom::star_measure::StarFlags(f.flags.0 & !starloom::star_measure::StarFlags::BLOCK.0);
+    }
+    starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
+
+    let whole_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
+    let unbound = whole_group.common_stars[0].as_ref().unwrap().len();
+    assert!(unbound > 100, "every member whole: the anchor's voters are the candidates, the set holds {unbound}");
+
+    group.frames[3].measurement.as_mut().unwrap().channels[0].whole = false;
+    let bound_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
+    let bound = bound_group.common_stars[0].as_ref().unwrap().len();
+    assert!((20..=100).contains(&bound), "one member not whole: the anchor's block is the candidates, the set holds {bound}");
 }
 
 #[test]

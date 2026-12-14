@@ -412,9 +412,12 @@ fn select_with(
                 }
             }
             if let Some(min) = cfg.min_stars {
-                let s = m.min_stars();
-                if s < min {
-                    return Some(format!("{s} stars below {min}"));
+                // The comparison reads the weighted count unrounded (F3 #15); only the count shown is rounded, and a
+                // count that rounds up to the minimum is shown with its decimal so the reason does not read as met.
+                let s = m.min_stars_weighted();
+                if s < min as f64 {
+                    let shown = m.min_stars();
+                    return Some(if shown >= min { format!("{s:.1} stars below {min}") } else { format!("{shown} stars below {min}") });
                 }
             }
             None
@@ -875,7 +878,7 @@ mod tests {
         half.channels[0].eccentricity = None;
         assert!(!psf_measured(&half.channels[0]), "one figure alone is not a measured frame");
         assert!(!m.is_measured(), "the frame's measured state is its FWHM");
-        assert!(half.is_measured(), "a measured frame may lack the eccentricity (too few shape voters)");
+        assert!(half.is_measured(), "the measured state is the FWHM alone");
         assert!(meas(&[1.0, 1.0, 1.0], 3.0, 0.1, 100, 5.0).is_measured());
         assert!(!FrameMeasurement { channels: Vec::new(), ..meas(&[1.0], 3.0, 0.1, 100, 5.0) }.is_measured());
     }
@@ -926,16 +929,21 @@ mod tests {
         assert_eq!(r[1].as_deref(), Some("not measured"));
     }
 
-    /// Task 13: the star-count minimum reads the weighted count (a Horvitz-Thompson sum under the star limit), rounded.
+    /// Task 13 / 13x (F3 #15): the star-count minimum reads the weighted count (a Horvitz-Thompson sum under the star
+    /// limit) as it is; only the count a reason shows is rounded.
     #[test]
-    fn min_stars_reads_the_weighted_count() {
+    fn min_stars_reads_the_unrounded_weighted_count() {
         let mut m = meas(&[1.0, 1.0], 3.0, 0.1, 100, 5.0);
         m.channels[0].stars_fitted = 1500.6;
         m.channels[1].stars_fitted = 1700.2;
         assert_eq!(m.min_stars(), 1501);
-        let cfg = SelectionConfig { min_stars: Some(1501), ..Default::default() };
+        assert_eq!(m.min_stars_weighted().to_bits(), 1500.6f64.to_bits());
         let inputs = [input(&m)];
         let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false]);
+        // 1500.6 is below 1501, though it rounds to it.
+        let cfg = SelectionConfig { min_stars: Some(1501), ..Default::default() };
+        assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0].as_deref(), Some("1500.6 stars below 1501"));
+        let cfg = SelectionConfig { min_stars: Some(1500), ..Default::default() };
         assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0], None);
         let cfg = SelectionConfig { min_stars: Some(1502), ..Default::default() };
         assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0].as_deref(), Some("1501 stars below 1502"));

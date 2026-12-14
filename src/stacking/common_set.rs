@@ -247,8 +247,10 @@ pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate>
 }
 
 /// For each candidate, the member's fit if there is exactly one within the match radius in group coordinates (two
-/// within the radius leave the candidate unmatched in this member) and it is a `flux_fit`: a voter by the stored flags
-/// (of any weight: a rest fit of a bound member measures the star as well), with a finite positive `signal` and `area`.
+/// within the radius leave the candidate unmatched in this member) and it is a `flux_fit` of weight 1 by the stored
+/// flags: every voter of a whole list, the voters carrying [`crate::star_measure::StarFlags::BLOCK`] when the member's list is not whole (a rest
+/// fit of a bound member has weight R / visited and is not matched; spec 5.2 and 5.4, S3's proxy matched weight-1 voters
+/// alone), with a finite positive `signal` and `area`.
 /// The radius is `max(POINT_SOURCE_MATCH_PX, POINT_SOURCE_MATCH_PER_FIELD_FWHM x max(F_anchor, F_member))`. Every member fit
 /// with a position counts for the uniqueness, clipped or extended ones too.
 pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option<Usable>> {
@@ -279,7 +281,7 @@ pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option
             continue;
         }
         let fit = &member.fits[at[hits[0].0]];
-        if flux_fit(fit) {
+        if flux_fit(fit) && (member.whole || fit.flags.block()) {
             let signal = fit.signal / adu;
             *slot = Some(Usable {
                 signal: signal * c,
@@ -297,8 +299,7 @@ pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option
 /// than [`COMMON_MIN_STARS`] such stars leave no common flux ([`CommonOutcome::TooFewStars`]). Member f's flux is the paired
 /// ratio to the anchor over the set stars f has (`r_f` for `signal`, `q_f` for the mean flux), times the anchor's sums over
 /// the whole set (the scale the master's PSF SNR is read on), so a frame that lost a third of its stars to cloud still
-/// weighs by its transparency, not by the stars it lost. A member with no paired star, or whose paired anchor sums are not
-/// positive, reads 0 with no star paired. The anchor's own entry is the anchor's sums, exactly.
+/// weighs by its transparency, not by the stars it lost. A member with no paired star reads 0 with no star paired. The anchor's own entry is the anchor's sums, exactly.
 ///
 /// A table that does not fit (`usable` rows not as long as `cands`, or `anchor` past the table) is a wiring bug of the
 /// caller: an `error!`, a `debug_assert!`, and [`CommonOutcome::MalformedTable`] in a release build.
@@ -354,7 +355,7 @@ pub fn common_flux(
                     paired += 1;
                 }
             }
-            if paired == 0 || !(sig_a > 0.0 && mean_a > 0.0) {
+            if paired == 0 {
                 return CommonFlux {
                     tflux: 0.0,
                     tmean_flux: 0.0,
@@ -429,6 +430,115 @@ mod tests {
         // The warning share's denominator is the candidates read, so the block's count when the group binds.
         assert!(!set_is_small_against_candidates(2, xs(&whole, true).len()));
         assert!(set_is_small_against_candidates(2, xs(&whole, false).len()));
+    }
+
+    /// Task 13x (review r1 finding 1; spec 5.2 / 5.4): the set reads weight-1 voters only. A member that is not whole holds
+    /// its block at weight 1; its rest fits (a voter without `BLOCK`, weight R / visited) are not matched.
+    /// Ten members, the anchor with 30 isolated candidates; star 30 (index 29) is a rest fit in members 1 and 2: it is
+    /// present in 8 of 10 (0.8 < 0.9) and leaves the set, which holds 29 stars.
+    #[test]
+    fn a_rest_fit_of_a_bound_member_is_not_a_weight_one_voter() {
+        let world = sky(30, 21);
+        let rest = StarFlags::VOTER;
+        let mut fits: Vec<Vec<StarFit>> = (0..10).map(|_| fits_of(&world, &Shot::new(1.0, 3.0))).collect();
+        for k in [1, 2] {
+            fits[k][29].flags = rest;
+        }
+        let map = identity();
+        let frames: Vec<MemberFrame<'_>> = fits
+            .iter()
+            .enumerate()
+            .map(|(k, f)| MemberFrame { whole: !(k == 1 || k == 2), ..plane(f, &map, 3.0) })
+            .collect();
+        let cands = candidates(&frames[0], true);
+        assert_eq!(cands.len(), 30);
+        let usable: Vec<_> = frames.iter().map(|m| match_member(&cands, m)).collect();
+        assert!(usable[1][29].is_none() && usable[2][29].is_none(), "a rest fit is not matched");
+        assert!(usable[3][29].is_some());
+        let out = common_flux(&cands, &usable, 0);
+        let (positions, per) = measured(&out);
+        assert_eq!(positions.len(), 29, "star 30 is present in 8 of 10 members: out of the set");
+        assert_eq!(per[0].paired, 29);
+        assert_eq!(per[1].paired, 29);
+        // The anchor's sums are those of the 29-star set.
+        let expect: f64 = cands[..29].iter().map(|c| c.signal).sum();
+        assert_eq!(per[0].tflux.to_bits(), expect.to_bits());
+    }
+
+    /// Task 13x (review r1 finding 1): a rest fit in ONE member leaves the set as it is (9 of 10 = 0.9) but that member
+    /// does not pair the star: its `paired` is one short and its ratio reads the other 29 stars.
+    #[test]
+    fn a_rest_fit_in_one_member_is_not_paired_there() {
+        let world = sky(30, 22);
+        let mut fits: Vec<Vec<StarFit>> = (0..10).map(|_| fits_of(&world, &Shot::new(1.0, 3.0))).collect();
+        fits[1][29].flags = StarFlags::VOTER;
+        // A whole member's voter without the block bit is still a weight-1 voter and is matched.
+        fits[2][28].flags = StarFlags::VOTER;
+        let map = identity();
+        let frames: Vec<MemberFrame<'_>> = fits
+            .iter()
+            .enumerate()
+            .map(|(k, f)| MemberFrame { whole: k != 1, ..plane(f, &map, 3.0) })
+            .collect();
+        let cands = candidates(&frames[0], true);
+        let usable: Vec<_> = frames.iter().map(|m| match_member(&cands, m)).collect();
+        let out = common_flux(&cands, &usable, 0);
+        let (positions, per) = measured(&out);
+        assert_eq!(positions.len(), 30);
+        assert_eq!(per[1].paired, 29);
+        assert_eq!(per[2].paired, 30, "a whole list's voter is a weight-1 voter whatever its block bit");
+        assert_eq!(per[3].paired, 30);
+    }
+
+    /// Task 13x (review r1 finding 4): whole lists of unextended voter fits give d2's common flux bit for bit. d2's
+    /// arithmetic: the set is the stars usable in 90 % of the members, a member's flux is its paired ratio to the anchor
+    /// times the anchor's whole-set sums.
+    #[test]
+    fn whole_lists_of_voters_read_what_d2_read_bit_for_bit() {
+        let world = sky(120, 23);
+        let t = [1.0, 0.9, 0.8, 1.1, 0.95, 0.7, 1.0, 0.85, 1.05, 0.9];
+        let mut members: Vec<_> = t
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| {
+                let shot = Shot { clip: 30.0, seed: 70 + k as u64, ..Shot::new(t, 2.5 + 0.1 * k as f64) };
+                (fits_of(&world, &shot), shot.fwhm, 1.0)
+            })
+            .collect();
+        // Two stars the anchor has are unusable in two members (8 of 10: out); one in one member (9 of 10: in).
+        members[3].0[10].flags = StarFlags::SATURATED;
+        members[6].0[10].flags = StarFlags::SATURATED;
+        members[4].0[11].flags = StarFlags::SATURATED;
+        let (cands, _usable, out) = run(&members, 0);
+        let (positions, per) = measured(&out);
+        // d2, written out from its definition over the fits themselves (no match step: member fit j is star j).
+        let is_v = |k: usize, j: usize| members[k].0[j].flags == V;
+        let anchor_stars: Vec<usize> = (0..world.len()).filter(|&j| is_v(0, j)).collect();
+        assert_eq!(cands.len(), anchor_stars.len());
+        let set: Vec<usize> = anchor_stars
+            .iter()
+            .copied()
+            .filter(|&j| (0..10).filter(|&k| is_v(k, j)).count() as f64 / 10.0 >= 0.9)
+            .collect();
+        assert_eq!(positions.len(), set.len());
+        let sig = |k: usize, j: usize| members[k].0[j].signal / ADU;
+        let mean = |k: usize, j: usize| members[k].0[j].signal / ADU / members[k].0[j].area;
+        let a_sig: f64 = set.iter().map(|&j| sig(0, j)).sum();
+        let a_mean: f64 = set.iter().map(|&j| mean(0, j)).sum();
+        assert_eq!(per[0].tflux.to_bits(), a_sig.to_bits());
+        assert_eq!(per[0].tmean_flux.to_bits(), a_mean.to_bits());
+        for k in 1..10 {
+            let (mut s, mut sa, mut m, mut ma) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for &j in set.iter().filter(|&&j| is_v(k, j)) {
+                s += sig(k, j);
+                sa += sig(0, j);
+                m += mean(k, j);
+                ma += mean(0, j);
+            }
+            assert_eq!(per[k].tflux.to_bits(), (s / sa * a_sig).to_bits(), "member {k}");
+            assert_eq!(per[k].tmean_flux.to_bits(), (m / ma * a_mean).to_bits(), "member {k}");
+        }
+        assert!(set.len() < cands.len(), "the scenario drops a star");
     }
 
     const W: f64 = 2000.0;
@@ -533,8 +643,7 @@ mod tests {
             sky_ring: f64::NAN,
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
-            // A fixture without an opinion on S: the aperture sum is the model's signal (c = 1), so the weight reads what
-            // it read before D2b. The S tests move it on its own.
+            // A fixture without an opinion on the aperture sum: it is the model's signal (c = 1).
             ap_sum: signal_native * ADU,
             snr: f64::NAN,
             hfr: f64::NAN,
@@ -1100,8 +1209,7 @@ mod tests {
     /// the refused fit's neighbours, so a kept fit within 6 F of one is no candidate in either list, and one at 6.1 F is in
     /// both. It does not hold that every refused fit has a kept partner, so none is a candidate in d2d: the Blend's partner
     /// is another seed, and on runB 0124 62 / 38 / 21 refused fits WERE candidates at fdafa818 (D3 removes them by design,
-    /// PD-10). The fixture gives each refused fit a kept partner 4 F away, so here it is no candidate in d2d either. On
-    /// one, two, three and four planes.
+    /// PD-10). The fixture gives each refused fit a kept partner 4 F away, so here it is no candidate in d2d either.
     #[test]
     fn candidates_of_a_d3_list_are_those_of_the_list_with_the_refused_fits_put_back() {
         let f = 3.0;

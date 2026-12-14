@@ -163,20 +163,20 @@ pub struct ChannelMeasurement {
     pub aperture_correction_group: Option<f64>,
     /// This plane's total star flux over the group's frame-common star set, in normalized units.
     ///
-    /// Plan D D1w (PD-3): this member's flux over the (group, plane)'s frame-common star set - the paired ratio to the
-    /// group's anchor (of the fits' aperture sums, Plan D D2b / PD-26) times the anchor's sums over the whole set (model
-    /// flux times the plane's `c`; [`crate::stacking::common_set::CommonFlux`]), native units. `psf_signal_weight` /
-    /// `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5, so these three fields tell
-    /// where the weight came from. `Some` only on a plane that was reweighed; `None` (and never serialized) at
-    /// Measure time, in the `metrics` artifact, on a plane that fell back (PD-6), and for the weight modes outside the
-    /// PSF family. In memory and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload stays
+    /// Plan D D1w (PD-3), one set per frame (spec 5.4): this member's flux over its group's frame-common star set - the
+    /// paired ratio to the group's anchor (of the fits' `signal`) times the anchor's sums over the whole set (`signal` with
+    /// the group's `c` stand-in; [`crate::stacking::common_set::CommonFlux`]), native units. The same value on every plane
+    /// of the frame. `psf_signal_weight` / `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5,
+    /// so these three fields tell where the weight came from. `Some` only on a frame that was reweighed; `None` (and never
+    /// serialized) at Measure time, in the `metrics` artifact, on a frame that fell back (PD-6), and for the weight modes
+    /// outside the PSF family. In memory and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload stays
     /// byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_tflux: Option<f64>,
     /// The mean-flux twin of [`Self::common_tflux`] (`common_tmean_flux`, PD-3); `Some` exactly when it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_tmean_flux: Option<f64>,
-    /// How many stars the (group, plane)'s frame-common set holds: the same number for every member of the plane,
+    /// How many stars the group's frame-common set holds: the same number for every member and every plane,
     /// `Some` exactly when [`Self::common_tflux`] is. How many of them THIS member has is the debug line
     /// `"frame reweighed"`'s `paired_stars`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,7 +439,7 @@ impl FrameMeasurement {
     }
     /// Whether the frame is measured: it has planes and its star list gave a FWHM on every one (equal on every channel
     /// of one list). A frame under [`sm::MIN_VOTERS`] voters is not; its figures are absent, never 0. A measured frame
-    /// may still lack the eccentricity (too few shape voters).
+    /// has its eccentricity too: ten voters always give a shape voter.
     pub fn is_measured(&self) -> bool {
         !self.channels.is_empty() && self.channels.iter().all(|c| c.fwhm_px.is_some())
     }
@@ -455,13 +455,18 @@ impl FrameMeasurement {
     pub fn mean_psf_signal_weight(&self) -> f64 {
         self.mean_of(|c| c.psf_signal_weight)
     }
-    /// The lowest per-plane fitted-star count, a Horvitz-Thompson sum rounded to a count (0 for a frame with no planes).
-    pub fn min_stars(&self) -> usize {
+    /// The lowest per-plane fitted-star count as it is, a Horvitz-Thompson sum (0 for a frame with no planes). Every
+    /// comparison reads this value; only a count that is shown is rounded ([`Self::min_stars`]).
+    pub fn min_stars_weighted(&self) -> f64 {
         self.channels
             .iter()
             .map(|c| c.stars_fitted)
             .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))))
-            .map_or(0, |v| v.round() as usize)
+            .unwrap_or(0.0)
+    }
+    /// [`Self::min_stars_weighted`] rounded to a count, for display and for the rankings that read whole counts.
+    pub fn min_stars(&self) -> usize {
+        self.min_stars_weighted().round() as usize
     }
 }
 

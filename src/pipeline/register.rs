@@ -137,12 +137,20 @@ fn pick_auto(finished: &MeasureReport) -> Result<usize> {
 
 /// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
 /// every plane). A missing or unreadable list is an error, logged here and returned: registration runs no detection
-/// of its own, so a frame without its list cannot be registered (spec 5.3).
-fn frame_list(fits_root: &Path, file: &Path) -> Result<FitsArtifact> {
+/// of its own, so a frame without its list cannot be registered (spec 5.3). `left_out` is Measure's own reason when it
+/// left the frame out of the stack: the error says so instead of "run measure first", which would be false (measure ran).
+fn frame_list(fits_root: &Path, file: &Path, left_out: Option<&str>) -> Result<FitsArtifact> {
     let path = athf_in(fits_root, frame_stem(file), 0);
     read_fits(&path).map_err(|e| {
         tracing::error!(path = %path.display(), frame = %file.display(), error = %e, "register: the frame's star list cannot be read");
-        anyhow!("no readable star list for {} at {} ({e}); run measure first", file.display(), path.display())
+        match left_out {
+            Some(why) => anyhow!(
+                "no star list for {} at {} ({e}): measure left the frame out ({why}); name another reference",
+                file.display(),
+                path.display()
+            ),
+            None => anyhow!("no readable star list for {} at {} ({e}); run measure first", file.display(), path.display()),
+        }
     })
 }
 
@@ -381,6 +389,12 @@ fn run(
             (files[idx].clone(), false, Some(idx))
         }
     };
+    // Why Measure left a pinned reference out, before the pin keeps it: a missing list is then told with that reason.
+    let left_out: Option<String> = ref_idx
+        .filter(|_| pinned)
+        .map(|i| &finished.frames[i])
+        .filter(|f| !f.included)
+        .map(|f| f.reason.clone().unwrap_or_else(|| "excluded".to_string()));
     // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
     keep_named_reference(ctx, &mut finished, ref_idx.filter(|_| pinned).map(|i| files[i].as_path()))?;
     // Every frame's stars come from its stored star list (spec 5.3), the reference's too when it is a frame of the stack.
@@ -390,13 +404,15 @@ fn run(
     let fits_root = finished.fits_root(ctx.work_dir);
     let (ref_fits, ref_whole) = match ref_idx {
         Some(_) => {
-            let list = frame_list(&fits_root, &ref_file)?;
+            let list = frame_list(&fits_root, &ref_file, left_out.as_deref())?;
             (list.fits, list.whole)
         }
         None => measure_outside_the_stack(ctx, cfg, &ref_file)?,
     };
-    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_fits, ref_whole)
-        .map_err(|e| anyhow!("reference stars failed for {}: {e}", ref_file.display()))?;
+    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_fits, ref_whole).map_err(|e| {
+        tracing::warn!(path = %ref_file.display(), error = %e, "register: the reference's header could not be read");
+        anyhow!("reference stars failed for {}: {e}", ref_file.display())
+    })?;
     let (ref_w, ref_h) = (ref_stars.width, ref_stars.height);
     let ref_facts: Option<FrameFacts> = match ref_idx {
         Some(i) => sources.get(&files[i]).cloned(),
@@ -574,7 +590,7 @@ fn register_one(
             // The gate and the order of Athenaeum's `registration_gate_and_hint`, with no plate-solve hint.
             let gate = scale_gate_for(frame_scale, ref_scale);
             let policy = if ratio_wants_seed(scale_ratio_for(frame_scale, ref_scale)) { SeedPolicy::WcsFirst } else { SeedPolicy::QuadFirst };
-            let list = frame_list(fits_root, &frame.file).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
+            let list = frame_list(fits_root, &frame.file, None).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
             let detected = detect_frame_stars(&frame.file, &cfg.registration, &list.fits, list.whole)
                 .map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
             if ctx.check_cancelled().is_err() {

@@ -3389,8 +3389,8 @@ mod tests {
             measured_lines(&log_plain),
             measured_lines(&log_extra)
         );
-        // Not all 30 pair (a fit the noise flags extended in one image is not usable in it), and the extra star
-        // moves which one does: that, and the noise estimate, are the 0.4 % above.
+        // Not all 30 pair (a fit that is no voter in one image, or that is not isolated or matched uniquely in it, is
+        // not usable there), and the extra star moves which one does: that, and the noise estimate, are the 0.4 % above.
         for log in [&log_plain, &log_extra] {
             assert!((25..=30).contains(&paired_of(log)), "{log}");
         }

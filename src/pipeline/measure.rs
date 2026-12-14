@@ -376,7 +376,8 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
 }
 
 /// Writes one measured frame's `.p0.athf` star list (and its star CSV per plane when asked) into `dir`. A write that fails
-/// degrades, as Athenaeum's does: a consumer falls back to detection, and the failure is a warning here, never silent.
+/// is a warning here, never silent, and the frame has no list: a consumer that needs it (registration, weights, LN)
+/// refuses the frame with the missing list named; nothing falls back to a detection of its own.
 fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
@@ -387,7 +388,7 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
             match write_fits(&target, whole, plane_fits) {
                 Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
                 Err(e) => {
-                    tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; consumers will fall back");
+                    tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; the frame has no star list");
                     warnings.push(format!("{}: the star fits of the frame could not be written ({e})", stem));
                 }
             }

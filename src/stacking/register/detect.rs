@@ -12,42 +12,22 @@ pub const SATURATION: f32 = 0.95;
 /// One registration star: a point source of the frame's star list (a fit's centre, flux and widths).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Star {
-    /// Centroid column in pixels: the detector's weighted mean of pixel column indices, so 0-based with integers at
-    /// pixel centres, the crate's convention.
+    /// Centroid column in pixels: the fit's centre, so 0-based with integers at pixel centres, the crate's convention.
     pub x: f64,
     /// Centroid row in pixels: the weighted mean of pixel row indices, in the same convention as `x`.
     pub y: f64,
-    /// Star flux in the plane's native normalized units (the detector's flux divided back by `ADU_SCALE`);
+    /// Star flux in the plane's native normalized units (the fit's `signal` divided back by `ADU_SCALE`);
     /// the brightest-first sort key.
     pub flux: f64,
-    /// Fitted centroid σ per axis (px) when the detector's refinement
-    /// succeeded; `None` keeps the pass-1 centroid unweighted.
+    /// Fitted centroid σ per axis (px) when the fit gave one; `None` leaves the centroid unweighted.
     pub sigma: Option<(f64, f64)>,
 }
 
-/// This detector's own saturation / eccentricity / SNR cuts (the filter
-/// chain of the old detector), applied instead to an already
-/// completed PSF fit (Tier C Task 2, spec §2.2.3) — originally shared by
-/// Task 2 (LN maps Measure's fits through the registration instead of
-/// re-detecting on the warped frame) and the still-pending Task 3
-/// (Register reuses Measure's fits for mono frames). Measure's own
-/// acceptance (`psf_signal::accept`: centroid tolerance, residual cap,
-/// region containment) does not reject a saturated or elongated star the
-/// way this module always has, so a caller that wants to treat a
-/// `StarFit` list as if it had come through this detector needs this rule
-/// applied explicitly.
-///
-/// **Fix round 2, ruling C-12**: Task 2's own LN path no longer calls this
-/// — the diagnostics round (ruling C-11) found a Moffat fit's `signal` is
-/// not warp-invariant (a fit on the native frame and a fit of the same
-/// star on the warped frame integrate measurably different flux, worse
-/// for undersampled stars), so LN now uses Measure's fits as SEED
-/// POSITIONS ONLY and re-fits on the warped plane
-/// (`stacking::ln::scale::relative_scale_from_seeds`), guarding against a
-/// saturated WARPED pixel directly instead of re-checking the (irrelevant,
-/// now-discarded) native flux this function was built to validate. Kept,
-/// with its own tests intact, for Task 3's still-pending reuse — a mono
-/// Register fit genuinely wants this exact rule.
+/// Registration's saturation / eccentricity / SNR cuts, applied to a frame's stored PSF fit (spec 5.3): registration runs
+/// no detection of its own, so these cuts are what keeps a clipped, elongated or noisy fit out of the alignment. Measure's
+/// own acceptance (`psf_signal::accept`: centroid tolerance, residual cap, region containment) does not reject a
+/// saturated or elongated star, so the rule is applied here explicitly. LN reads the list's fits as seed positions only
+/// and re-fits on the warped plane (ruling C-12: a Moffat fit's `signal` is not warp-invariant); it does not call this.
 ///
 /// `fit`'s `background`/`amplitude` are assumed `measure::ADU_SCALE`-scaled
 /// — [`measure::measure_plane_with_seeds`] fits at exactly that scale
@@ -55,14 +35,9 @@ pub struct Star {
 /// read back from a `fits` artifact needs no further conversion for this
 /// check alone.
 ///
-/// [`StarFit`] carries no raw detector SNR (there was no detection here —
-/// the fit already exists), so this uses `1 / residual` as a proxy:
-/// [`StarFit::residual`] is `sqrt(cost/n) / amplitude`, the fit's own RMS
-/// residual as a fraction of its amplitude, so its reciprocal reads as an
-/// amplitude-to-noise ratio in the same spirit as a detector SNR — not
-/// numerically identical to `astroimage`'s own per-star SNR, but it cuts
-/// the same population: a fit whose noise is a large fraction of its own
-/// signal.
+/// [`StarFit`] carries no raw detection SNR (nothing is detected here), so this uses `1 / residual` as a proxy:
+/// [`StarFit::residual`] is `sqrt(cost/n) / amplitude`, the fit's own RMS residual as a fraction of its amplitude, so
+/// its reciprocal reads as an amplitude-to-noise ratio. It cuts a fit whose noise is a large fraction of its own signal.
 pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool {
     let saturation = (SATURATION * ADU_SCALE) as f64;
     if fit.background + fit.amplitude >= saturation {

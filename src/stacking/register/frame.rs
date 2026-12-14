@@ -39,9 +39,9 @@ impl From<&DetectedStars> for ReferenceStars {
     }
 }
 
-/// One frame's star detections off its own pixels (perf tier 1 Task 9,
-/// `register_frame`'s split half). Detection depends only on the frame's
-/// own plane(s) and `cfg.registration` — never on a reference — so this
+/// One frame's registration stars, read from its stored star list (perf tier 1 Task 9,
+/// `register_frame`'s split half). Nothing is detected: the stars depend only on the frame's
+/// own list and `cfg.registration` — never on a reference — so this
 /// value is reusable verbatim for as many registration attempts as a
 /// caller likes; `crate::stacking::run`'s two-pass dry pass caches one
 /// of these per frame instead of re-reading and re-detecting the same

@@ -296,7 +296,7 @@ pub(crate) fn weigh(
     Ok(report)
 }
 
-/// `reweigh_group` for the one group: the anchor, each plane's common set, the PSF family's weights over it and the
+/// `reweigh_group` for the one group: the anchor, the frame's one common set, the PSF family's weights over it and the
 /// deferred floor. The frames of `finished` are updated in place and the sets land in `report`.
 #[allow(clippy::too_many_arguments)]
 fn reweigh(
@@ -418,9 +418,9 @@ fn reweigh(
         return Ok(());
     }
 
-    // Phase 3: the weights over the members, and the floor that Measure deferred. A group whose every plane fell back
-    // keeps the weights Measure gave it, on its one scale (PD-6); the floor runs on them. Otherwise the members' weights
-    // are recomputed, planes at their new or their Measure-time inputs, and normalized over the members.
+    // Phase 3: the weights over the members, and the floor that Measure deferred. A group whose set fell back keeps the
+    // weights Measure gave it, on its one scale (PD-6); the floor runs on them. Otherwise the members' weights are
+    // recomputed from the frame's one set and normalized over the members.
     let recomputed: Option<Vec<FrameWeight>> = any_measured.then(|| {
         let inputs: Vec<WeightInput> = members
             .iter()
