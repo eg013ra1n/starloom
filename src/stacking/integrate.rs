@@ -39,7 +39,7 @@ use crate::stacking::measure::{
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
 use crate::stacking::rej::{process_large_scale, RejBitmap, RejBitmapSet, RejForcedSource};
-use crate::stacking::weights::{best_by_weight, FrameWeight};
+use crate::stacking::weights::{best_by_weight, star_count_ranks, FrameWeight};
 
 /// The integration settings of a stacking run: how samples are combined and rejected, the weight floor and the range
 /// limits.
@@ -1633,6 +1633,14 @@ pub fn large_scale_passes(integration: &IntegrationConfig, has_rej: bool) -> usi
     }
 }
 
+/// The group's best sub (spec §4.4): the included frame with the highest normalized mean weight, ties broken by the
+/// star count read unrounded (spec 5.2, [`star_count_ranks`]), so two frames that both show the same rounded count are
+/// still told apart. `None` when no frame is included.
+fn best_sub_idx(frames: &[StackFrame], weights: &[FrameWeight], included: &[bool]) -> Option<usize> {
+    let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.min_stars_weighted()));
+    best_by_weight(weights, included, &star_counts)
+}
+
 /// Filters every included frame's first-pass bitmap to its large-scale
 /// structures, writes each as its `.rejl` sibling and reads the set back as
 /// the engine's forced-rejection source (M4c Task 3).
@@ -1829,8 +1837,7 @@ pub fn integrate_group(
     // the frames this group actually kept.
     let weight_snapshot: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone()).collect();
     let included_mask: Vec<bool> = (0..frames.len()).map(|i| included.contains(&i)).collect();
-    let star_counts: Vec<usize> = frames.iter().map(|f| f.measurement.min_stars()).collect();
-    let best_idx = best_by_weight(&weight_snapshot, &included_mask, &star_counts)
+    let best_idx = best_sub_idx(frames, &weight_snapshot, &included_mask)
         .expect("included has at least 3 frames");
 
     let plane_pixels = input.width * input.height;
@@ -2442,6 +2449,37 @@ mod tests {
             m: [[1.0, 0.0, -dx], [0.0, 1.0, -dy], [0.0, 0.0, 1.0]],
         };
         PixelMap::linear(fwd).unwrap()
+    }
+
+    /// Spec 5.2: the best sub's tie-break reads the unrounded star count. Two frames of equal weight whose counts
+    /// (100.2, 100.4) both show 100: the later one has more stars and wins; `best_by_weight` keeps the last of equals,
+    /// so the frame with the lower count sits last in the second ordering and the answer must still be the 100.4 frame.
+    #[test]
+    fn the_best_sub_reads_the_unrounded_star_count() {
+        fn frame(id: i64, stars: f64) -> StackFrame {
+            let mut measurement = dummy_measurement(1);
+            measurement.channels[0].stars_fitted = stars;
+            StackFrame {
+                path: PathBuf::from(format!("f{id}.fits")),
+                map: identity_map(),
+                measurement,
+                weight: weight(1.0, 1),
+                exposure_s: 60.0,
+                date_obs: None,
+                frame_id: id,
+                registered_path: None,
+            }
+        }
+        for (counts, expected) in [([100.4, 100.2, 50.0], 0), ([100.2, 100.4, 50.0], 1)] {
+            let frames: Vec<StackFrame> = counts.iter().enumerate().map(|(i, &c)| frame(i as i64, c)).collect();
+            assert_eq!(
+                frames.iter().map(|f| f.measurement.min_stars()).collect::<Vec<_>>()[..2],
+                [100, 100],
+                "premise: both counts round to 100"
+            );
+            let w: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone()).collect();
+            assert_eq!(best_sub_idx(&frames, &w, &[true, true, true]), Some(expected), "counts {counts:?}");
+        }
     }
 
     fn weight(w: f64, channels: usize) -> FrameWeight {

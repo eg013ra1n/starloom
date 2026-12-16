@@ -16,6 +16,10 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
 
 ### Changed
 
+- **Rankings compare the unrounded weighted star count.** The best sub of a group, the automatic reference and the
+  normalization anchor break ties by the weighted (Horvitz-Thompson) star count as it is, not rounded to a whole
+  number; only a count that is shown is rounded. New public `stacking::weights::star_count_ranks` turns the counts into
+  the ranks the rankings read.
 - **One star list per frame.** `measure` fits each star once and keeps that list; every figure of the frame is read from
   it: the FWHM, eccentricity and SNR, the PSF-signal weight, the common star set, the seeds of local normalization and
   the stars registration matches. Before, a frame was measured twice (a first pass to pick a group Moffat beta, a second

@@ -450,6 +450,20 @@ pub fn defers_weight_gate(mode: WeightMode) -> bool {
     matches!(mode, WeightMode::PsfSignalWeight | WeightMode::PsfSnr)
 }
 
+/// The kernel's rankings ([`best_by_weight`], [`sky_penalized_order`], `pick_ln_anchor`) compare whole star counts, and a
+/// frame's count is a weighted sum (spec 5.2: a Horvitz-Thompson sum, a real number). This turns the unrounded counts
+/// (`FrameMeasurement::min_stars_weighted`) into dense ranks (equal counts share a rank, a higher count has a higher
+/// rank), so every comparison and tie-break the kernel makes on the ranks is the comparison of the unrounded values; no
+/// count is rounded before it is compared. A count that is shown is rounded where it is shown
+/// (`FrameMeasurement::min_stars`).
+pub fn star_count_ranks(counts: impl IntoIterator<Item = f64>) -> Vec<usize> {
+    let counts: Vec<f64> = counts.into_iter().collect();
+    let mut sorted = counts.clone();
+    sorted.sort_by(f64::total_cmp);
+    sorted.dedup_by(|a, b| a.total_cmp(b).is_eq());
+    counts.iter().map(|c| sorted.partition_point(|s| s.total_cmp(c).is_lt())).collect()
+}
+
 /// The included frame with the highest normalized mean weight, ties broken
 /// by star count (spec §4.4 — the caller restricts this to one group).
 pub fn best_by_weight(
@@ -691,6 +705,14 @@ mod tests {
             exposure_s: Some(120.0),
             keyword_value: None,
         }
+    }
+
+    /// Spec 5.2 (Horvitz-Thompson sums): the ranks keep the order of the unrounded counts; equal counts share a rank.
+    #[test]
+    fn star_count_ranks_keep_the_order_of_the_unrounded_counts() {
+        assert_eq!(star_count_ranks([100.4, 100.2, 100.4, 7.0]), vec![2, 1, 2, 0]);
+        assert_eq!(star_count_ranks(std::iter::empty()), Vec::<usize>::new());
+        assert_eq!(star_count_ranks([3.0, 3.0]), vec![0, 0], "equal counts tie");
     }
 
     #[test]

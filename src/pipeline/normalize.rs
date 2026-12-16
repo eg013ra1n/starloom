@@ -66,7 +66,7 @@ use crate::stacking::ln::{
 };
 use crate::stacking::psf_signal::StarFit;
 use crate::stacking::run_helpers::{pick_ln_anchor, AnchorPick};
-use crate::stacking::weights::{reference_coverage, sky_penalized_order, FrameWeight, MIN_REFERENCE_COVERAGE};
+use crate::stacking::weights::{reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
 
 /// The stage's folder under the working folder.
 pub const NORMALIZE_DIR: &str = "ln";
@@ -92,6 +92,7 @@ pub fn athln_path(work_dir: &Path, frame: &Path) -> PathBuf {
 /// too).
 pub(crate) struct Ranking {
     weights: Vec<FrameWeight>,
+    /// Dense ranks of the unrounded weighted star counts ([`star_count_ranks`], spec 5.2).
     star_counts: Vec<usize>,
     sky: Vec<f64>,
     coverage: Vec<f64>,
@@ -101,7 +102,7 @@ impl Ranking {
     pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize) -> Ranking {
         Ranking {
             weights: members.iter().map(|m| m.weight.clone()).collect(),
-            star_counts: members.iter().map(|m| m.measurement.min_stars()).collect(),
+            star_counts: star_count_ranks(members.iter().map(|m| m.measurement.min_stars_weighted())),
             sky: members.iter().map(|m| m.measurement.mean_median()).collect(),
             coverage: members
                 .iter()
@@ -710,6 +711,38 @@ mod tests {
         for (k, what) in cases.iter().enumerate() {
             assert_eq!(fallback_warning(false, what), on[k], "on {k}");
             assert_eq!(fallback_warning(true, what), rejection_only[k], "rejection only {k}");
+        }
+    }
+
+    /// Spec 5.2: the anchor's tie-break reads the unrounded star count. Equal weight, sky and coverage; counts 100.2 and
+    /// 100.4 both show 100, so a ranking on the rounded count ties and keeps the later frame whichever way round they
+    /// sit; the unrounded 100.4 frame must win in both orders.
+    #[test]
+    fn the_anchor_reads_the_unrounded_star_count() {
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+        let frame = |id: i64, stars: f64| StackFrame {
+            path: PathBuf::from(format!("f{id}.fits")),
+            map: PixelMap::linear(Linear::identity()).unwrap(),
+            measurement: FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement { stars_fitted: stars, median: 0.1, ..Default::default() }],
+                duration_ms: 0,
+            },
+            weight: FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None },
+            exposure_s: 60.0,
+            date_obs: None,
+            frame_id: id,
+            registered_path: None,
+        };
+        for (counts, expected) in [([100.4, 100.2, 50.0], 0), ([100.2, 100.4, 50.0], 1)] {
+            let frames: Vec<StackFrame> = counts.iter().enumerate().map(|(i, &c)| frame(i as i64, c)).collect();
+            assert_eq!(frames[0].measurement.min_stars(), frames[1].measurement.min_stars(), "premise: both round alike");
+            let members: Vec<&StackFrame> = frames.iter().collect();
+            let r = Ranking::of(&members, 64, 48);
+            let (pick, _) = pick_ln_anchor(&r.weights, &r.star_counts, &r.sky, &r.coverage);
+            assert_eq!(pick.map(|p| p.idx), Some(expected), "counts {counts:?}");
         }
     }
 }

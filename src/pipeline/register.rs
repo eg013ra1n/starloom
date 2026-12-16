@@ -50,7 +50,7 @@ use crate::stacking::register::frame::{
 };
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
-use crate::stacking::weights::{best_by_weight, FrameWeight};
+use crate::stacking::weights::{best_by_weight, star_count_ranks, FrameWeight};
 
 /// The stage's folder under the working folder.
 pub const REGISTER_DIR: &str = "register";
@@ -126,11 +126,12 @@ fn in_reference_pick(f: &MeasureFrame) -> bool {
 
 /// The best-weighted frame a reference pick may see (`best_included_idx`): a frame whose weight never computed ranks
 /// last rather than dropping out.
-fn pick_auto(finished: &MeasureReport) -> Result<usize> {
+fn pick_auto(frames: &[MeasureFrame]) -> Result<usize> {
     let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
-    let weights: Vec<FrameWeight> = finished.frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
-    let included: Vec<bool> = finished.frames.iter().map(in_reference_pick).collect();
-    let star_counts: Vec<usize> = finished.frames.iter().map(|f| f.measurement.as_ref().map_or(0, |m| m.min_stars())).collect();
+    let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
+    let included: Vec<bool> = frames.iter().map(in_reference_pick).collect();
+    // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
+    let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
     best_by_weight(&weights, &included, &star_counts)
         .ok_or_else(|| anyhow!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE"))
 }
@@ -385,7 +386,7 @@ fn run(
             (idx.map_or_else(|| path.clone(), |i| files[i].clone()), true, idx)
         }
         ReferenceChoice::Auto => {
-            let idx = pick_auto(&finished)?;
+            let idx = pick_auto(&finished.frames)?;
             (files[idx].clone(), false, Some(idx))
         }
     };
@@ -626,6 +627,43 @@ fn remove_part(dir: &Path) {
     if let Err(e) = std::fs::remove_dir_all(dir) {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(path = %dir.display(), error = %e, "cannot remove a half-written stage folder");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+
+    fn row(id: usize, stars: f64) -> MeasureFrame {
+        MeasureFrame {
+            file: PathBuf::from(format!("f{id}.fits")),
+            measurement: Some(FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement { stars_fitted: stars, ..Default::default() }],
+                duration_ms: 0,
+            }),
+            weight: Some(FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None }),
+            included: true,
+            reason: None,
+            measure_floored: false,
+        }
+    }
+
+    /// Spec 5.2: the automatic reference's tie-break reads the unrounded star count. Equal weight, counts 100.2 and 100.4
+    /// both show 100 (a ranking on the rounded count ties and keeps the later frame); the 100.4 frame wins in both orders.
+    #[test]
+    fn the_automatic_reference_reads_the_unrounded_star_count() {
+        for (counts, expected) in [([100.4, 100.2, 50.0], 0), ([100.2, 100.4, 50.0], 1)] {
+            let frames: Vec<MeasureFrame> = counts.iter().enumerate().map(|(i, &c)| row(i, c)).collect();
+            assert_eq!(
+                frames[0].measurement.as_ref().unwrap().min_stars(),
+                frames[1].measurement.as_ref().unwrap().min_stars(),
+                "premise: both round alike"
+            );
+            assert_eq!(pick_auto(&frames).unwrap(), expected, "counts {counts:?}");
         }
     }
 }
