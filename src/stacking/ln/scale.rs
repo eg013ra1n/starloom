@@ -1852,7 +1852,35 @@ mod tests {
         )
         .expect("a clean uniformly-scaled field must match");
 
-        assert!((r.scale - 1.25).abs() < 0.01, "scale {}", r.scale);
+        // Issue #24: the PSF signal carries each plane's own aperture correction `c` (the median growth of about 30
+        // isolated stars here, standard error about 0.008), so `scale` is the matched model-flux ratio times
+        // c_ref / c_tgt. Both planes hold the same PSF and their `c` differ by sampling alone: over 24 target noise
+        // seeds c_tgt / c_ref is 1.000 with a spread of 0.006, which puts `scale` outside 1.25 +- 0.01 on 5 of them,
+        // while the matched model-flux ratio stays within 0.006 of 1.25 on all 24. This seed's c_tgt / c_ref was 1.008
+        // (scale 1.2411) until the growth curve stopped refusing a crowded star `NoFlux`; that star, measured as its
+        // neighbours are (0.008 px from its true centre, its model-flux ratio the sample's median), now enters both
+        // medians (1.010, scale 1.2383). The 0.01 bar is on what the test means, the matched flux ratio; `c` is held
+        // to its own sampling error.
+        let prepared = PreparedReferenceChannel::build(
+            &reference,
+            WIDTH,
+            HEIGHT,
+            &MeasureOptions::for_test(200),
+            None,
+        );
+        let c_ref = prepared.aperture_correction().expect("the reference measures its c");
+        let c_ref_se = prepared.outcome.aperture_se.expect("the reference's c has a standard error");
+        let c_tgt = r.target_aperture_correction.expect("the target measures its c");
+        let matched_ratio = r.scale * c_tgt / c_ref;
+        assert!(
+            (matched_ratio - 1.25).abs() < 0.01,
+            "matched flux ratio {matched_ratio} (scale {}, c_tgt {c_tgt}, c_ref {c_ref})",
+            r.scale
+        );
+        assert!(
+            (c_tgt / c_ref - 1.0).abs() < 3.0 * std::f64::consts::SQRT_2 * c_ref_se,
+            "c_tgt {c_tgt} c_ref {c_ref} (standard error {c_ref_se})"
+        );
         assert!(
             r.matches as f64 >= 0.9 * stars.len() as f64,
             "matched {} of {}",
