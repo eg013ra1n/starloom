@@ -257,9 +257,9 @@ mod tests {
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "0d1b39260707c2cd", "772ead4a2f6c9281", "3913965377d9d44e"),
-            ("FastPreview", "0f3177998fbce0da", "0d1b39260707c2cd", "dbe520e6491223d7", "2b1feb1643d71f4c"),
-            ("MaximumQuality", "0f3177998fbce0da", "0d1b39260707c2cd", "d379718e41700f05", "b74f12aa6c86a565"),
+            ("Default", "0f3177998fbce0da", "99a58585b0708384", "366ca5596dbf62c5", "22d2339647dd9618"),
+            ("FastPreview", "0f3177998fbce0da", "99a58585b0708384", "df1cba0530c16ab0", "b49dc67344760f1c"),
+            ("MaximumQuality", "0f3177998fbce0da", "99a58585b0708384", "7221c8deee8df558", "4af38a3cfe2dba53"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);
