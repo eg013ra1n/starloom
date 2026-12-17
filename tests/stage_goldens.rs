@@ -88,16 +88,16 @@ struct Computed {
 
 /// The recorded rows, upstream first. A row is recorded by hand (see the module doc).
 const GOLDENS: &[Golden] = &[
-    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion): the stages the one yardstick changed (measure, register, ln_model, integrate, snr_gain, pipeline) re-recorded at rustafits a41b70b (`MEASURE_VERSION` 9, branch feat/one-yardstick); the other rows hold from rustafits 1.9.0 (a8e6b79). The x86_64 rows of those five stages are re-recorded from one CI run (Athenaeum pipeline 548, below); the x86_64 rows of the other stages, the pipeline rows included, are still the 0.3.0 ones.
-    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x59dc8a4f83b5df70 },
-    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x9e7bb9b8e0bf1ed0 },
+    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion): the stages the one yardstick changed (measure, register, ln_model, integrate, snr_gain, pipeline) re-recorded at rustafits a41b70b (`MEASURE_VERSION` 9, branch feat/one-yardstick); re-recorded again at rustafits 17e1753 (`MEASURE_VERSION` 10, issue #24, the growth curve's sky): the measure, register and integrate checksums did not move, ln_model, snr_gain and pipeline did; the other rows hold from rustafits 1.9.0 (a8e6b79). The x86_64 rows of those stages are still the MEASURE_VERSION 9 ones and wait for one CI run (Athenaeum pipeline 548 recorded the 9 ones, below); the x86_64 rows of the other stages, the pipeline rows included, are still the 0.3.0 ones.
+    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10)], checksum: 0x59dc8a4f83b5df70 },
+    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10)], checksum: 0x9e7bb9b8e0bf1ed0 },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 2)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 6), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0x5481d4324684baf9 },
+    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 6), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10)], checksum: 0x883c4ae308fcf727 },
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
     Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 4)], checksum: 0xeb9895c1d88f9741 },
-    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 3), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9)], checksum: 0xa471f2dc6c12c870 },
+    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 3), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10)], checksum: 0x54ddb1bb8a53aa48 },
     Golden { stage: "drizzle", platform: "aarch64-macos", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
@@ -109,7 +109,7 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 9), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 6), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 4), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 3), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x57f79534a3ac7583 },
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 2), ("MEASURE_VERSION", 10), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 6), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 4), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 3), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xf3d9713da0327887 },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand; the rows of measure, register, ln_model, integrate and snr_gain are replaced just below.
     // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand. Stages: measure, register, ln_model, integrate, snr_gain.
