@@ -1860,7 +1860,7 @@ mod tests {
         // (scale 1.2411) until the growth curve stopped refusing a crowded star `NoFlux`; that star, measured as its
         // neighbours are (0.008 px from its true centre, its model-flux ratio the sample's median), now enters both
         // medians (1.010, scale 1.2383). The 0.01 bar is on what the test means, the matched flux ratio; `c` is held
-        // to its own sampling error.
+        // to the two planes' sampling errors combined.
         let prepared = PreparedReferenceChannel::build(
             &reference,
             WIDTH,
@@ -1871,6 +1871,11 @@ mod tests {
         let c_ref = prepared.aperture_correction().expect("the reference measures its c");
         let c_ref_se = prepared.outcome.aperture_se.expect("the reference's c has a standard error");
         let c_tgt = r.target_aperture_correction.expect("the target measures its c");
+        // the target's own standard error: its stars are 0.8 times as bright on the same noise, so it is not c_ref's
+        let c_tgt_se = PreparedReferenceChannel::build(&target, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None)
+            .outcome
+            .aperture_se
+            .expect("the target's c has a standard error");
         let matched_ratio = r.scale * c_tgt / c_ref;
         assert!(
             (matched_ratio - 1.25).abs() < 0.01,
@@ -1878,8 +1883,8 @@ mod tests {
             r.scale
         );
         assert!(
-            (c_tgt / c_ref - 1.0).abs() < 3.0 * std::f64::consts::SQRT_2 * c_ref_se,
-            "c_tgt {c_tgt} c_ref {c_ref} (standard error {c_ref_se})"
+            (c_tgt - c_ref).abs() < 3.0 * c_tgt_se.hypot(c_ref_se),
+            "c_tgt {c_tgt} (standard error {c_tgt_se}) c_ref {c_ref} (standard error {c_ref_se})"
         );
         assert!(
             r.matches as f64 >= 0.9 * stars.len() as f64,
