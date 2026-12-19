@@ -35,6 +35,8 @@ pub struct MeasurementConfig {
     /// frame's list carries at weight, the rest of the voters standing in by a weighted sample. A value outside
     /// [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`] is refused when a user gives it ([`check_star_limit`]: `--set`, the
     /// Settings field); a STORED document's value is clamped into the range with a warning ([`clamp_star_limit`]).
+    /// Under twice Register's `maxStars` the frame's brightest stars are measured up to that budget as well (Athenaeum #37),
+    /// so a frame can carry more measured stars than this limit.
     pub max_stars: usize,
     /// The coefficients of the user formula weight; read only by `WeightMode::Formula`.
     pub formula: FormulaWeights,
