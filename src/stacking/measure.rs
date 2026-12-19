@@ -81,7 +81,8 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// without a rustafits bump. Athenaeum's core folds it into the measurement, registration and normalization hashes
 /// only when it is not 1 (so no hash changes at 1). The golden test `stage_goldens` keys the measure, register,
 /// normalization and integrate rows on it. 2 = the one star list per frame (Horvitz-Thompson sums, `Option` figures).
-pub const MEASURE_STAGE_VERSION: u32 = 2;
+/// 3 = the flux sums (`tflux`, `tmean_flux` and their RCR) take no fit flagged `SATURATED` (Athenaeum #35).
+pub const MEASURE_STAGE_VERSION: u32 = 3;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change

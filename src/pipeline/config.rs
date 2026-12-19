@@ -254,13 +254,13 @@ mod tests {
     /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
     /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
     /// defaults to 6, Task 11b, fix round 11bx; the measurement, registration and normalization pins again with rustafits'
-    /// `MEASURE_VERSION` 11, issue #35).
+    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "c9661d52053d5e6b", "2ef1fa012d297a5f", "e8e298d16f73dfb4"),
-            ("FastPreview", "0f3177998fbce0da", "c9661d52053d5e6b", "c6ad1f98ec9a23ee", "50b845e236fa2928"),
-            ("MaximumQuality", "0f3177998fbce0da", "c9661d52053d5e6b", "f1ad6a04d771790c", "38e7e86c7dfb6f09"),
+            ("Default", "0f3177998fbce0da", "956c52ec91af8fb4", "de93a3a5508c52dd", "bc166535e8425908"),
+            ("FastPreview", "0f3177998fbce0da", "956c52ec91af8fb4", "baa75f238f686a04", "2f426889ca72039d"),
+            ("MaximumQuality", "0f3177998fbce0da", "956c52ec91af8fb4", "3da457f181c2a1da", "539cadd9a0f61a8d"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

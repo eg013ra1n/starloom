@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
-`MEASURE_VERSION` 11. Versions that move: `MEASURE_STAGE_VERSION` 2, `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`MEASURE_VERSION` 11. Versions that move: `MEASURE_STAGE_VERSION` 3 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
 `LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 2, `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
@@ -21,7 +21,7 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   `stars_unsaturated` count the list as before; `tflux`, `tmean_flux` and the RCR and winsorization over the mean
   fluxes (the PSF signal weight, `psf_snr` and the fallback reference pick) read the unflagged fits only. The common set
   reads voters, and a flagged fit is never one. Registration and local normalization read a flagged entry as they read
-  the list (their own cuts). No stage golden moved (no fixture holds a clipped star); the rows are keyed at 11.
+  the list (their own cuts). No stage golden checksum moved (no fixture holds a clipped star); the rows are keyed at `MEASURE_VERSION` 11 and `MEASURE_STAGE_VERSION` 3 (this change's version bump, 2 → 3).
 - **Rankings compare the unrounded weighted star count.** The best sub of a group, the automatic reference and the
   normalization anchor break ties by the weighted (Horvitz-Thompson) star count as it is, not rounded to a whole
   number; only a count that is shown is rounded. New public `stacking::weights::star_count_ranks` turns the counts into

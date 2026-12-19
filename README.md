@@ -174,7 +174,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 | `LN_GRID_VERSION` (`stacking/ln/grid.rs`, the `.athln` `VERSION`) | 1 | `stack` | the `.athln` sidecar header |
 | `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 4 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
 | `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 1 | base | nothing inside starloom; the caller marks its calibrated lights with it |
-| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 2 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
+| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 3 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
 | `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | signal: enters no hash |
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
 | `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
