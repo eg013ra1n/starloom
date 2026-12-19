@@ -1,12 +1,25 @@
-//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the saturation /
-//! eccentricity / SNR cuts and the brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
+//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the eccentricity / SNR
+//! cuts and the brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
+//!
+//! # Clipped stars (Athenaeum #37)
+//!
+//! Registration keeps the clipped stars. Rustafits' per-star clipped-star test (Athenaeum #35) flags a star whose pixels
+//! reach its own clip level as `SATURATED` and fits it without those pixels, so its centre does not lean on a flat top;
+//! other programs keep such stars for registration (Siril's documentation says that removing them "can break
+//! registration"; PixInsight's StarAlignment and ASTAP read them too). A list the star limit cut carries the `BLOCK` fits
+//! and, apart, the flagged ones: registration reads both. It applies no absolute amplitude cut of its own: the old one
+//! (a fitted `background + amplitude` of 0.95 of full scale) was not a test of clipping, because an undersampled,
+//! unclipped star's fitted peak passes the level (on the LDN 1217 set at limit 1000 it refused 273 of 506 block fits a
+//! frame, none of them flagged clipped), and the clipped ones are already told apart by their flag. The eccentricity
+//! and SNR cuts stay.
 
 use super::DetectionConfig;
 use crate::stacking::measure::ADU_SCALE;
 use crate::stacking::psf_signal::StarFit;
 
-/// Absolute saturation level in native `[0, 1]` units: a star whose
-/// `peak + background` reaches it has a flat top and no usable centroid.
+/// Absolute saturation level in native `[0, 1]` units: a pixel at or above it has a flat top and no usable value. Local
+/// normalization's guard on the warped plane reads it (`ln::scale::warped_pixel_is_saturated`); registration reads no
+/// absolute level since Athenaeum #37 (a fit's clipping is its `SATURATED` flag).
 pub const SATURATION: f32 = 0.95;
 
 /// One registration star: a point source of the frame's star list (a fit's centre, flux and widths).
@@ -23,26 +36,17 @@ pub struct Star {
     pub sigma: Option<(f64, f64)>,
 }
 
-/// Registration's saturation / eccentricity / SNR cuts, applied to a frame's stored PSF fit (spec 5.3): registration runs
-/// no detection of its own, so these cuts are what keeps a clipped, elongated or noisy fit out of the alignment. Measure's
-/// own acceptance (`psf_signal::accept`: centroid tolerance, residual cap, region containment) does not reject a
-/// saturated or elongated star, so the rule is applied here explicitly. LN reads the list's fits as seed positions only
-/// and re-fits on the warped plane (ruling C-12: a Moffat fit's `signal` is not warp-invariant); it does not call this.
-///
-/// `fit`'s `background`/`amplitude` are assumed `measure::ADU_SCALE`-scaled
-/// — [`measure::measure_plane_with_seeds`] fits at exactly that scale
-/// (the same convention `saturation` below already uses), so a `StarFit`
-/// read back from a `fits` artifact needs no further conversion for this
-/// check alone.
+/// Registration's eccentricity / SNR cuts, applied to a frame's stored PSF fit (spec 5.3): registration runs no detection of
+/// its own, so these cuts are what keeps an elongated or noisy fit out of the alignment. Measure's own acceptance
+/// (`psf_signal::accept`: centroid tolerance, residual cap, region containment) does not reject an elongated star, so the
+/// rule is applied here explicitly. There is no amplitude cut: a clipped star is the `SATURATED` flag's, and registration
+/// keeps it (the module doc; Athenaeum #37). LN reads the list's fits as seed positions only and re-fits on the warped
+/// plane (ruling C-12: a Moffat fit's `signal` is not warp-invariant); it does not call this.
 ///
 /// [`StarFit`] carries no raw detection SNR (nothing is detected here), so this uses `1 / residual` as a proxy:
 /// [`StarFit::residual`] is `sqrt(cost/n) / amplitude`, the fit's own RMS residual as a fraction of its amplitude, so
 /// its reciprocal reads as an amplitude-to-noise ratio. It cuts a fit whose noise is a large fraction of its own signal.
 pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool {
-    let saturation = (SATURATION * ADU_SCALE) as f64;
-    if fit.background + fit.amplitude >= saturation {
-        return false;
-    }
     if fit.eccentricity() > cfg.max_eccentricity as f64 {
         return false;
     }
@@ -64,15 +68,20 @@ pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool
 /// weighted pairing (`pair_projected`) to use identically either way.
 const FWHM_TO_SIGMA: f64 = 2.354_820_045_030_949_3;
 
-/// Turn the frame's star list into its registration stars (spec 5.3): the weight-1 fits chosen by the stored flags
-/// and never by testing a weight (F2 #8), `passes_register_cuts` applied per fit, sorted brightest-first and
-/// truncated to `max_stars`.
+/// Turn the frame's star list into its registration stars (spec 5.3): the fits chosen by the stored flags and never by
+/// testing a weight (F2 #8), `passes_register_cuts` applied per fit, sorted brightest-first and truncated to
+/// `max_stars`.
 ///
-/// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every accepted fit. A
-/// list that binds (is not whole) carries the block, the fits with the `BLOCK` bit: the fits visited until the
-/// brightest voters are counted, the same stars in every frame of a group. A rest fit is a per-frame sample and
-/// would match poorly across frames, so it is left out. A mono frame's list and an OSC frame's alike: an OSC list's
-/// positions are native mosaic pixels, which are the debayered image's own.
+/// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every fit of it. A list that
+/// binds (is not whole) carries the block, the fits with the `BLOCK` bit: the fits visited until the brightest voters
+/// are counted (at least `max(⌈N / 2⌉, block_min)`, `block_min` being registration's own budget, so the block holds the
+/// budget whatever the star limit), the same stars in every frame of a group. A rest fit is a per-frame sample and
+/// would match poorly across frames, so it is left out. The fits flagged `SATURATED` (the per-star clipped-star test of
+/// Athenaeum #35: a star whose pixels reach its own clip level, fitted without them) are read too, beside the block: they
+/// are the same stars in every frame of a group (the test reads the detection's data only), clipped stars are
+/// what other programs register on, and a field with few unclipped stars would otherwise have none to register by. A
+/// mono frame's list and an OSC frame's alike: an OSC list's positions are native mosaic pixels, which are the
+/// debayered image's own.
 ///
 /// [`Star::flux`] is `fit.signal / ADU_SCALE` (ruling C-18, item 2): a [`StarFit`]'s fields are ADU-scaled
 /// (`measure` fits at exactly that scale), where a [`Star`] is in the native `[0, 1]`-ish domain, so a caller that
@@ -88,7 +97,7 @@ pub fn stars_from_fits(
 ) -> Vec<Star> {
     let mut stars: Vec<Star> = fits
         .iter()
-        .filter(|fit| whole || fit.flags.block())
+        .filter(|fit| whole || fit.flags.block() || fit.flags.saturated())
         .filter(|fit| passes_register_cuts(fit, cfg))
         .map(|fit| {
             let (sx, sy) = (fit.fwhm_x / FWHM_TO_SIGMA, fit.fwhm_y / FWHM_TO_SIGMA);
@@ -151,18 +160,23 @@ mod tests {
         ));
     }
 
+    /// Athenaeum #37: there is no absolute amplitude cut. A fit whose fitted `background + amplitude` is above 0.95 of full
+    /// scale and which is not flagged clipped (an undersampled, unclipped star) is kept; before, it was refused.
     #[test]
-    fn passes_register_cuts_drops_a_saturated_fit() {
-        let saturated = StarFit {
-            // background + amplitude just over `SATURATION * ADU_SCALE`.
+    fn passes_register_cuts_keeps_an_unflagged_fit_whose_fitted_peak_is_over_the_old_level() {
+        let high = StarFit {
             background: 1000.0,
             amplitude: (SATURATION * ADU_SCALE) as f64,
             ..good_fit()
         };
-        assert!(!passes_register_cuts(
-            &saturated,
-            &DetectionConfig::default()
-        ));
+        assert!(high.background + high.amplitude >= (SATURATION * ADU_SCALE) as f64);
+        assert!(!high.flags.saturated());
+        assert!(passes_register_cuts(&high, &DetectionConfig::default()));
+        // and the stars of a list: read, whole or binding (a block fit)
+        let block = StarFit { flags: StarFlags::VOTER | StarFlags::BLOCK, ..high };
+        for (fits, whole) in [(vec![high], true), (vec![block], false)] {
+            assert_eq!(stars_from_fits(&fits, whole, &DetectionConfig::default(), 10).len(), 1);
+        }
     }
 
     #[test]
@@ -215,9 +229,8 @@ mod tests {
 
     #[test]
     fn stars_from_fits_drops_what_passes_register_cuts_would_drop() {
-        let saturated = StarFit {
-            background: 1000.0,
-            amplitude: (SATURATION * ADU_SCALE) as f64,
+        let noisy = StarFit {
+            residual: 0.5,
             ..good_fit()
         };
         let elongated = StarFit {
@@ -226,7 +239,7 @@ mod tests {
             ..good_fit()
         };
         let stars = stars_from_fits(
-            &[good_fit(), saturated, elongated],
+            &[good_fit(), noisy, elongated],
             true,
             &DetectionConfig::default(),
             10,
@@ -294,6 +307,35 @@ mod tests {
         let stars = stars_from_fits(&[block_light, rest_one], false, &DetectionConfig::default(), 100);
         assert_eq!(stars.len(), 1);
         assert_eq!(stars[0].x, 10.0);
+    }
+
+    /// Athenaeum #37: a binding list's fits flagged `SATURATED` (a clipped star, fitted without its pixels above its level)
+    /// are read beside the block, whether or not they carry `BLOCK`; a rest fit (neither bit) is not.
+    #[test]
+    fn a_binding_list_gives_registration_its_clipped_fits_beside_the_block() {
+        let clipped = StarFit { flags: StarFlags::SATURATED, ..listed(20.0, false) };
+        let rest = listed(40.0, false);
+        let fits = [listed(10.0, true), clipped, listed(30.0, true), rest];
+        let stars = stars_from_fits(&fits, false, &DetectionConfig::default(), 100);
+        let mut xs: Vec<f64> = stars.iter().map(|s| s.x).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, vec![10.0, 20.0, 30.0], "the block and the clipped fit, not the rest fit");
+        // a clipped fit alone: the list's block is empty and registration still has the star
+        assert_eq!(stars_from_fits(&[clipped], false, &DetectionConfig::default(), 100).len(), 1);
+    }
+
+    /// The eccentricity cut still applies to a clipped fit: an elongated flagged fit is cut.
+    #[test]
+    fn an_elongated_clipped_fit_is_cut() {
+        let cfg = DetectionConfig::default();
+        let elongated = StarFit { fwhm_x: 10.0, fwhm_y: 1.0, flags: StarFlags::SATURATED, ..good_fit() };
+        assert!(elongated.eccentricity() > cfg.max_eccentricity as f64);
+        assert!(!passes_register_cuts(&elongated, &cfg));
+        assert!(stars_from_fits(&[elongated], false, &cfg, 100).is_empty());
+        assert!(stars_from_fits(&[elongated], true, &cfg, 100).is_empty());
+        // and so does a noisy one
+        let noisy = StarFit { residual: 0.5, flags: StarFlags::SATURATED, ..good_fit() };
+        assert!(stars_from_fits(&[noisy], false, &cfg, 100).is_empty());
     }
 
     /// The eccentricity cut reads the fit's raw `StarFit::eccentricity()` against `max_eccentricity`; the Rice-debiased

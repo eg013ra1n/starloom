@@ -452,7 +452,7 @@ fn build(
     let channels = stack_frames[anchor].measurement.channels.len();
     let interpolation: Interpolation = cfg.registration.interpolation;
     let clamping = cfg.registration.clamping_threshold;
-    let measure_opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure_opts = cfg.measure_options();
     let input = GroupInput {
         frames: stack_frames,
         reference: anchor,

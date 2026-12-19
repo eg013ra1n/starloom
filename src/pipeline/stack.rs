@@ -450,7 +450,7 @@ fn run(
     let on_band = |_band: usize, _bands: usize, _done: u64, _total: u64| {};
     let on_combine = |_rows: usize, _rows_total: usize, _done: u64, _total: u64| {};
     let progress = GroupProgress { on_plane: &on_plane, engine: EngineProgress { on_band: &on_band, on_combine: &on_combine } };
-    let measure_opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure_opts = cfg.measure_options();
     let output: GroupOutput = {
         let _span = tracing::debug_span!("integrate_group").entered();
         integrate_group(&input, &measure_opts, &ctx.pool, ctx.cancel, &progress, io_policy(ctx).with_local_prefetch())

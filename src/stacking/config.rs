@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::calibration_library::options::CalibratedLightOptions;
-use crate::integration::stats::{RejectionNormalization, ScaleEstimator};
+use crate::integration::stats::RejectionNormalization;
 use crate::resample::Interpolation;
 use crate::stacking::fits_artifact::FITS_ARTIFACT_VERSION;
 use crate::stacking::integrate::{IntegrationConfig, NormalizationConfig, RejectionChoice};
@@ -167,22 +167,6 @@ impl Default for MeasurementConfig {
             formula: FormulaWeights::default(),
             keyword: "SSWEIGHT".to_string(),
             detection_threshold: crate::stacking::measure::DEFAULT_DETECTION_THRESHOLD,
-        }
-    }
-}
-
-impl MeasurementConfig {
-    /// [`MeasureOptions`] for `measure_frame`/`measure_plane`, built from this config's fields: the star limit and the
-    /// detection threshold reach the measurement as they are. `scale_estimator` comes from the caller (the orchestrator
-    /// keeps it equal to `NormalizationConfig::scale_estimator`, spec §9.2 — the two are stored separately because
-    /// normalization's estimator also drives stage 5, which never measures a frame). `min_snr` is not a
-    /// `StackingConfig` field, so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
-    pub fn measure_options(&self, scale_estimator: ScaleEstimator) -> MeasureOptions {
-        MeasureOptions {
-            max_stars: self.max_stars,
-            scale_estimator,
-            min_snr: MIN_SNR_SHAPE,
-            detection_threshold: self.detection_threshold,
         }
     }
 }
@@ -371,6 +355,26 @@ impl Default for AlgorithmConfig {
     }
 }
 
+impl AlgorithmConfig {
+    /// [`MeasureOptions`] for `measure_frame`/`measure_plane`, the one constructor from a config: the star limit and the
+    /// detection threshold reach the measurement as they are, the scale estimator is `normalization.scaleEstimator` (the
+    /// two are stored separately because normalization's estimator also drives stage 5, which never measures a frame),
+    /// and the star limit's block floor is `registration.maxStars`: registration reads the block of a list the limit
+    /// cut, and a limit under twice its budget would starve it (Athenaeum #37; production's `resolve_fit_stars` clamped
+    /// the fit count up to the same budget, FM-3). Every measurement of a stacking run takes these options: the frames,
+    /// the masters, the SNR gain's crops and LN's integrated reference plane. `min_snr` is not a `StackingConfig` field,
+    /// so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
+    pub fn measure_options(&self) -> MeasureOptions {
+        MeasureOptions {
+            max_stars: self.measurement.max_stars,
+            block_min: self.registration.max_stars,
+            scale_estimator: self.normalization.scale_estimator,
+            min_snr: MIN_SNR_SHAPE,
+            detection_threshold: self.measurement.detection_threshold,
+        }
+    }
+}
+
 /// Resolves a [`StackingPreset`] to its algorithm sections.
 ///
 /// `MaximumQuality` (M3 Task 5, spec §9.2): turns on everything the spec text always described: `distortion`,
@@ -442,7 +446,7 @@ pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
 
 /// Stage 3 (measurement) config subtree: the measurement settings, the
 /// scale estimator normalization keeps in lockstep with it (see
-/// [`MeasurementConfig::measure_options`]), and
+/// [`AlgorithmConfig::measure_options`]), and
 /// [`crate::star_measure::MEASURE_VERSION`] — the config alone
 /// cannot express "the fitter itself now accepts different stars", which is
 /// what M4a Task 2 did to every stored measurement (ruling R-M4a-15).
@@ -501,11 +505,27 @@ pub fn measurement_subtree_with_measure_version(
     measurement.weight_mode = defaults.weight_mode;
     measurement.formula = defaults.formula;
     measurement.keyword = defaults.keyword;
-    serde_json::json!({
+    let mut subtree = serde_json::json!({
         "measurement": measurement,
         "normalization": { "scaleEstimator": cfg.normalization.scale_estimator },
         "measureVersion": measure_version,
-    })
+    });
+    fold_registration_block(&mut subtree, cfg);
+    subtree
+}
+
+/// Folds the block's floor into a subtree that reads a list the star limit cut: `registrationBlock` is
+/// `registration.maxStars` B, only when B is above ⌈N / 2⌉ for the limit N (`measurement.maxStars`), where the floor
+/// makes rule D's block B voters instead of ⌈N / 2⌉ (Athenaeum #37). Under it the list is what the limit alone gives, the
+/// key is absent, and every hash keeps the bytes it had (the shipped N 9000 and B 2000). A config the floor changes
+/// is keyed on another hash, so a measurement made without the floor is never read as one made with it.
+// doc(hidden): public only for Athenaeum core's pinned hash tests; it is not API.
+#[doc(hidden)]
+pub fn fold_registration_block(subtree: &mut serde_json::Value, cfg: &AlgorithmConfig) {
+    let budget = cfg.registration.max_stars;
+    if budget > cfg.measurement.max_stars.div_ceil(2) {
+        subtree["registrationBlock"] = serde_json::json!(budget);
+    }
 }
 
 /// Stage 5 (registration) config subtree, plus
@@ -593,14 +613,17 @@ pub fn normalization_subtree_with_measure_version(
     cfg: &AlgorithmConfig,
     measure_version: u32,
 ) -> serde_json::Value {
-    serde_json::json!({
+    // LN measures its integrated reference plane with the stack's options, the block's floor among them
+    let mut subtree = serde_json::json!({
         "normalization": canonical_normalization(cfg),
         "measurement": {
             "maxStars": cfg.measurement.max_stars,
         },
         "measureVersion": measure_version,
         "lnModelVersion": crate::stacking::ln::LN_MODEL_VERSION,
-    })
+    });
+    fold_registration_block(&mut subtree, cfg);
+    subtree
 }
 
 /// The normalization block as the LN hashes see it (L-19): `scale`,
@@ -808,6 +831,7 @@ pub fn clamp_tps_smoothing(value: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::test_support::capture_logs;
+    use crate::integration::stats::ScaleEstimator;
 
     /// Task 14: `normalization.local.psfModel` (the one fit has no model choice) is accepted on decode and dropped,
     /// whatever its shape; the config reads as if it had never been there and does not write it back.
@@ -981,7 +1005,9 @@ mod tests {
         assert_ne!(a, b);
         let mut c = a.clone();
         c["measurement"]["maxStars"] = serde_json::json!(1000);
-        assert_eq!(c, b, "the limit is the only difference");
+        // at 1000 the registration budget (2000) is above half the limit: the block's floor key rides the hash (#37)
+        c["registrationBlock"] = serde_json::json!(2000);
+        assert_eq!(c, b, "the limit and the floor it makes bind are the only differences");
         assert_eq!(a["measureStageVersion"], serde_json::json!(MEASURE_STAGE_VERSION));
         assert_eq!(a["fitsArtifactVersion"], serde_json::json!(4));
         // The weighting is not folded: it never re-measures.
@@ -1081,8 +1107,44 @@ mod tests {
         assert_eq!(MeasurementConfig::default().max_stars, 9_000);
         let absent: MeasurementConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(absent.max_stars, 9_000);
-        let opts = MeasurementConfig::default().measure_options(ScaleEstimator::Bwmv);
-        assert_eq!(opts.max_stars, 9_000);
+        let opts = AlgorithmConfig::default().measure_options();
+        assert_eq!((opts.max_stars, opts.scale_estimator), (9_000, ScaleEstimator::Bwmv));
+        // the block's floor is registration's budget
+        assert_eq!(opts.block_min, 2_000);
+    }
+
+    /// Athenaeum #37: the block's floor is on the hash only where it changes the list. At the shipped N 9000 and B 2000
+    /// the key is absent (every hash keeps its bytes); at N 1000 it is B; the measurement and the normalization hashes
+    /// move with B only while B is above ⌈N / 2⌉.
+    #[test]
+    fn the_registration_block_floor_is_on_the_measure_and_normalization_hashes_only_where_it_binds() {
+        let key = "registrationBlock";
+        let at = |n: usize, b: usize| {
+            let mut c = AlgorithmConfig::default();
+            c.measurement.max_stars = n;
+            c.registration.max_stars = b;
+            c
+        };
+        for subtree in [measurement_subtree, normalization_subtree] {
+            // the default: N 9000, B 2000, no key
+            assert!(subtree(&AlgorithmConfig::default()).get(key).is_none());
+            // N 1000, B 2000: the floor binds (B > 500)
+            let bound = at(1_000, 2_000);
+            assert_eq!(subtree(&bound)[key], serde_json::json!(2_000));
+            // B moves the hash while it binds ...
+            assert_ne!(subtree(&bound), subtree(&at(1_000, 3_000)));
+            // ... and not once it does not: B 400 and B 500 are both under or at ceil(1000 / 2)
+            assert!(subtree(&at(1_000, 500)).get(key).is_none());
+            assert!(subtree(&at(1_000, 400)).get(key).is_none());
+            // N odd: ceil(1001 / 2) = 501
+            assert!(subtree(&at(1_001, 501)).get(key).is_none());
+            assert_eq!(subtree(&at(1_001, 502))[key], serde_json::json!(502));
+            // at a default N, B up to 4500 binds nothing
+            assert!(subtree(&at(9_000, 4_500)).get(key).is_none());
+            assert_eq!(subtree(&at(9_000, 4_501))[key], serde_json::json!(4_501));
+        }
+        // the registration hash reads B itself (it is a field of `registration`) and gets no key
+        assert!(registration_subtree(&at(1_000, 2_000)).get(key).is_none());
     }
 
     /// One yardstick: the default detection threshold is rustafits' own (6), and the config's value is what the
@@ -1091,9 +1153,9 @@ mod tests {
     fn the_detection_threshold_defaults_to_the_one_yardsticks_and_reaches_the_options() {
         assert_eq!(MeasurementConfig::default().detection_threshold, crate::star_measure::DEFAULT_THRESHOLD);
         assert_eq!(MeasurementConfig::default().detection_threshold, 6.0);
-        let mut m = MeasurementConfig::default();
-        m.detection_threshold = 4.5;
-        assert_eq!(m.measure_options(ScaleEstimator::Bwmv).detection_threshold, 4.5);
+        let mut c = AlgorithmConfig::default();
+        c.measurement.detection_threshold = 4.5;
+        assert_eq!(c.measure_options().detection_threshold, 4.5);
     }
 
     #[test]

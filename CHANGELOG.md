@@ -10,12 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
-`MEASURE_VERSION` 11. Versions that move: `MEASURE_STAGE_VERSION` 3 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
-`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 2, `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
+`MEASURE_VERSION` 11 and its `MeasureOptions::block_min`. Versions that move: `MEASURE_STAGE_VERSION` 3 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
 ### Changed
 
+- **The star limit never hands registration fewer stars than its budget** (issue #37). `stacking::measure::MeasureOptions`
+  gains `block_min` (`#[serde(default)]`, 0 when a payload lacks it): the least voters rule D's block holds, which
+  registration reads. The one constructor from a config is now `AlgorithmConfig::measure_options()` (it replaces
+  `MeasurementConfig::measure_options(scale_estimator)`): it reads `registration.maxStars` as `block_min` and the scale
+  estimator from `normalization`, and every measurement of a run takes it (frames, masters, the SNR gain's crops, LN's
+  reference plane). The block is the brightest `max(⌈N / 2⌉, block_min)` voters; the rest keeps its own count. The
+  measurement and normalization stage hashes fold `registrationBlock` (the budget) only when it is above ⌈N / 2⌉, so
+  every hash at the shipped N 9000 and B 2000 keeps its bytes; no `MEASURE_STAGE_VERSION` bump.
+- **Registration keeps the clipped stars** (issue #37). `register::detect::stars_from_fits` reads, besides the block of a
+  list the limit cut, the fits flagged `SATURATED` (a whole list gives every fit as before), and
+  `passes_register_cuts` no longer cuts a fit whose fitted `background + amplitude` reaches 0.95 of full scale (that was
+  no test of clipping: on a real set at limit 1000 it refused 273 of 506 block fits a frame, none flagged clipped); the
+  eccentricity and SNR cuts stay. `ALIGN_VERSION` 3. The aarch64-macos golden rows of register, warp and pipeline are
+  re-keyed (no checksum moved); the x86_64 rows of those stages are recorded from CI.
 - **A star flagged saturated is counted in the list and in no flux sum** (issue #35). The measurement's list now holds the
   clipped stars the per-star test flags (rustafits `MEASURE_VERSION` 11), flagged `SATURATED`. `stars_fitted` and
   `stars_unsaturated` count the list as before; `tflux`, `tmean_flux` and the RCR and winsorization over the mean

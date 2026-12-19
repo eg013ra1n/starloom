@@ -46,6 +46,14 @@ pub struct MeasureOptions {
     /// The star limit N, counted in VOTERS (spec §4.6; the stacking limit, range 10 to 1 000 000). A run passes the config's value
     /// (stacking default 9000); there is no `Default`.
     pub max_stars: usize,
+    /// The least voters the star limit's block holds: registration's budget (`registration.maxStars`; Athenaeum #37).
+    /// Registration reads the block of a list the limit cut, so a limit under twice its budget would hand it fewer
+    /// stars than it asks for; rule D's block is the brightest `max(⌈N / 2⌉, block_min)` voters, the rest keeps its own
+    /// `N − ⌈N / 2⌉`. 0 (also what a payload written before this field reads as) leaves the block ⌈N / 2⌉, as does
+    /// any value up to it. [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options)
+    /// sets it; a test or a probe states its own.
+    #[serde(default)]
+    pub block_min: usize,
     /// The scale (dispersion) estimator behind the plane's normalization location and scale (`location`, `scale`).
     pub scale_estimator: ScaleEstimator,
     /// Kept for the stored config's shape; the one path reads no flux-SNR floor (its screen is `star_measure`'s own).
@@ -62,6 +70,7 @@ impl MeasureOptions {
     pub fn for_test(max_stars: usize) -> MeasureOptions {
         MeasureOptions {
             max_stars,
+            block_min: 0,
             scale_estimator: ScaleEstimator::Bwmv,
             min_snr: 5.0,
             detection_threshold: DEFAULT_DETECTION_THRESHOLD,
@@ -595,6 +604,7 @@ fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNo
         colour,
         pixel_noise,
         cfa_site_share: colour.then_some(0.5),
+        block_min: opts.block_min,
         ..sm::MeasureOptions::with_limit(opts.max_stars)
     }
 }
@@ -1205,6 +1215,73 @@ mod tests {
             |p| Ok::<_, std::convert::Infallible>(Cow::Borrowed(planes[p])),
         )
         .unwrap()
+    }
+
+    /// A dense synthetic field for the registration budget: `nx` x `ny` round Moffat stars (FWHM 4 px, beta 4) on a
+    /// jittered grid, amplitudes 0.10 to 0.30 of full scale, background 0.08, noise 0.002.
+    fn dense_field(nx: usize, ny: usize, seed: u64) -> (Vec<f32>, usize, usize) {
+        let (step, margin) = (28.0, 30.0);
+        let (w, h) = (2 * margin as usize + nx * step as usize, 2 * margin as usize + ny * step as usize);
+        let mut rng = crate::geometry::ransac::SplitMix64(seed);
+        let mut stars = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let x = margin + (i as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 8.0;
+                let y = margin + (j as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 8.0;
+                stars.push((x, y, 0.1 + 0.2 * rng.next_f64()));
+            }
+        }
+        let mut d = crate::test_support::moffat_stars_field(w, h, &stars, 4.0, 4.0, 0.08);
+        add_noise(&mut d, 0.002, seed + 100);
+        (d, w, h)
+    }
+
+    /// Athenaeum #37: a star limit under twice registration's budget still hands registration its budget. The config
+    /// builds the options (`AlgorithmConfig::measure_options`, the block's floor is `registration.maxStars`); on a dense
+    /// field at a limit of 100 and a budget of 300, the registration stars (`stars_from_fits` of the list, the whole
+    /// flag the measurement's) number the budget, where the limit alone gave the block of about half the limit.
+    /// Mono and an OSC mosaic's green sites.
+    #[test]
+    fn a_limit_under_the_registration_budget_still_gives_registration_its_budget() {
+        use crate::stacking::config::AlgorithmConfig;
+        use crate::stacking::register::detect::stars_from_fits;
+        use crate::stacking::register::DetectionConfig;
+        let (data, w, h) = dense_field(30, 20, 5);
+        let mut cfg = AlgorithmConfig::default();
+        cfg.measurement.max_stars = 100;
+        cfg.registration.max_stars = 300;
+        let opts = cfg.measure_options();
+        assert_eq!((opts.max_stars, opts.block_min), (100, 300));
+        let without = MeasureOptions { block_min: 0, ..opts };
+        let det = DetectionConfig::default();
+        let budget = cfg.registration.max_stars;
+        let read = |m: &PlaneMeasurement| stars_from_fits(&m.fits, m.channel.whole, &det, budget).len();
+
+        // mono
+        let with = &measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement;
+        let alone = &measure_planes(&[&data], w, h, &without, sm::PixelNoise::White, None)[0].measurement;
+        assert!(!with.channel.whole && !alone.channel.whole, "the limit binds");
+        assert_eq!(read(with), budget, "mono: registration has its budget");
+        assert!(read(alone) < budget / 2, "mono: the limit alone gave it {} of {budget}", read(alone));
+        // the figures are the limit's own: the rest keeps its N - ceil(N / 2) voters
+        let rest = |m: &PlaneMeasurement| m.fits.iter().filter(|f| f.flags.voter() && !f.flags.block()).count();
+        assert_eq!((rest(with), rest(alone)), (50, 50));
+
+        // OSC: the mosaic's green sites
+        let planes: Vec<Vec<f32>> = (0..3u64)
+            .map(|p| {
+                let mut d = data.clone();
+                add_noise(&mut d, 0.002, 70 + p);
+                d
+            })
+            .collect();
+        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        let with = &measure_planes(&refs, w, h, &opts, sm::PixelNoise::Mixed, Some((&data, RGGB)))[0].measurement;
+        let alone = &measure_planes(&refs, w, h, &without, sm::PixelNoise::Mixed, Some((&data, RGGB)))[0].measurement;
+        assert!(!with.channel.whole && !alone.channel.whole, "the limit binds");
+        assert_eq!(read(with), budget, "OSC: registration has its budget");
+        assert!(read(alone) < budget / 2, "OSC: the limit alone gave it {} of {budget}", read(alone));
+        assert_eq!((rest(with), rest(alone)), (50, 50));
     }
 
     #[test]
@@ -2088,9 +2165,9 @@ mod tests {
     /// finds more of a faint field's stars than a higher one (it was inert before Task 11b).
     #[test]
     fn a_detection_threshold_set_in_the_config_reaches_the_measurement() {
-        let mut cfg = crate::stacking::config::MeasurementConfig::default();
-        cfg.detection_threshold = 4.5;
-        let opts = cfg.measure_options(ScaleEstimator::Bwmv);
+        let mut cfg = crate::stacking::config::AlgorithmConfig::default();
+        cfg.measurement.detection_threshold = 4.5;
+        let opts = cfg.measure_options();
         let domain = sm::Domain::Calibrated { gain_e_per_unit: None };
         assert_eq!(star_options(&opts, 1, sm::PixelNoise::White, domain).detection_threshold, 4.5);
         assert_eq!(
@@ -2100,9 +2177,9 @@ mod tests {
         // A faint field: 150 stars at 1 to 3 sigma of peak signal over the noise.
         let (data, w, h) = fixture_field(11, 0.03, 0.002);
         let detected = |sigma: f64| {
-            let mut c = crate::stacking::config::MeasurementConfig::default();
-            c.detection_threshold = sigma;
-            let o = c.measure_options(ScaleEstimator::Bwmv);
+            let mut c = crate::stacking::config::AlgorithmConfig::default();
+            c.measurement.detection_threshold = sigma;
+            let o = c.measure_options();
             measure_planes(&[&data], w, h, &o, sm::PixelNoise::White, None)[0].measurement.channel.stars_detected
         };
         let (low, high) = (detected(3.0), detected(12.0));

@@ -31,10 +31,11 @@ use crate::geometry::{
 /// star lists, whatever the number of changes in it — the robust quad seed
 /// and the coverage gate share version 1; version 2 is the quad seed's retry
 /// on the brightest stars of each list (issue #4), which registers frames
-/// whose whole lists gave no seed and leaves every other frame's bits. A bump
-/// re-registers every set once and re-normalizes and re-integrates what
-/// reads it.
-pub const ALIGN_VERSION: u32 = 2;
+/// whose whole lists gave no seed and leaves every other frame's bits; version 3 is registration's star list reading
+/// the fits flagged clipped beside the block and applying no absolute amplitude cut (Athenaeum #37), which changes the
+/// stars a map is fitted on and so its bits. A bump re-registers every set once and re-normalizes and re-integrates
+/// what reads it.
+pub const ALIGN_VERSION: u32 = 3;
 /// Quad-ratio tolerance of the seed matcher (the plate solver's default).
 pub const QUAD_TOLERANCE: f64 = 0.007;
 /// RANSAC and the QA gates need at least this many inliers.

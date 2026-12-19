@@ -380,7 +380,7 @@ pub(crate) fn drizzle(ctx: &Ctx<'_>, input: &Inputs<'_>) -> std::result::Result<
         })
         .collect();
 
-    let measure = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure = cfg.measure_options();
     let drizzle_input = DrizzleInput {
         frames: &frames,
         width: input.width,

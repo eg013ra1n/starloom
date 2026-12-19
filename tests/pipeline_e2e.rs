@@ -3655,7 +3655,7 @@ fn measure_reads_the_kept_mosaic_of_an_osc_frame_and_never_falls_back_without_it
     assert_eq!(measured.channels.len(), 3);
 
     // Its one list is the mosaic's green sites', shared by the three channels: the module's own call on the mosaic.
-    let opts = c.measurement.measure_options(c.normalization.scale_estimator);
+    let opts = c.measure_options();
     let input = starloom::stacking::measure::MosaicInput { path: &mosaic, pattern: astroimage::BayerPattern::Rggb };
     let cancel = AtomicBool::new(false);
     let (direct, _) = starloom::stacking::measure::measure_frame_full(&osc, Some(input), &opts, None, &cancel, None).unwrap();
@@ -3716,7 +3716,7 @@ fn a_pipeline_osc_light_with_debayer_off_is_measured_on_its_green_sites() {
     let plain: Vec<PathBuf> = (0..4).map(|k| cal_p.join(format!("c_Light_{k:04}.fits"))).collect();
     let a = measure(&env.ctx(&tmp.path().join("work-a")), &c, &debayered, None, false).unwrap();
     let b = measure(&env.ctx(&tmp.path().join("work-b")), &c, &plain, None, false).unwrap();
-    let opts = c.measurement.measure_options(c.normalization.scale_estimator);
+    let opts = c.measure_options();
     let cancel = AtomicBool::new(false);
     for k in 0..4 {
         let (fa, fb) = (a.frames[k].measurement.as_ref().expect("debayered"), b.frames[k].measurement.as_ref().expect("plain"));

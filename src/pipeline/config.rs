@@ -254,13 +254,13 @@ mod tests {
     /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
     /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
     /// defaults to 6, Task 11b, fix round 11bx; the measurement, registration and normalization pins again with rustafits'
-    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three).
+    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three; the registration pins alone with `ALIGN_VERSION` 2 → 3, issue #37: the measurement and normalization pins stand, the block's floor key is absent at N 9000 and B 2000).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "956c52ec91af8fb4", "de93a3a5508c52dd", "bc166535e8425908"),
-            ("FastPreview", "0f3177998fbce0da", "956c52ec91af8fb4", "baa75f238f686a04", "2f426889ca72039d"),
-            ("MaximumQuality", "0f3177998fbce0da", "956c52ec91af8fb4", "3da457f181c2a1da", "539cadd9a0f61a8d"),
+            ("Default", "0f3177998fbce0da", "956c52ec91af8fb4", "fd6bef3184246361", "bc166535e8425908"),
+            ("FastPreview", "0f3177998fbce0da", "956c52ec91af8fb4", "0fd862ef4840278b", "2f426889ca72039d"),
+            ("MaximumQuality", "0f3177998fbce0da", "956c52ec91af8fb4", "d942cea888380b39", "539cadd9a0f61a8d"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

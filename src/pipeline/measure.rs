@@ -232,7 +232,7 @@ pub(crate) fn is_debayered(frame: &Path) -> bool {
 /// the mosaic rule of [`osc_mosaic`] and the frame's own gain, as `measure` would have made it, and nothing written. The
 /// list comes back with whether it is whole, which registration reads as it reads any frame's stored list.
 pub(crate) fn measure_outside_the_stack(ctx: &Ctx<'_>, cfg: &AlgorithmConfig, file: &Path) -> Result<(Vec<StarFit>, bool)> {
-    let opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let opts = cfg.measure_options();
     let mosaic = osc_mosaic(file).map_err(|e| anyhow!("{}: {}", file.display(), e.message))?;
     let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
     let (measurement, fits) = measure_frame_full(file, input, &opts, Some(&ctx.pool), ctx.cancel, header_gain(file))
@@ -495,7 +495,7 @@ fn run(
     let order = order_lights(&files, &facts)?;
     let files: Vec<PathBuf> = order.iter().map(|&i| files[i].clone()).collect();
 
-    let opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let opts = cfg.measure_options();
 
     // What each frame is: its size and planes, and its gain.
     let mut members: Vec<Member> = Vec::with_capacity(files.len());
