@@ -187,11 +187,11 @@ pub struct ChannelMeasurement {
     /// The frame's star eccentricity (0 is round, towards 1 is elongated): the median debiased eccentricity of the shape
     /// voters. `None` = not measured.
     pub eccentricity: Option<f64>,
-    /// TFlux: the total flux of the frame's accepted stars (model flux times the aperture correction `c`) as a
+    /// TFlux: the total flux of the frame's accepted stars not flagged saturated (model flux times the aperture correction `c`) as a
     /// Horvitz-Thompson sum (Σ w · signal), in normalized units; one input of the PSF Signal Weight.
     pub tflux: f64,
-    /// TMeanFlux: the total of the stars' mean flux per pixel over their FWTM area, each kept fit's winsorized mean flux
-    /// (the winsorization over the kept fits, as before) times its weight, in normalized units; one input of the PSF Signal
+    /// TMeanFlux: the total of the stars' mean flux per pixel over their FWTM area, each kept unflagged fit's winsorized mean flux
+    /// (the winsorization over the kept fits not flagged saturated) times its weight, in normalized units; one input of the PSF Signal
     /// Weight.
     pub tmean_flux: f64,
     /// Mean fluxes RCR flagged in the PSF-signal totals (spec §1.1), over the kept fits.
@@ -527,13 +527,13 @@ pub struct MosaicInput<'a> {
 /// whole (every weight 1) gives the plain counts and sums bit for bit.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct HtSums {
-    /// Σ w over the kept fits.
+    /// Σ w over the kept fits, flagged or not.
     fitted: f64,
     /// Σ w over the kept fits not flagged saturated.
     unsaturated: f64,
-    /// Σ w · signal over the kept fits with a finite signal.
+    /// Σ w · signal over the kept fits not flagged saturated, with a finite signal.
     tflux: f64,
-    /// Σ w · (winsorized mean flux) over the kept fits.
+    /// Σ w · (winsorized mean flux) over the kept fits not flagged saturated.
     tmean_flux: f64,
     /// The mean fluxes RCR flagged.
     rejected: usize,
@@ -551,23 +551,32 @@ fn kahan(it: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// The sums of the kept fits `fits` (working units), as [`sm::signal_totals`] reads them, weighted by [`StarFit::weight`].
-/// The winsorization is over the kept fits, as before (the non-finite mean fluxes dropped, with one warning).
+///
+/// **`fitted` and `unsaturated` count the list; `tflux`, `tmean_flux` and the RCR read the unclipped fits only.** A fit
+/// flagged [`sm::StarFlags::SATURATED`] (a clipped star the per-star test listed, issue #35; or one whose fit window left
+/// a pixel out) is a real star of the list: `fitted` counts it, so `fitted` is the list's weight sum and `unsaturated <=
+/// fitted <= detected - refused` hold, and the count terms that read it (the formula's star term, `min_stars`) see the
+/// stars the frame shows. Its flux is not a measure of the star: the model reaches past the pixels the fit left out, so
+/// it feeds neither the flux sums (the PSF signal weight, the fallback reference pick) nor the winsorization and RCR
+/// over the mean fluxes (a clipped bright star would sit in the winsorization's tail and move the others' clamp).
+/// The winsorization is over the kept unclipped fits, as before (the non-finite mean fluxes dropped, with one warning).
 fn ht_sums(fits: &[StarFit]) -> HtSums {
     if fits.is_empty() {
         return HtSums::default();
     }
+    let unclipped: Vec<&StarFit> = fits.iter().filter(|f| !f.flags.saturated()).collect();
     let means: Vec<(f64, f64)> =
-        fits.iter().map(|f| (f.mean_flux(), f.weight)).filter(|(m, _)| m.is_finite()).collect();
-    if means.len() != fits.len() {
-        warn!(count = fits.len() - means.len(), "non-finite mean fluxes dropped from the PSF-signal totals");
+        unclipped.iter().map(|f| (f.mean_flux(), f.weight)).filter(|(m, _)| m.is_finite()).collect();
+    if means.len() != unclipped.len() {
+        warn!(count = unclipped.len() - means.len(), "non-finite mean fluxes dropped from the PSF-signal totals");
     }
     let values: Vec<f64> = means.iter().map(|m| m.0).collect();
     let r = sm::robust::rcr(&values, sm::RCR_LIMIT);
     let wins = sm::robust::winsorize(&values, &r.kept);
     HtSums {
         fitted: kahan(fits.iter().map(|f| f.weight)),
-        unsaturated: kahan(fits.iter().filter(|f| !f.flags.saturated()).map(|f| f.weight)),
-        tflux: kahan(fits.iter().filter(|f| f.signal.is_finite()).map(|f| f.weight * f.signal)),
+        unsaturated: kahan(unclipped.iter().map(|f| f.weight)),
+        tflux: kahan(unclipped.iter().filter(|f| f.signal.is_finite()).map(|f| f.weight * f.signal)),
         tmean_flux: kahan(wins.iter().zip(&means).map(|(w, m)| m.1 * w)),
         rejected: r.rejected,
     }
@@ -2114,5 +2123,33 @@ mod tests {
         assert!((bound.channel.stars_fitted - sum).abs() <= 1e-9 * sum, "{} vs {sum}", bound.channel.stars_fitted);
         assert!(bound.fits.iter().any(|f| f.weight != 1.0));
         assert!(bound.channel.stars_fitted != bound.fits.len() as f64);
+    }
+
+    /// Issue #35: a fit flagged saturated is in the list's counts and in no flux figure. Twelve fits whose fluxes are
+    /// spread, four more flagged with fluxes far above them: the sums and the winsorization read the twelve alone, the
+    /// RCR count is the twelve's, `fitted` is the list's weight sum and `unsaturated` the twelve's. Fails when the
+    /// flagged fits enter `tflux`, `tmean_flux` or the RCR.
+    #[test]
+    fn a_flagged_fit_is_counted_in_the_list_and_in_no_flux_sum() {
+        let clean: Vec<StarFit> = (0..12)
+            .map(|i| StarFit { weight: 1.0 + (i % 3) as f64, ..StarFit::test_at(10.0 + i as f64, 10.0, 1000.0 + 37.0 * i as f64) })
+            .collect();
+        let mut with_flagged = clean.clone();
+        for i in 0..4 {
+            let mut f = StarFit::test_at(50.0 + i as f64, 50.0, 90_000.0 + 1000.0 * i as f64);
+            f.flags = sm::StarFlags::SATURATED;
+            f.weight = 2.0;
+            with_flagged.push(f);
+        }
+        let (a, b) = (ht_sums(&clean), ht_sums(&with_flagged));
+        assert_eq!(a.tflux.to_bits(), b.tflux.to_bits());
+        assert_eq!(a.tmean_flux.to_bits(), b.tmean_flux.to_bits());
+        assert_eq!(a.rejected, b.rejected);
+        assert_eq!(a.unsaturated.to_bits(), b.unsaturated.to_bits());
+        assert_eq!(b.fitted.to_bits(), (a.fitted + 8.0).to_bits());
+        // A list of flagged fits alone: counted, no flux, no panic.
+        let only: Vec<StarFit> = with_flagged.iter().filter(|f| f.flags.saturated()).cloned().collect();
+        let c = ht_sums(&only);
+        assert_eq!((c.fitted, c.unsaturated, c.tflux, c.tmean_flux, c.rejected), (8.0, 0.0, 0.0, 0.0, 0));
     }
 }

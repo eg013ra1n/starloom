@@ -179,7 +179,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
 | `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
 | `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 2, 1, 1, 3 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 too; `normalize.json` also reads the older versions) |
-| `MEASURE_VERSION` | 9 | lives in `rustafits` | star measurement; unchanged by starloom |
+| `MEASURE_VERSION` | 11 | lives in `rustafits` | star measurement; unchanged by starloom |
 
 A change that moves a stage's bytes bumps the stage's version in the same change; the stage goldens below are what notices when it does not.
 
