@@ -356,18 +356,29 @@ impl Default for AlgorithmConfig {
 }
 
 impl AlgorithmConfig {
+    /// The star limit's block floor (Athenaeum #37): what registration keeps, its budget `registration.maxStars` and its
+    /// two cuts `registration.detection.maxEccentricity` and `minSnr` (the `1 / residual` of a fit). Registration reads
+    /// the block of a list the limit cut, and a limit under twice its budget would starve it (production's
+    /// `resolve_fit_stars` clamped the fit count up to the same budget, FM-3); `register::detect::passes_register_cuts`
+    /// asks the same predicate (`BlockFloor::keeps`), so the floor counts what registration keeps.
+    pub fn block_floor(&self) -> crate::star_measure::BlockFloor {
+        crate::star_measure::BlockFloor {
+            stars: self.registration.max_stars,
+            max_eccentricity: f64::from(self.registration.detection.max_eccentricity),
+            min_fit_snr: f64::from(self.registration.detection.min_snr),
+        }
+    }
+
     /// [`MeasureOptions`] for `measure_frame`/`measure_plane`, the one constructor from a config: the star limit and the
     /// detection threshold reach the measurement as they are, the scale estimator is `normalization.scaleEstimator` (the
     /// two are stored separately because normalization's estimator also drives stage 5, which never measures a frame),
-    /// and the star limit's block floor is `registration.maxStars`: registration reads the block of a list the limit
-    /// cut, and a limit under twice its budget would starve it (Athenaeum #37; production's `resolve_fit_stars` clamped
-    /// the fit count up to the same budget, FM-3). Every measurement of a stacking run takes these options: the frames,
-    /// the masters, the SNR gain's crops and LN's integrated reference plane. `min_snr` is not a `StackingConfig` field,
-    /// so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
+    /// and the star limit's block floor is [`Self::block_floor`]. Every measurement of a stacking run takes these
+    /// options: the frames, the masters, the SNR gain's crops and LN's integrated reference plane. `min_snr` is not a
+    /// `StackingConfig` field, so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
     pub fn measure_options(&self) -> MeasureOptions {
         MeasureOptions {
             max_stars: self.measurement.max_stars,
-            block_min: self.registration.max_stars,
+            block_floor: self.block_floor(),
             scale_estimator: self.normalization.scale_estimator,
             min_snr: MIN_SNR_SHAPE,
             detection_threshold: self.measurement.detection_threshold,
@@ -515,16 +526,22 @@ pub fn measurement_subtree_with_measure_version(
 }
 
 /// Folds the block's floor into a subtree that reads a list the star limit cut: `registrationBlock` is
-/// `registration.maxStars` B, only when B is above ⌈N / 2⌉ for the limit N (`measurement.maxStars`), where the floor
-/// makes rule D's block B voters instead of ⌈N / 2⌉ (Athenaeum #37). Under it the list is what the limit alone gives, the
-/// key is absent, and every hash keeps the bytes it had (the shipped N 9000 and B 2000). A config the floor changes
-/// is keyed on another hash, so a measurement made without the floor is never read as one made with it.
+/// `{stars, maxEccentricity, minFitSnr}` ([`AlgorithmConfig::block_floor`]: registration's budget B and its two cuts),
+/// only when B is above ⌈N / 2⌉ for the limit N (`measurement.maxStars`), where the floor makes rule D's block run on
+/// until it holds B fits registration keeps instead of stopping at ⌈N / 2⌉ voters (Athenaeum #37). Under it the list is
+/// what the limit alone gives, the key is absent, and every hash keeps the bytes it had (the shipped N 9000 and B
+/// 2000). A config the floor changes is keyed on another hash, so a measurement made without the floor is never read as
+/// one made with it, and the cuts are in the key because they decide which fits count.
 // doc(hidden): public only for Athenaeum core's pinned hash tests; it is not API.
 #[doc(hidden)]
 pub fn fold_registration_block(subtree: &mut serde_json::Value, cfg: &AlgorithmConfig) {
-    let budget = cfg.registration.max_stars;
-    if budget > cfg.measurement.max_stars.div_ceil(2) {
-        subtree["registrationBlock"] = serde_json::json!(budget);
+    let floor = cfg.block_floor();
+    if floor.stars > cfg.measurement.max_stars.div_ceil(2) {
+        subtree["registrationBlock"] = serde_json::json!({
+            "stars": floor.stars,
+            "maxEccentricity": floor.max_eccentricity,
+            "minFitSnr": floor.min_fit_snr,
+        });
     }
 }
 
@@ -1006,7 +1023,8 @@ mod tests {
         let mut c = a.clone();
         c["measurement"]["maxStars"] = serde_json::json!(1000);
         // at 1000 the registration budget (2000) is above half the limit: the block's floor key rides the hash (#37)
-        c["registrationBlock"] = serde_json::json!(2000);
+        c["registrationBlock"] = b["registrationBlock"].clone();
+        assert_eq!(b["registrationBlock"]["stars"], serde_json::json!(2000));
         assert_eq!(c, b, "the limit and the floor it makes bind are the only differences");
         assert_eq!(a["measureStageVersion"], serde_json::json!(MEASURE_STAGE_VERSION));
         assert_eq!(a["fitsArtifactVersion"], serde_json::json!(4));
@@ -1109,13 +1127,16 @@ mod tests {
         assert_eq!(absent.max_stars, 9_000);
         let opts = AlgorithmConfig::default().measure_options();
         assert_eq!((opts.max_stars, opts.scale_estimator), (9_000, ScaleEstimator::Bwmv));
-        // the block's floor is registration's budget
-        assert_eq!(opts.block_min, 2_000);
+        // the block's floor is registration's budget and its cuts
+        let d = AlgorithmConfig::default().registration.detection;
+        assert_eq!(opts.block_floor.stars, 2_000);
+        assert_eq!(opts.block_floor.max_eccentricity, f64::from(d.max_eccentricity));
+        assert_eq!(opts.block_floor.min_fit_snr, f64::from(d.min_snr));
     }
 
     /// Athenaeum #37: the block's floor is on the hash only where it changes the list. At the shipped N 9000 and B 2000
-    /// the key is absent (every hash keeps its bytes); at N 1000 it is B; the measurement and the normalization hashes
-    /// move with B only while B is above ⌈N / 2⌉.
+    /// the key is absent (every hash keeps its bytes); at N 1000 it holds B and registration's two cuts; the measurement
+    /// and the normalization hashes move with B and with the cuts only while B is above ⌈N / 2⌉.
     #[test]
     fn the_registration_block_floor_is_on_the_measure_and_normalization_hashes_only_where_it_binds() {
         let key = "registrationBlock";
@@ -1128,20 +1149,39 @@ mod tests {
         for subtree in [measurement_subtree, normalization_subtree] {
             // the default: N 9000, B 2000, no key
             assert!(subtree(&AlgorithmConfig::default()).get(key).is_none());
-            // N 1000, B 2000: the floor binds (B > 500)
+            // N 1000, B 2000: the floor binds (B > 500), with registration's own cuts
             let bound = at(1_000, 2_000);
-            assert_eq!(subtree(&bound)[key], serde_json::json!(2_000));
+            let d = bound.registration.detection;
+            assert_eq!(
+                subtree(&bound)[key],
+                serde_json::json!({
+                    "stars": 2_000,
+                    "maxEccentricity": f64::from(d.max_eccentricity),
+                    "minFitSnr": f64::from(d.min_snr),
+                })
+            );
             // B moves the hash while it binds ...
             assert_ne!(subtree(&bound), subtree(&at(1_000, 3_000)));
-            // ... and not once it does not: B 400 and B 500 are both under or at ceil(1000 / 2)
+            // ... and so does a cut of registration's (it decides which fits count) ...
+            let mut rounder = bound.clone();
+            rounder.registration.detection.max_eccentricity = 0.5;
+            assert_ne!(subtree(&bound), subtree(&rounder));
+            let mut cleaner = bound.clone();
+            cleaner.registration.detection.min_snr = 20.0;
+            assert_ne!(subtree(&bound), subtree(&cleaner));
+            // ... and not once the floor does not bind: B 400 and B 500 are both under or at ceil(1000 / 2), and a cut
+            // then moves neither hash
             assert!(subtree(&at(1_000, 500)).get(key).is_none());
             assert!(subtree(&at(1_000, 400)).get(key).is_none());
+            let mut rounder = at(1_000, 400);
+            rounder.registration.detection.max_eccentricity = 0.5;
+            assert_eq!(subtree(&rounder), subtree(&at(1_000, 400)));
             // N odd: ceil(1001 / 2) = 501
             assert!(subtree(&at(1_001, 501)).get(key).is_none());
-            assert_eq!(subtree(&at(1_001, 502))[key], serde_json::json!(502));
+            assert_eq!(subtree(&at(1_001, 502))[key]["stars"], serde_json::json!(502));
             // at a default N, B up to 4500 binds nothing
             assert!(subtree(&at(9_000, 4_500)).get(key).is_none());
-            assert_eq!(subtree(&at(9_000, 4_501))[key], serde_json::json!(4_501));
+            assert_eq!(subtree(&at(9_000, 4_501))[key]["stars"], serde_json::json!(4_501));
         }
         // the registration hash reads B itself (it is a field of `registration`) and gets no key
         assert!(registration_subtree(&at(1_000, 2_000)).get(key).is_none());

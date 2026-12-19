@@ -46,14 +46,17 @@ pub struct MeasureOptions {
     /// The star limit N, counted in VOTERS (spec §4.6; the stacking limit, range 10 to 1 000 000). A run passes the config's value
     /// (stacking default 9000); there is no `Default`.
     pub max_stars: usize,
-    /// The least voters the star limit's block holds: registration's budget (`registration.maxStars`; Athenaeum #37).
-    /// Registration reads the block of a list the limit cut, so a limit under twice its budget would hand it fewer
-    /// stars than it asks for; rule D's block is the brightest `max(⌈N / 2⌉, block_min)` voters, the rest keeps its own
-    /// `N − ⌈N / 2⌉`. 0 (also what a payload written before this field reads as) leaves the block ⌈N / 2⌉, as does
-    /// any value up to it. [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options)
-    /// sets it; a test or a probe states its own.
+    /// The floor on the star limit's block: what registration keeps (`registration.maxStars` and its eccentricity and
+    /// fit-SNR cuts; Athenaeum #37). Registration reads the block of a list the limit cut, so a limit under twice its
+    /// budget would hand it fewer stars than it asks for: when the budget is above ⌈N / 2⌉, rule D's block is visited
+    /// until it holds ⌈N / 2⌉ voters and that many fits registration keeps ([`sm::BlockFloor`]), and the rest keeps its
+    /// own `N − ⌈N / 2⌉` voters over what is left, so a frame's figures at N under twice the budget are not the
+    /// limit alone's. The default (what a payload written before this field reads as) asks nothing. A frame can thus
+    /// carry more measured stars than [`Self::max_stars`]. [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)
+    /// builds it and [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options) sets
+    /// it; a test or a probe states its own.
     #[serde(default)]
-    pub block_min: usize,
+    pub block_floor: sm::BlockFloor,
     /// The scale (dispersion) estimator behind the plane's normalization location and scale (`location`, `scale`).
     pub scale_estimator: ScaleEstimator,
     /// Kept for the stored config's shape; the one path reads no flux-SNR floor (its screen is `star_measure`'s own).
@@ -70,7 +73,7 @@ impl MeasureOptions {
     pub fn for_test(max_stars: usize) -> MeasureOptions {
         MeasureOptions {
             max_stars,
-            block_min: 0,
+            block_floor: sm::BlockFloor::NONE,
             scale_estimator: ScaleEstimator::Bwmv,
             min_snr: 5.0,
             detection_threshold: DEFAULT_DETECTION_THRESHOLD,
@@ -91,7 +94,11 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// only when it is not 1 (so no hash changes at 1). The golden test `stage_goldens` keys the measure, register,
 /// normalization and integrate rows on it. 2 = the one star list per frame (Horvitz-Thompson sums, `Option` figures).
 /// 3 = the flux sums (`tflux`, `tmean_flux` and their RCR) take no fit flagged `SATURATED` (Athenaeum #35).
-pub const MEASURE_STAGE_VERSION: u32 = 3;
+/// 4 = a binding star limit's list changes under the block's floor (Athenaeum #37): the block runs on until it holds
+/// registration's budget of fits it keeps, so the rest is drawn over what is left, and the clipped stars fitted apart
+/// carry `BLOCK`; a config whose limit is at least twice registration's budget, and a list that is whole, are the same
+/// bits.
+pub const MEASURE_STAGE_VERSION: u32 = 4;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
@@ -604,7 +611,7 @@ fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNo
         colour,
         pixel_noise,
         cfa_site_share: colour.then_some(0.5),
-        block_min: opts.block_min,
+        block_floor: opts.block_floor,
         ..sm::MeasureOptions::with_limit(opts.max_stars)
     }
 }
@@ -1251,8 +1258,8 @@ mod tests {
         cfg.measurement.max_stars = 100;
         cfg.registration.max_stars = 300;
         let opts = cfg.measure_options();
-        assert_eq!((opts.max_stars, opts.block_min), (100, 300));
-        let without = MeasureOptions { block_min: 0, ..opts };
+        assert_eq!((opts.max_stars, opts.block_floor.stars), (100, 300));
+        let without = MeasureOptions { block_floor: sm::BlockFloor::NONE, ..opts };
         let det = DetectionConfig::default();
         let budget = cfg.registration.max_stars;
         let read = |m: &PlaneMeasurement| stars_from_fits(&m.fits, m.channel.whole, &det, budget).len();
@@ -1282,6 +1289,68 @@ mod tests {
         assert_eq!(read(with), budget, "OSC: registration has its budget");
         assert!(read(alone) < budget / 2, "OSC: the limit alone gave it {} of {budget}", read(alone));
         assert_eq!((rest(with), rest(alone)), (50, 50));
+    }
+
+    /// Athenaeum #37, Codex r1 P1-1: the floor counts what registration keeps. A dense field whose brightest 200 stars
+    /// are elongated (axes 3 : 2, a fitted eccentricity near 0.75) at registration's supported cut of 0.5, a limit of 100
+    /// and a budget of 300: a floor that counted voters (the block's first 300) left registration the round ones among
+    /// them, about a third of its budget; the floor that counts registration's own cuts goes on into the round stars and
+    /// gives it 300. Mono and an OSC mosaic.
+    #[test]
+    fn a_limit_under_the_registration_budget_gives_the_budget_after_registrations_cuts_where_voters_fail_them() {
+        use crate::stacking::config::AlgorithmConfig;
+        use crate::stacking::register::detect::stars_from_fits;
+        use crate::test_support::{moffat_field, MoffatStar};
+        let (nx, ny, seed) = (30usize, 20usize, 6u64);
+        let (step, margin) = (28.0, 30.0);
+        let (w, h) = (2 * margin as usize + nx * step as usize, 2 * margin as usize + ny * step as usize);
+        let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let mut rng = crate::geometry::ransac::SplitMix64(seed);
+        let mut stars = Vec::new();
+        for k in 0..nx * ny {
+            let (i, j) = (k % nx, k / nx);
+            let x = margin + (i as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 8.0;
+            let y = margin + (j as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 8.0;
+            let elongated = k < 200;
+            let amp = if elongated { 0.35 + 0.1 * rng.next_f64() } else { 0.1 + 0.2 * rng.next_f64() };
+            let (ax, ay) = if elongated { (1.2 * alpha, 0.8 * alpha) } else { (alpha, alpha) };
+            stars.push(MoffatStar { x, y, amp, alpha_x: ax, alpha_y: ay, theta: 0.0 });
+        }
+        let mut data = moffat_field(w, h, &stars, 4.0, 0.08);
+        add_noise(&mut data, 0.002, seed + 100);
+        let mut cfg = AlgorithmConfig::default();
+        cfg.measurement.max_stars = 100;
+        cfg.registration.max_stars = 300;
+        cfg.registration.detection.max_eccentricity = 0.5;
+        let opts = cfg.measure_options();
+        // I1's floor: the same budget counted in voters, whatever registration cuts
+        let by_voters = MeasureOptions { block_floor: sm::BlockFloor { max_eccentricity: 1.0, min_fit_snr: 0.0, ..opts.block_floor }, ..opts };
+        let det = cfg.registration.detection;
+        let budget = cfg.registration.max_stars;
+        let read = |m: &PlaneMeasurement| stars_from_fits(&m.fits, m.channel.whole, &det, budget).len();
+
+        let with = &measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement;
+        let counted = &measure_planes(&[&data], w, h, &by_voters, sm::PixelNoise::White, None)[0].measurement;
+        assert!(!with.channel.whole && !counted.channel.whole, "the limit binds");
+        assert_eq!(read(with), budget, "mono: registration has its budget after its cuts");
+        assert!(read(counted) < budget * 2 / 3, "mono: counted in voters it had {} of {budget}", read(counted));
+        // the block grew, and the rest still keeps its own N - ceil(N / 2) voters
+        let rest = |m: &PlaneMeasurement| m.fits.iter().filter(|f| f.flags.voter() && !f.flags.block()).count();
+        assert_eq!((rest(with), rest(counted)), (50, 50));
+        assert!(with.fits.iter().filter(|f| f.flags.block()).count() > counted.fits.iter().filter(|f| f.flags.block()).count());
+
+        let planes: Vec<Vec<f32>> = (0..3u64)
+            .map(|p| {
+                let mut d = data.clone();
+                add_noise(&mut d, 0.002, 80 + p);
+                d
+            })
+            .collect();
+        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        let with = &measure_planes(&refs, w, h, &opts, sm::PixelNoise::Mixed, Some((&data, RGGB)))[0].measurement;
+        let counted = &measure_planes(&refs, w, h, &by_voters, sm::PixelNoise::Mixed, Some((&data, RGGB)))[0].measurement;
+        assert_eq!(read(with), budget, "OSC: registration has its budget after its cuts");
+        assert!(read(counted) < budget * 2 / 3, "OSC: counted in voters it had {} of {budget}", read(counted));
     }
 
     #[test]

@@ -395,6 +395,8 @@ mod tests {
             fit_at(700.0, 100.0, bright, area, f, StarFlags::EXTENDED), // extended and no voter: out
             fit_at(900.0, 100.0, bright, area, f, StarFlags::SATURATED), // clipped: out
             fit_at(1100.0, 100.0, bright, area, f, StarFlags::BLOCK), // accepted, no vote: out
+            // a clipped star fitted apart carries BLOCK since Athenaeum #37 (registration reads it) and never votes: out
+            fit_at(1300.0, 100.0, bright, area, f, StarFlags::SATURATED | StarFlags::BLOCK),
         ];
         let map = identity();
         let xs: Vec<f64> = candidates(&plane(&fits, &map, f), false).iter().map(|c| c.x).collect();
@@ -403,6 +405,17 @@ mod tests {
         let cands = candidates(&plane(&fits, &map, f), false);
         let got = match_member(&cands, &plane(&fits, &map, f));
         assert!(got.iter().all(Option::is_some));
+        // a list that is not whole reads BLOCK voters only: the flagged fit with BLOCK is still no candidate, and no
+        // candidate matches it (a candidate sitting at its position gets no usable fit)
+        let mut block_fits = fits.clone();
+        // (`V` carries BLOCK: the two extended voters become rest fits)
+        block_fits[1].flags = StarFlags::VOTER | StarFlags::EXTENDED;
+        block_fits[2].flags = StarFlags::VOTER | StarFlags::EXTENDED | StarFlags::SIBLING_POINT;
+        let bound = MemberFrame { whole: false, ..plane(&block_fits, &map, f) };
+        let bound_xs: Vec<f64> = candidates(&bound, false).iter().map(|c| c.x).collect();
+        assert_eq!(bound_xs, vec![100.0], "a bound anchor offers its BLOCK voters, not a BLOCK fit that does not vote");
+        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, mean: 1.0, anchor_fwhm_px: f }];
+        assert!(match_member(&at_flagged, &bound).iter().all(Option::is_none), "a BLOCK fit that does not vote is not matched");
     }
 
     /// Task 13 (spec 5.4, S3): a whole anchor offers every voter; once any member of the group binds, the candidates are the

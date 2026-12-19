@@ -10,22 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
-`MEASURE_VERSION` 11 and its `MeasureOptions::block_min`. Versions that move: `MEASURE_STAGE_VERSION` 3 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`MEASURE_VERSION` 11 and its `MeasureOptions::block_floor`. Versions that move: `MEASURE_STAGE_VERSION` 4 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
 `LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
 ### Changed
 
 - **The star limit never hands registration fewer stars than its budget** (issue #37). `stacking::measure::MeasureOptions`
-  gains `block_min` (`#[serde(default)]`, 0 when a payload lacks it): the least voters rule D's block holds, which
-  registration reads. The one constructor from a config is now `AlgorithmConfig::measure_options()` (it replaces
-  `MeasurementConfig::measure_options(scale_estimator)`): it reads `registration.maxStars` as `block_min` and the scale
-  estimator from `normalization`, and every measurement of a run takes it (frames, masters, the SNR gain's crops, LN's
-  reference plane). The block is the brightest `max(⌈N / 2⌉, block_min)` voters; the rest keeps its own count. The
-  measurement and normalization stage hashes fold `registrationBlock` (the budget) only when it is above ⌈N / 2⌉, so
-  every hash at the shipped N 9000 and B 2000 keeps its bytes; no `MEASURE_STAGE_VERSION` bump.
-- **Registration keeps the clipped stars** (issue #37). `register::detect::stars_from_fits` reads, besides the block of a
-  list the limit cut, the fits flagged `SATURATED` (a whole list gives every fit as before), and
+  gains `block_floor` (rustafits' `BlockFloor`, `#[serde(default)]`: none when a payload lacks it): registration's budget
+  and its two cuts, which the star limit's block must hold in fits registration keeps (`BlockFloor::keeps`, the one
+  predicate `register::detect::passes_register_cuts` also asks, so the two cannot differ). The one constructor from a
+  config is `AlgorithmConfig::measure_options()` (it replaces `MeasurementConfig::measure_options(scale_estimator)`),
+  built on `AlgorithmConfig::block_floor()`: `registration.maxStars` and `registration.detection.maxEccentricity` and
+  `minSnr`; the scale estimator comes from `normalization`, and every measurement of a run takes the options (frames,
+  masters, the SNR gain's crops, LN's reference plane). When the budget is above ⌈N / 2⌉ the block is visited brightest
+  first until it holds ⌈N / 2⌉ voters and the budget's worth of kept fits; the rest keeps its own count over what is
+  left, so a frame's figures at N under twice the budget are not the limit alone's. The measurement and normalization
+  stage hashes fold `registrationBlock` (`stars`, `maxEccentricity`, `minFitSnr`) only when the budget is above ⌈N / 2⌉,
+  so every hash at the shipped N 9000 and B 2000 keeps its bytes. `MEASURE_STAGE_VERSION` 4: a binding config's list
+  moves. The pinned measurement, registration and normalization hashes follow; the aarch64-macos golden rows are re-keyed
+  (no checksum moved), the x86_64 ones are recorded from CI.
+- **Registration keeps the clipped stars** (issue #37). `register::detect::stars_from_fits` reads the fits carrying
+  `BLOCK` of a list the limit cut, and rustafits sets `BLOCK` on the flagged clipped stars fitted apart, so those are
+  read beside the block (a rest fit that is `SATURATED` alone is not: it is a per-frame sample; a whole list gives every
+  fit as before), and
   `passes_register_cuts` no longer cuts a fit whose fitted `background + amplitude` reaches 0.95 of full scale (that was
   no test of clipping: on a real set at limit 1000 it refused 273 of 506 block fits a frame, none flagged clipped); the
   eccentricity and SNR cuts stay. `ALIGN_VERSION` 3. The aarch64-macos golden rows of register, warp and pipeline are
