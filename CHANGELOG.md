@@ -23,13 +23,16 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   config is `AlgorithmConfig::measure_options()` (it replaces `MeasurementConfig::measure_options(scale_estimator)`),
   built on `AlgorithmConfig::block_floor()`: `registration.maxStars` and `registration.detection.maxEccentricity` and
   `minSnr`; the scale estimator comes from `normalization`, and every measurement of a run takes the options (frames,
-  masters, the SNR gain's crops, LN's reference plane). When the budget is above ⌈N / 2⌉ the block is visited brightest
-  first until it holds ⌈N / 2⌉ voters and the budget's worth of kept fits; the rest keeps its own count over what is
-  left, so a frame's figures at N under twice the budget are not the limit alone's. The measurement and normalization
-  stage hashes fold `registrationBlock` (`stars`, `maxEccentricity`, `minFitSnr`) only when the budget is above ⌈N / 2⌉,
-  so every hash at the shipped N 9000 and B 2000 keeps its bytes. `MEASURE_STAGE_VERSION` 4: a binding config's list
-  moves. The pinned measurement, registration and normalization hashes follow; the aarch64-macos golden rows are re-keyed
-  (no checksum moved), the x86_64 ones are recorded from CI.
+  masters, the SNR gain's crops, LN's reference plane). At every positive budget, whatever it is against ⌈N / 2⌉ (a
+  voter need not pass registration's cuts), the block is visited brightest first until it holds ⌈N / 2⌉ voters and the
+  budget's worth of kept fits, counted at the precision a stored list holds (`f32`, as `read_fits` returns them); the
+  rest keeps its own count over what is left. A frame whose first ⌈N / 2⌉ voters already hold the budget in kept fits
+  has the limit alone's list, bit for bit; a frame where many voters fail registration's cuts gets a longer block, so its
+  figures at N under twice the budget are not the limit alone's. The measurement and normalization stage hashes fold
+  `registrationBlock` (`stars`, `maxEccentricity`, `minFitSnr`) whenever the budget is above 0, so every hash at the
+  shipped N 9000 and B 2000 carries it and moves. `MEASURE_STAGE_VERSION` 4: a binding config's list moves. The pinned
+  measurement, registration and normalization hashes follow; the aarch64-macos golden rows are re-keyed (no checksum
+  moved), the x86_64 ones are recorded from CI.
 - **Registration keeps the clipped stars** (issue #37). `register::detect::stars_from_fits` reads the fits carrying
   `BLOCK` of a list the limit cut, and rustafits sets `BLOCK` on the flagged clipped stars fitted apart, so those are
   read beside the block (a rest fit that is `SATURATED` alone is not: it is a per-frame sample; a whole list gives every

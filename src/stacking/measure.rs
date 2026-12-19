@@ -48,11 +48,13 @@ pub struct MeasureOptions {
     pub max_stars: usize,
     /// The floor on the star limit's block: what registration keeps (`registration.maxStars` and its eccentricity and
     /// fit-SNR cuts; Athenaeum #37). Registration reads the block of a list the limit cut, so a limit under twice its
-    /// budget would hand it fewer stars than it asks for: when the budget is above ⌈N / 2⌉, rule D's block is visited
-    /// until it holds ⌈N / 2⌉ voters and that many fits registration keeps ([`sm::BlockFloor`]), and the rest keeps its
-    /// own `N − ⌈N / 2⌉` voters over what is left, so a frame's figures at N under twice the budget are not the
-    /// limit alone's. The default (what a payload written before this field reads as) asks nothing. A frame can thus
-    /// carry more measured stars than [`Self::max_stars`]. [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)
+    /// budget would hand it fewer stars than it asks for: whatever the budget is against ⌈N / 2⌉, rule D's block is
+    /// visited until it holds ⌈N / 2⌉ voters and that many fits registration keeps ([`sm::BlockFloor`], read at the
+    /// precision a stored list holds), and the rest keeps its own `N − ⌈N / 2⌉` voters over what is left. A frame whose
+    /// first ⌈N / 2⌉ voters already hold the budget in kept fits has the limit alone's list, bit for bit; a frame where
+    /// many voters fail registration's cuts gets a longer block, so its figures are not the limit alone's. The default
+    /// (what a payload written before this field reads as) asks nothing. A frame can thus carry more measured stars than
+    /// [`Self::max_stars`]. [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)
     /// builds it and [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options) sets
     /// it; a test or a probe states its own.
     #[serde(default)]
@@ -95,9 +97,9 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// normalization and integrate rows on it. 2 = the one star list per frame (Horvitz-Thompson sums, `Option` figures).
 /// 3 = the flux sums (`tflux`, `tmean_flux` and their RCR) take no fit flagged `SATURATED` (Athenaeum #35).
 /// 4 = a binding star limit's list changes under the block's floor (Athenaeum #37): the block runs on until it holds
-/// registration's budget of fits it keeps, so the rest is drawn over what is left, and the clipped stars fitted apart
-/// carry `BLOCK`; a config whose limit is at least twice registration's budget, and a list that is whole, are the same
-/// bits.
+/// registration's budget of fits it keeps (at every positive budget, at any limit), so the rest is drawn over what is
+/// left, and the clipped stars fitted apart carry `BLOCK`; a frame whose first ⌈N / 2⌉ voters already hold the budget in
+/// kept fits, and a list that is whole, are the same bits.
 pub const MEASURE_STAGE_VERSION: u32 = 4;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
@@ -1289,6 +1291,31 @@ mod tests {
         assert_eq!(read(with), budget, "OSC: registration has its budget");
         assert!(read(alone) < budget / 2, "OSC: the limit alone gave it {} of {budget}", read(alone));
         assert_eq!((rest(with), rest(alone)), (50, 50));
+    }
+
+    /// Athenaeum #37, Codex r2 P2-3 and P1-1: the budget reaches registration through the stored list. The dense field
+    /// is measured at a limit of 100 with a budget of 300 (under twice it), of 40 (under half the limit: the floor holds
+    /// there too) and at 400 with 150, written with `write_fits` and read back with `read_fits` (every width and residual
+    /// rounded to `f32`): registration's stars from the read-back list number the budget.
+    #[test]
+    fn the_budget_reaches_registration_through_a_stored_list() {
+        use crate::stacking::config::AlgorithmConfig;
+        use crate::stacking::fits_artifact::{read_fits, write_fits};
+        use crate::stacking::register::detect::stars_from_fits;
+        let (data, w, h) = dense_field(30, 20, 5);
+        let dir = tempfile::tempdir().unwrap();
+        for (n, b) in [(100usize, 300usize), (100, 40), (400, 150)] {
+            let mut cfg = AlgorithmConfig::default();
+            cfg.measurement.max_stars = n;
+            cfg.registration.max_stars = b;
+            let m = &measure_planes(&[&data], w, h, &cfg.measure_options(), sm::PixelNoise::White, None)[0].measurement;
+            assert!(!m.channel.whole, "N {n}: the limit binds");
+            let path = dir.path().join(format!("n{n}-b{b}.athf"));
+            write_fits(&path, m.channel.whole, &m.fits).unwrap();
+            let back = read_fits(&path).unwrap();
+            let det = cfg.registration.detection;
+            assert_eq!(stars_from_fits(&back.fits, back.whole, &det, b).len(), b, "N {n} B {b}: the read-back list's budget");
+        }
     }
 
     /// Athenaeum #37, Codex r1 P1-1: the floor counts what registration keeps. A dense field whose brightest 200 stars

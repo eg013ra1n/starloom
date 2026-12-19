@@ -361,6 +361,39 @@ mod tests {
         }
     }
 
+    /// Athenaeum #37, Codex r2 P2-3: the floor counts at the precision registration reads. A list is stored with its
+    /// widths and residuals as `f32`; a fit the floor counts must be one registration keeps after `read_fits`. A residual
+    /// of `0.1_f64` with `minSnr` 10 reads back as `0.100000001...` and is cut by registration, so the floor must not
+    /// count it; the floor and `passes_register_cuts` agree on every fit, before and after the round trip.
+    #[test]
+    fn the_floor_and_registrations_cuts_agree_at_the_precision_of_a_stored_list() {
+        use crate::stacking::fits_artifact::{read_fits, write_fits};
+        let cfg = DetectionConfig { max_eccentricity: 0.866, ..DetectionConfig::default() };
+        assert_eq!(cfg.min_snr, 10.0);
+        let floor = BlockFloor {
+            stars: 1,
+            max_eccentricity: f64::from(cfg.max_eccentricity),
+            min_fit_snr: f64::from(cfg.min_snr),
+        };
+        let fits = [
+            StarFit { residual: 0.1, ..good_fit() },
+            StarFit { residual: 0.099, ..good_fit() },
+            StarFit { residual: 0.125, ..good_fit() },
+            StarFit { fwhm_x: 3.0, fwhm_y: 1.4, ..good_fit() },
+            StarFit { fwhm_x: 3.0, fwhm_y: 1.6, ..good_fit() },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundary.athf");
+        write_fits(&path, true, &fits).unwrap();
+        let back = read_fits(&path).unwrap().fits;
+        let counted: Vec<bool> = fits.iter().map(|f| floor.keeps(f)).collect();
+        assert_eq!(counted, vec![false, true, false, false, true], "0.1 reads back over 0.1: 1 / residual under 10");
+        assert_eq!(counted, back.iter().map(|f| passes_register_cuts(f, &cfg)).collect::<Vec<_>>());
+        assert_eq!(counted, back.iter().map(|f| floor.keeps(f)).collect::<Vec<_>>(), "idempotent on a read-back fit");
+        // and a stored list's stars are the counted fits: registration reads exactly the ones the floor kept
+        assert_eq!(stars_from_fits(&back, true, &cfg, 100).len(), counted.iter().filter(|&&k| k).count());
+    }
+
     /// The eccentricity cut reads the fit's raw `StarFit::eccentricity()` against `max_eccentricity`; the Rice-debiased
     /// figure of the shape statistic (which `sigma_d` feeds) never loosens it.
     #[test]
