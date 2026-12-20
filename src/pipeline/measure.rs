@@ -50,7 +50,7 @@ use crate::stacking::measure::{
 };
 use crate::stacking::psf_signal::StarFit;
 use crate::stacking::weights::{
-    compute_weights, defers_weight_gate, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
+    compute_group_weights, defers_weight_gate, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
     WeightMode,
 };
 
@@ -820,7 +820,8 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
                 })
             })
             .collect();
-        let w = compute_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()]);
+        // A gross frame sets no maximum and weighs 0 (`compute_group_weights`), so it never floors a healthy frame.
+        let w = compute_group_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()], &cfg.selection);
         let manual = vec![false; inputs.len()];
         // The PSF family's 5 % floor is applied to the frame-common weight after registration; here only a weight of zero
         // is refused.

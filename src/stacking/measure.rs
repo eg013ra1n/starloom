@@ -308,14 +308,6 @@ impl<'de> Deserialize<'de> for ChannelMeasurement {
 }
 
 impl ChannelMeasurement {
-    /// Withholds the frame's shape figures: `fwhm_px`, `eccentricity` and `beta` become `None` (not measured). The
-    /// counts and sums stay: they are what the list holds, not a verdict on the frame.
-    pub fn withhold(&mut self) {
-        self.fwhm_px = None;
-        self.eccentricity = None;
-        self.beta = None;
-    }
-
     /// The plane's normalization location and scale as a [`LocationScale`], in normalized units.
     pub fn location_scale(&self) -> LocationScale {
         LocationScale {
@@ -1613,16 +1605,6 @@ mod tests {
         let osc = ChannelMeasurement { aperture_correction_reported_only: true, ..plane_with(None, Some(3.0)) };
         let back: ChannelMeasurement = serde_json::from_str(&serde_json::to_string(&osc).unwrap()).unwrap();
         assert!(back.aperture_correction_reported_only);
-    }
-
-    #[test]
-    fn withhold_clears_the_shape_figures_and_keeps_the_counts() {
-        let mut c = plane_with(Some(1.2), Some(3.0));
-        c.eccentricity = Some(0.2);
-        c.beta = Some(3.5);
-        c.withhold();
-        assert_eq!((c.fwhm_px, c.eccentricity, c.beta), (None, None, None));
-        assert_eq!((c.stars_fitted, c.tflux, c.aperture_correction), (400.0, 1.0, Some(1.2)));
     }
 
     /// A 16-bit FITS the way a camera writes it (BZERO 32768) with the given header cards.

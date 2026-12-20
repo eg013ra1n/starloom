@@ -302,6 +302,36 @@ pub fn compute_weights(
     out
 }
 
+/// [`compute_weights`] for a group under its selection, the weights every run path selects on: a frame that fails a
+/// gross bar ([`gross_fault`] under `selection`) sets no maximum (nor a [`WeightMode::Formula`] range), as a frame in
+/// `excluded` does not, and its weight is 0 on every channel. A grossly trailed frame's raw weight can be the group's
+/// largest (its streaks hold the light of round stars), and the 5 % floor ([`weight_gate`]) would then drop healthy
+/// frames; selection drops the gross frame itself under every weight mode ([`select_frames`]), and a path that keeps it
+/// in the stack anyway (a manual reference pin) gives it no weight, never a normalized weight over 1. Athenaeum #29: this
+/// is the path Athenaeum's run gave a frame its catalog had judged trailed (removed there with the catalog read).
+pub fn compute_group_weights(
+    inputs: &[WeightInput],
+    mode: WeightMode,
+    formula: &FormulaWeights,
+    excluded: &[bool],
+    selection: &SelectionConfig,
+) -> Vec<FrameWeight> {
+    let gross: Vec<bool> = inputs.iter().map(|i| gross_fault(i.measurement, selection).is_some()).collect();
+    let not_max: Vec<bool> = gross
+        .iter()
+        .enumerate()
+        .map(|(i, &g)| g || excluded.get(i).copied().unwrap_or(false))
+        .collect();
+    let mut out = compute_weights(inputs, mode, formula, &not_max);
+    for (w, _) in out.iter_mut().zip(&gross).filter(|(_, g)| **g) {
+        w.channels.fill(0.0);
+        w.normalized.fill(0.0);
+        w.mean = 0.0;
+        w.normalized_mean = 0.0;
+    }
+    out
+}
+
 /// The thresholds that exclude a frame from its group: a weight floor, optional limits on FWHM, eccentricity and
 /// star count, and the two gross bars on the frame's own Measure (grossly trailed, grossly defocused; Athenaeum #29,
 /// [`gross_fault`]). A stored config that lacks a field reads its default.
@@ -451,7 +481,7 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
 /// then the optional FWHM / eccentricity / star-count filters (frame-level:
 /// channel means for FWHM and eccentricity, the channel minimum for stars).
 /// `SelectionConfig::exclude_on_registration_failure` is not read here — see
-/// its own doc comment.
+/// its own doc comment. `weights` are [`compute_group_weights`]' under the same `cfg`, so a gross frame set no maximum.
 pub fn select_frames(
     inputs: &[WeightInput],
     weights: &[FrameWeight],
@@ -1185,6 +1215,52 @@ mod tests {
         let mild = with_facts(meas(&[1.0], 3.0, 0.1, 400, 5.0), 347, 0.30, 0.25, 0, 30);
         assert!(matches!(gross_fault(&mild, &loose), Some(GrossFault::Trailed { .. })));
         assert_eq!(gross_fault(&mild, &SelectionConfig::default()), None);
+    }
+
+    /// Athenaeum #29: a gross frame whose raw weight is the group's largest sets no maximum, under every weight mode, so a
+    /// healthy frame is not pushed under the 5 % floor by it; the gross frame weighs 0 and is dropped by its gross reason.
+    /// The same frames through `compute_weights` alone floor the healthy one (the premise). A bar switched off makes the
+    /// frame an ordinary one again: it sets the maximum.
+    #[test]
+    fn a_gross_frame_sets_no_maximum_and_never_floors_a_healthy_one() {
+        let ok = |w: f64| meas(&[w], 3.0, 0.1, 400, 5.0);
+        let mut ms = [
+            with_facts(ok(4.0), 347, 0.02, 0.0, 0, 30),
+            with_facts(ok(1.0), 347, 0.02, 0.0, 0, 30),
+            with_facts(ok(100.0), 347, 0.694, 0.92, 0, 30),
+        ];
+        // Noise weights: (scale / noise)^2, the trailed frame's largest by far.
+        for (m, noise) in ms.iter_mut().zip([0.005, 0.01, 0.0005]) {
+            m.channels[0].noise = noise;
+        }
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let cfg = SelectionConfig::default();
+        for mode in [WeightMode::PsfSignalWeight, WeightMode::PsfSnr, WeightMode::Noise, WeightMode::Formula] {
+            let plain = compute_weights(&inputs, mode, &FormulaWeights::default(), &[false; 3]);
+            if mode != WeightMode::Formula {
+                assert!(weight_gate(&plain[1], &cfg).is_some(), "{mode:?}: premise, the trailed frame floors frame 1");
+            }
+            let w = compute_group_weights(&inputs, mode, &FormulaWeights::default(), &[false; 3], &cfg);
+            assert_eq!(w[0].normalized_mean, 1.0, "{mode:?}: the healthy maximum");
+            assert!(weight_gate(&w[1], &cfg).is_none(), "{mode:?}: frame 1 clears the floor");
+            assert_eq!((w[2].mean, w[2].normalized_mean), (0.0, 0.0), "{mode:?}: the gross frame weighs 0");
+            assert!(w[2].channels.iter().chain(&w[2].normalized).all(|&v| v == 0.0), "{mode:?}");
+            let r = if defers_weight_gate(mode) {
+                select_frames_deferring_weight_gate(&inputs, &w, &[false; 3], &cfg)
+            } else {
+                select_frames(&inputs, &w, &[false; 3], &cfg)
+            };
+            assert_eq!((r[0].as_deref(), r[1].as_deref()), (None, None), "{mode:?}");
+            assert!(r[2].as_deref().is_some_and(is_gross_reason), "{mode:?}: {:?}", r[2]);
+        }
+        // the caller's exclusions still hold beside the gross bars
+        let w = compute_group_weights(&inputs, WeightMode::Noise, &FormulaWeights::default(), &[true, false, false], &cfg);
+        assert_eq!(w[1].normalized_mean, 1.0, "frame 0 excluded, frame 2 gross: frame 1 is the maximum");
+        // with the trail bar off the frame is an ordinary one and sets the maximum
+        let off = SelectionConfig { max_streak_share: None, ..cfg };
+        let w = compute_group_weights(&inputs, WeightMode::Noise, &FormulaWeights::default(), &[false; 3], &off);
+        assert_eq!(w[2].normalized_mean, 1.0);
+        assert!(weight_gate(&w[1], &off).is_some());
     }
 
     /// Athenaeum #29: a stored selection written before the gross bars reads their defaults; a stored `null` is off. An

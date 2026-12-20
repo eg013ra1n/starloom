@@ -28,6 +28,11 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   rings` (`TRAILED_REASON_PREFIX`, `DEFOCUSED_REASON_PREFIX`, `is_gross_reason`). No figure moves; the measure payload
   does (`MEASURE_STAGE_VERSION` 5), and the bars are hashed where selection is (the stack stage hash, the config hash),
   never in the Measure, registration or normalization subtrees.
+- **A gross frame sets no weight maximum and weighs 0** (Athenaeum issue #29): `weights::compute_group_weights` is
+  `compute_weights` under the group's `SelectionConfig`, the frames that fail a gross bar set no per-channel maximum (nor
+  a `Formula` range) and their weight is 0 on every channel, so a trailed frame whose raw weight is the group's largest
+  never pushes healthy frames under the 5 % floor, and a named reference kept despite the selection gives it no weight.
+  The pipeline's Measure and its weights after registration call it.
 - **The star limit never hands registration fewer stars than its budget** (issue #37). `stacking::measure::MeasureOptions`
   gains `block_floor` (rustafits' `BlockFloor`, `#[serde(default)]`: none when a payload lacks it): registration's budget
   and its two cuts, which the star limit's block must hold in fits registration keeps (`BlockFloor::keeps`, the one
@@ -123,6 +128,11 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   frame's result carries the warning "quad seed taken on the brightest N stars of each list". A frame whose whole lists
   seed keeps its result bit for bit. `ALIGN_VERSION` rises to 2 (cached registrations are redone once); every golden
   row keeps its checksum.
+
+### Removed
+
+- `ChannelMeasurement::withhold` (Athenaeum's run no longer withholds the figures of a frame its catalog judged; its one
+  caller is gone).
 
 ## [0.3.0] — 2026-11-29
 

@@ -31,7 +31,7 @@ use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::measure::ChannelMeasurement;
 use crate::stacking::psf_signal::{self, StarFit};
 use crate::stacking::run_helpers::map_scale;
-use crate::stacking::weights::{compute_weights, defers_weight_gate, weight_gate, FrameWeight, WeightInput};
+use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, WeightInput};
 
 /// `reason` of a fallback names "under 20 common stars"; the count it names is the module's.
 const _: () = assert!(common_set::COMMON_MIN_STARS == 20);
@@ -431,7 +431,9 @@ fn reweigh(
             })
             .collect();
         let excluded = vec![false; inputs.len()];
-        compute_weights(&inputs, cfg.measurement.weight_mode, &cfg.measurement.formula, &excluded)
+        // A member that fails a gross bar is a named reference kept despite the selection: it sets no maximum and
+        // weighs 0 (`compute_group_weights`), as at Measure.
+        compute_group_weights(&inputs, cfg.measurement.weight_mode, &cfg.measurement.formula, &excluded, &cfg.selection)
     });
     let weights: Vec<FrameWeight> = match recomputed {
         Some(w) => w,
