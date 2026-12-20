@@ -22,8 +22,10 @@ pub const MEASURE_REPORT_FILE: &str = "measure.json";
 /// The `format` tag.
 pub const MEASURE_REPORT_FORMAT: &str = "starloom-measure";
 /// The version. Another version is refused. Version 2 dropped `groupBeta` (the one yardstick has no group profile); a
-/// version 1 folder was measured by the two-pass model and is measured again.
-pub const MEASURE_REPORT_VERSION: u32 = 2;
+/// version 1 folder was measured by the two-pass model and is measured again. Version 3 added `foldedFrom` (the values a
+/// fold replaced, so a folded report is finished again under other gross bars exactly as a measured one is: Athenaeum
+/// issue #29, Codex r2); a version 2 folder is measured again.
+pub const MEASURE_REPORT_VERSION: u32 = 3;
 /// The columns of `measure.csv`, in order: one row per frame and channel, with the folded values.
 pub const MEASURE_CSV_COLUMNS: [&str; 18] = [
     "file",
@@ -63,6 +65,26 @@ pub struct GroupC {
     pub min: Option<f64>,
     /// The highest measured correction.
     pub max: Option<f64>,
+}
+
+/// A plane's values before the group's fold replaced them: the four a floored plane's stand-in aperture correction
+/// scales ([`ChannelMeasurement::take_group_c`](crate::stacking::measure::ChannelMeasurement::take_group_c)), so
+/// [`finish`](crate::pipeline::finish) can put them back exactly and fold again under other gross bars.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldedPlane {
+    /// The frame's index in [`MeasureReport::frames`].
+    pub frame: usize,
+    /// The plane (colour channel) of the frame's measurement.
+    pub plane: usize,
+    /// The plane's `tflux` before the fold.
+    pub tflux: f64,
+    /// The plane's `tmean_flux` before the fold.
+    pub tmean_flux: f64,
+    /// The plane's `psf_signal_weight` before the fold.
+    pub psf_signal_weight: f64,
+    /// The plane's `psf_snr` before the fold.
+    pub psf_snr: f64,
 }
 
 /// One frame's row.
@@ -107,10 +129,15 @@ pub struct MeasureReport {
     /// One row per frame, in the pipeline's frame order (P2-R10).
     pub frames: Vec<MeasureFrame>,
     /// Whether the group's aperture-correction fold is already applied to the measurements: `false` in everything
-    /// `measure` stores and returns, `true` in what [`finish`](crate::pipeline::finish) returns. `finish` folds a
-    /// report once and leaves a folded one as it is (a second fold would scale the substituted planes again).
+    /// `measure` stores and returns, `true` in what [`finish`](crate::pipeline::finish) returns. `finish` puts a folded
+    /// report back to its measured values ([`Self::folded_from`]) and folds it again under its own config, because the
+    /// fold depends on the frames the selection's gross bars leave out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folded: bool,
+    /// The values the fold replaced, one record per substituted plane; empty in an unfolded report and when the fold
+    /// substituted nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_from: Vec<FoldedPlane>,
     /// The folder the report was read from (`<work>/measure/` for a report `measure` left), which holds its `fits/`
     /// folder of `.athf` files: a stage that reads the report from another working folder reads Measure's star fits
     /// from there, not from its own. Not stored: `measure.json` holds no path of its own folder, so a copied or moved
@@ -134,6 +161,7 @@ impl MeasureReport {
             group_c: Vec::new(),
             frames: Vec::new(),
             folded: false,
+            folded_from: Vec::new(),
             source_dir: None,
         }
     }

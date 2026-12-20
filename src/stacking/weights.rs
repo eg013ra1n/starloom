@@ -360,10 +360,14 @@ pub struct SelectionConfig {
     /// 70002, s 0.465, and keeps every frame production stacked there, s 0.30 at most: Athenaeum #29's research note,
     /// bars B1 and B2). `None` = the trail bar is off.
     pub max_streak_share: Option<f64>,
-    /// The gross trail bar's cover: the share of the field's cells that hold a star (of the 8 × 8) the streaks must be the
-    /// majority in, at 5 judged seeds or more a cell (`ChannelMeasurement::streak_cover`), so a satellite, a comet's tail or a tree edge (streaks on a line or in a
-    /// region) does not make a frame trailed. Range 0.2 to 0.8; default 0.30 (#29's research note: the satellite frames
-    /// read 0.22 at most, the gross trails 0.38 at least). Read only when [`Self::max_streak_share`] is set.
+    /// The gross trail bar's cover: the share of the field's area (of the 8 × 8 equal cells, all 64 counted) where the
+    /// streaks are the majority, a cell counting at 5 judged seeds or more (`ChannelMeasurement::streak_cover`), so a
+    /// satellite, a comet's tail or a tree edge (streaks on a line or in a region) does not make a frame trailed: a
+    /// straight line crosses at most 15 cells of the grid, so one line reads at most 15 / 64 = 0.234 whatever the field's
+    /// density. Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (#29's research note, re-read
+    /// on the 64-cell cover: the satellite frames read 0.17 at most, the gross trails 0.34 at least). A sparse field (few
+    /// cells with 5 judged seeds) cannot read as grossly trailed: it is left to the label and the user, the safe side.
+    /// Read only when [`Self::max_streak_share`] is set.
     pub streak_cover: f64,
     /// The gross defocus bar (Athenaeum #29): a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`]
     /// stars is grossly defocused when more than this share of them are rings (`ChannelMeasurement::rings` of

@@ -11,7 +11,7 @@ One star list per frame (issue #5) and a registration fix (issue #4). The first 
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
 `MEASURE_VERSION` 11, its `MeasureOptions::block_floor` and its streak facts (`PlaneMeasurement::judged`, `streak_share`, `streak_cover`). Versions that move: `MEASURE_STAGE_VERSION` 5 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37, 5 = the channel carries the gross facts, issue #29), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
-`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 2 and `NORMALIZE_REPORT_VERSION` 3;
+`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 3 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
 ### Changed
@@ -22,12 +22,18 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   `ringTested` (a payload written before them reads 0 / `null`: no gross bar). `weights::gross_fault` says which bar a
   frame fails (`GrossFault::Trailed` / `Defocused`): trailed at `GROSS_TRAIL_MIN_JUDGED` (100) judged seeds or more,
   a streak share over `SelectionConfig::max_streak_share` (default 0.40, `None` = off) and a cover over `streak_cover`
-  (default 0.30); defocused at `GROSS_DEFOCUS_MIN_TESTED` (10) tested stars or more and a ring share over
+  (default 0.30, range 0.25 to 0.8: the cells with 5 judged seeds or more and a streak share over one half, as a share
+  of all 64 cells of the 8 × 8 grid, so one straight line reads at most 15 / 64 = 0.234 and a sparse field cannot read as
+  grossly trailed); defocused at `GROSS_DEFOCUS_MIN_TESTED` (10) tested stars or more and a ring share over
   `max_ring_share` (default 0.5, `None` = off). A stored selection without the fields reads the defaults. The reasons
   read `trailed: streaks 0.69 of 347 judged stars, over 0.92 of the field` and `defocused: 18 of 30 tested stars are
   rings` (`TRAILED_REASON_PREFIX`, `DEFOCUSED_REASON_PREFIX`, `is_gross_reason`). No figure moves; the measure payload
   does (`MEASURE_STAGE_VERSION` 5), and the bars are hashed where selection is (the stack stage hash, the config hash),
   never in the Measure, registration or normalization subtrees.
+  `MEASURE_REPORT_VERSION` 3: a folded report (`finish`'s result) records the values the fold replaced
+  (`MeasureReport::folded_from`), and `finish` puts them back and folds again under its own selection, so finishing a
+  folded result under other gross bars gives exactly what finishing the measured report under those bars gives (the fold
+  leaves a gross frame out of the donation and the take); a version 2 `measure.json` is refused and measured again.
 - **A gross frame sets no weight maximum and weighs 0** (Athenaeum issue #29): `weights::compute_group_weights` is
   `compute_weights` under the group's `SelectionConfig`, the frames that fail a gross bar set no per-channel maximum (nor
   a `Formula` range) and their weight is 0 on every channel, so a trailed frame whose raw weight is the group's largest

@@ -30,7 +30,7 @@ pub use manifest::{
     MANIFEST_FILE, MANIFEST_FORMAT, MANIFEST_VERSION, TMP_DIR,
 };
 pub use measure_report::{
-    GroupC, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS, MEASURE_REPORT_FILE, MEASURE_REPORT_FORMAT,
+    FoldedPlane, GroupC, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS, MEASURE_REPORT_FILE, MEASURE_REPORT_FORMAT,
     MEASURE_REPORT_VERSION,
 };
 pub use normalize::{
@@ -357,9 +357,9 @@ mod tests {
             back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits),
             report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits)
         );
-        set_version(&path, 3);
+        set_version(&path, 2);
         let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
-        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads 2")), "{text}");
+        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 2, this build reads 3")), "{text}");
 
         // The transforms: the PixelMap of `to_json` comes back bit-equal.
         let report = transforms_report(work);
