@@ -459,6 +459,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.normalization.local.scale, 768);
         assert_eq!(cfg.registration.tps_smoothing, crate::stacking::config::MAX_TPS_SMOOTHING);
+        // Athenaeum #29 part 2, review r1: the selection's ranges, as every Athenaeum entry point resolves them.
+        let (cfg, _) = effective_config(None, None, &set("selection.maxElongationPx", "0")).unwrap();
+        assert_eq!(cfg.selection.max_elongation_px, Some(crate::stacking::config::ELONGATION_PX_RANGE.0));
     }
 
     /// Recommendation A: every key the config does not read is named, as a dotted path; a whole Athenaeum config

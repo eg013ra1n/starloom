@@ -687,7 +687,7 @@ pub const MAX_TPS_SMOOTHING: f64 = 10.0;
 
 /// The algorithm half of Athenaeum's config resolution (its `resolve_config` runs the app half, the grouping clamps
 /// and the version, then this): the `tpsSmoothing` clamp, the large-scale filter's two integer clamps, then
-/// [`resolve_ln_fields`] (the LN fields and the detection-threshold clamp). A value out of range is clamped with one
+/// [`resolve_ln_fields`] (the selection's ranges, the LN fields and the detection-threshold clamp). A value out of range is clamped with one
 /// `warn!` each. Idempotent. A config resolved here runs and hashes as Athenaeum would run and hash it.
 pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
     config.registration.tps_smoothing = clamp_tps_smoothing(config.registration.tps_smoothing);
@@ -720,7 +720,6 @@ pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
         );
         config.integration.large_scale.growth = MAX_GROWTH;
     }
-    resolve_selection_bars(&mut config.selection);
     resolve_ln_fields(config);
 }
 
@@ -763,9 +762,12 @@ fn resolve_selection_bars(sel: &mut SelectionConfig) {
     }
 }
 
-/// L-9 and the spec §6 clamps for the LN fields (and the `detectionThreshold` clamp), on any config that came from
-/// storage or from a caller (a stored config, a plan override, a decoded user preset). Idempotent.
+/// L-9 and the spec §6 clamps for the LN fields (and the `detectionThreshold` clamp), and the selection's ranges (the
+/// gross bars and the elongation cap, Athenaeum #29 part 2 review r1), on any config that came from storage or from a
+/// caller (a stored config, a plan override, a decoded user preset, the CLI's `--set`): every entry point resolves the
+/// selection alike. Idempotent.
 pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
+    resolve_selection_bars(&mut config.selection);
     // The threshold clamp rides the same shared resolver, so a plan override or
     // a decoded preset cannot carry an out-of-range value past resolve_config.
     config.measurement.detection_threshold = clamp_detection_threshold(config.measurement.detection_threshold);
@@ -1032,6 +1034,12 @@ mod tests {
         let once = cfg.clone();
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg, once);
+        // Review r1: the shared path (a plan override, a decoded preset) clamps the selection too.
+        let mut shared = AlgorithmConfig::default();
+        shared.selection.max_elongation_px = Some(0.0);
+        shared.selection.max_streak_share = Some(0.9);
+        resolve_ln_fields(&mut shared);
+        assert_eq!((shared.selection.max_elongation_px, shared.selection.max_streak_share), (Some(0.1), Some(0.75)));
     }
 
     /// The six keys the measurement section lost (the one yardstick, #5): a stored config that carries them still

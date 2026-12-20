@@ -33,6 +33,13 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   gains `elongationPx` (`MEASURE_STAGE_VERSION` 6) and `measure.json` carries it (`MEASURE_REPORT_VERSION` 5: a version
   4 file is measured again); no figure moves, and the selection's bars stay out of the Measure, registration and
   normalization subtrees. The pipeline and the CLI keep nothing.
+  After review: `weights::selection_drop(input, weight, selection, defers_weight_gate)` is the selection's verdict on
+  one frame as a `FrameDrop` (`select_frames` and the deferring selection return its text), and `DropKind` gains
+  `WeightFloor` (the weight gate: the frame's weight over the best, the fraction as the bar) and `NoWeight` (a missing
+  weight input); `weights::keep_takes(measurement, psf_family)` is the one rule for whether a stored keep takes (not for
+  a frame that did not measure under the PSF family); and `resolve_ln_fields`, the path every entry point shares, now
+  clamps the selection's ranges, so a plan override or a decoded preset resolves them as `resolve_algorithm` does. No
+  output bit moves.
 - **Selection drops a grossly trailed or grossly defocused frame by its own Measure** (Athenaeum issue #29), under every
   weight mode and before "not measured", so a gross frame is told from a sparse one. Stacking's Measure asks for the
   ring census, and `ChannelMeasurement` carries the frame's one list's `judged`, `streakShare`, `streakCover`, `rings` and

@@ -78,7 +78,8 @@ pub struct WeightInput<'a> {
     /// The user keeps this frame (Athenaeum #29 part 2): the gross bars and the four caps (FWHM, eccentricity,
     /// elongation, stars) are waived for it, in the selection ([`select_frames`]) and in the weights (a gross frame that
     /// is kept sets the weight maximum like any frame, [`compute_group_weights`]). Keeping never waives the manual
-    /// exclusion, a missing weight, "not measured" under the PSF family, or the weight gate.
+    /// exclusion, a missing weight, "not measured" under the PSF family, or the weight gate. Set it only for a stored keep
+    /// that takes ([`keep_takes`]).
     pub kept: bool,
 }
 
@@ -493,7 +494,9 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
     None
 }
 
-/// Which per-frame rule drops a frame ([`FrameDrop`]): the two gross bars, a figure the frame lacks, and the four caps.
+/// Which rule drops a frame ([`FrameDrop`]): the two gross bars, a figure the frame lacks, the four caps (the per-frame
+/// rules of [`measurement_drop`]), and the two group rules of the selection ([`selection_drop`]): the weight floor and a
+/// missing weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -512,6 +515,13 @@ pub enum DropKind {
     Elongation,
     /// The star-count floor ([`SelectionConfig::min_stars`]).
     Stars,
+    /// The weight floor ([`weight_gate`], [`SelectionConfig::min_weight_fraction`] of the group's best; under the PSF
+    /// family at Measure, a weight of zero): the figure is the frame's weight over the group's best, the bar the
+    /// fraction. A keep never waives it.
+    WeightFloor,
+    /// The frame has no weight: its weight input is missing (an exposure or keyword) or none was computed. Neither figure
+    /// is set. A keep never waives it.
+    NoWeight,
 }
 
 /// A frame the selection drops for its own Measure (Athenaeum #29 part 2): the rule, the frame's figure, the bar it
@@ -613,6 +623,14 @@ fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
     None
 }
 
+/// Whether a keep the user stored on a frame takes (Athenaeum #29 part 2, review r1): `false` for a frame whose star list
+/// did not measure under the PSF family (`psf_family`, [`defers_weight_gate`]), which has no weight to stack with, `true`
+/// otherwise. The one rule for every reader of a keep: [`WeightInput::kept`] is a stored keep that takes, the aperture
+/// correction's fold treats only such a frame as kept, and a plan marks only such a drop kept.
+pub fn keep_takes(m: &FrameMeasurement, psf_family: bool) -> bool {
+    !(psf_family && !m.is_measured())
+}
+
 /// Why the frame's own Measure drops it under `cfg`, `None` when it passes (Athenaeum #29 part 2): the per-frame rules
 /// of the selection in its order, the gross bars ([`gross_fault`]), "not measured" when `psf_family` (the weight mode
 /// weighs on the star list, [`defers_weight_gate`]), then the caps (FWHM, eccentricity, elongation, stars). It never reads
@@ -637,7 +655,7 @@ pub fn select_frames(
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
 ) -> Vec<Option<String>> {
-    select_with(inputs, weights, manual_excluded, cfg, weight_gate, false)
+    select_with(inputs, weights, manual_excluded, cfg, false)
 }
 
 /// [`select_frames`] with the weight gate deferred (Plan D D1w, ruling PD-5): the PSF-family weights are recomputed on the
@@ -650,7 +668,7 @@ pub fn select_frames_deferring_weight_gate(
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
 ) -> Vec<Option<String>> {
-    select_with(inputs, weights, manual_excluded, cfg, deferred_weight_gate, true)
+    select_with(inputs, weights, manual_excluded, cfg, true)
 }
 
 fn select_with(
@@ -658,7 +676,6 @@ fn select_with(
     weights: &[FrameWeight],
     manual_excluded: &[bool],
     cfg: &SelectionConfig,
-    gate: fn(&FrameWeight, &SelectionConfig) -> Option<String>,
     defers: bool,
 ) -> Vec<Option<String>> {
     inputs
@@ -668,35 +685,50 @@ fn select_with(
             if manual_excluded.get(i).copied().unwrap_or(false) {
                 return Some("excluded manually".to_string());
             }
-            let Some(w) = weights.get(i) else {
-                return Some("no weight computed".to_string());
-            };
-            if let Some(m) = &w.missing {
-                return Some(m.clone());
-            }
-            let m = inp.measurement;
-            // A gross frame is dropped under every weight mode, before "not measured", so its reason tells it from a
-            // sparse frame (Athenaeum #29). A frame the user keeps waives the gross bars and the caps below.
-            if !inp.kept {
-                if let Some(drop) = gross_drop(m, cfg) {
-                    return Some(drop.reason());
-                }
-            }
-            // The PSF family weighs on the star list; a frame whose list did not measure it has no PSF signal to weigh.
-            if let Some(drop) = psf_not_measured(m, defers) {
-                return Some(drop.reason());
-            }
-            if let Some(reason) = gate(w, cfg) {
-                return Some(reason);
-            }
-            if !inp.kept {
-                if let Some(drop) = cap_drop(m, cfg) {
-                    return Some(drop.reason());
-                }
-            }
-            None
+            selection_drop(inp, weights.get(i), cfg, defers).map(|drop| drop.text)
         })
         .collect()
+}
+
+/// The selection's verdict on one frame that is not excluded manually, as a [`FrameDrop`] (Athenaeum #29 part 2, review
+/// r1): what [`select_frames`] (`defers_weight_gate` false) or [`select_frames_deferring_weight_gate`] (true) returns for
+/// it, rule and figures included; the drop's text is the selection's reason. In order: a missing weight
+/// ([`DropKind::NoWeight`]), the gross bars unless kept, "not measured" under the deferring selection, the weight gate
+/// ([`DropKind::WeightFloor`]), then the four caps unless kept. `w` is the frame's [`compute_group_weights`] entry.
+pub fn selection_drop(
+    inp: &WeightInput,
+    w: Option<&FrameWeight>,
+    cfg: &SelectionConfig,
+    defers_weight_gate: bool,
+) -> Option<FrameDrop> {
+    let Some(w) = w else {
+        return Some(FrameDrop::of(DropKind::NoWeight, None, None, "no weight computed".to_string()));
+    };
+    if let Some(m) = &w.missing {
+        return Some(FrameDrop::of(DropKind::NoWeight, None, None, m.clone()));
+    }
+    let m = inp.measurement;
+    // A gross frame is dropped under every weight mode, before "not measured", so its reason tells it from a
+    // sparse frame (Athenaeum #29). A frame the user keeps waives the gross bars and the caps below.
+    if !inp.kept {
+        if let Some(drop) = gross_drop(m, cfg) {
+            return Some(drop);
+        }
+    }
+    // The PSF family weighs on the star list; a frame whose list did not measure it has no PSF signal to weigh.
+    if let Some(drop) = psf_not_measured(m, defers_weight_gate) {
+        return Some(drop);
+    }
+    let gate = if defers_weight_gate { deferred_weight_gate(w, cfg) } else { weight_gate(w, cfg) };
+    if let Some(text) = gate {
+        return Some(FrameDrop::of(DropKind::WeightFloor, Some(w.normalized_mean), Some(cfg.min_weight_fraction), text));
+    }
+    if !inp.kept {
+        if let Some(drop) = cap_drop(m, cfg) {
+            return Some(drop);
+        }
+    }
+    None
 }
 
 /// The weight floor of [`select_frames`] (spec §4.2): why a frame's normalized weight is below
@@ -1589,6 +1621,61 @@ mod tests {
         let s = measurement_drop(&cases[11].1, &cfgs[2], false).unwrap();
         assert_eq!((s.kind, s.value, s.bar), (DropKind::Stars, Some(1500.6), Some(1501.0)));
         assert_eq!(serde_json::to_value(DropKind::NotMeasured).unwrap(), serde_json::json!("notMeasured"));
+    }
+
+    /// Athenaeum #29 part 2, review r1: `selection_drop` is the selection's verdict with its rule. Its text is
+    /// `select_frames`' reason (and the deferring selection's) for every frame; a frame under the weight floor is a
+    /// `WeightFloor` drop (its weight over the best, the fraction as the bar), a missing exposure a `NoWeight` drop.
+    /// `keep_takes` refuses a keep only to a frame that did not measure under the PSF family.
+    #[test]
+    fn selection_drop_names_the_floor_and_a_missing_weight() {
+        let ms = [
+            meas(&[1.0], 3.0, 0.1, 100, 5.0),
+            meas(&[0.02], 3.0, 0.1, 100, 5.0),
+            meas(&[0.0], 3.0, 0.1, 100, 5.0),
+            with_facts(meas(&[1.0], 3.0, 0.1, 100, 5.0), 347, 0.694, 0.92, 0, 30),
+            meas(&[1.0], 6.0, 0.1, 100, 5.0),
+        ];
+        let cfg = SelectionConfig { max_fwhm_px: Some(4.0), ..Default::default() };
+        for (mode, defers) in [(WeightMode::PsfSignalWeight, true), (WeightMode::Noise, false), (WeightMode::PsfSignalWeight, false)] {
+            let inputs: Vec<WeightInput> = ms.iter().map(input).collect();
+            let w = compute_group_weights(&inputs, mode, &FormulaWeights::default(), &[false; 5], &cfg);
+            let texts = if defers {
+                select_frames_deferring_weight_gate(&inputs, &w, &[false; 5], &cfg)
+            } else {
+                select_frames(&inputs, &w, &[false; 5], &cfg)
+            };
+            for (i, inp) in inputs.iter().enumerate() {
+                let drop = selection_drop(inp, w.get(i), &cfg, defers);
+                assert_eq!(drop.map(|d| d.text), texts[i], "{mode:?} defers {defers}, frame {i}");
+            }
+        }
+        let inputs: Vec<WeightInput> = ms.iter().map(input).collect();
+        let w = compute_group_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 5], &cfg);
+        let floor = selection_drop(&inputs[1], Some(&w[1]), &cfg, false).unwrap();
+        assert_eq!((floor.kind, floor.value, floor.bar), (DropKind::WeightFloor, Some(w[1].normalized_mean), Some(0.05)));
+        assert!(floor.text.starts_with("weight 0.020 below 0.05"), "{}", floor.text);
+        let zero = selection_drop(&inputs[2], Some(&w[2]), &cfg, true).unwrap();
+        assert_eq!((zero.kind, zero.text.as_str()), (DropKind::WeightFloor, "weight 0: no PSF signal"));
+        assert_eq!(selection_drop(&inputs[1], Some(&w[1]), &cfg, true), None, "the deferring selection keeps a low weight");
+        assert_eq!(selection_drop(&inputs[0], None, &cfg, false).map(|d| (d.kind, d.text)), Some((DropKind::NoWeight, "no weight computed".to_string())));
+        let bare = [WeightInput { exposure_s: None, ..input(&ms[0]) }];
+        let no_exposure = compute_group_weights(&bare, WeightMode::Exposure, &FormulaWeights::default(), &[false], &cfg);
+        let missing = selection_drop(&bare[0], Some(&no_exposure[0]), &cfg, false).unwrap();
+        assert_eq!((missing.kind, missing.value, missing.bar), (DropKind::NoWeight, None, None));
+        assert_eq!(Some(missing.text), no_exposure[0].missing);
+        let unmeasured = {
+            let mut m = meas(&[1.0], 3.0, 0.1, 100, 5.0);
+            for c in &mut m.channels {
+                (c.fwhm_px, c.eccentricity) = (None, None);
+            }
+            m
+        };
+        assert!(!keep_takes(&unmeasured, true));
+        assert!(keep_takes(&unmeasured, false));
+        assert!(keep_takes(&ms[3], true), "a gross frame that measures is keepable");
+        assert_eq!(serde_json::to_value(DropKind::WeightFloor).unwrap(), serde_json::json!("weightFloor"));
+        assert_eq!(serde_json::to_value(DropKind::NoWeight).unwrap(), serde_json::json!("noWeight"));
     }
 
     /// Athenaeum #29 part 2: a stored selection without the elongation cap reads `None`; a stored value round-trips.
