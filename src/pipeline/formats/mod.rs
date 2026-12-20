@@ -361,7 +361,7 @@ mod tests {
         // version 3 held the fold's record at report level: refused, measured again (a folded v3 file would fold twice)
         set_version(&path, 3);
         let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
-        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads 4")), "{text}");
+        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads {MEASURE_REPORT_VERSION}")), "{text}");
 
         // The transforms: the PixelMap of `to_json` comes back bit-equal.
         let report = transforms_report(work);

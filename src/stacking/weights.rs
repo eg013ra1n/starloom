@@ -75,6 +75,11 @@ pub struct WeightInput<'a> {
     pub exposure_s: Option<f64>,
     /// The configured keyword's value, for `WeightMode::Keyword`.
     pub keyword_value: Option<f64>,
+    /// The user keeps this frame (Athenaeum #29 part 2): the gross bars and the four caps (FWHM, eccentricity,
+    /// elongation, stars) are waived for it, in the selection ([`select_frames`]) and in the weights (a gross frame that
+    /// is kept sets the weight maximum like any frame, [`compute_group_weights`]). Keeping never waives the manual
+    /// exclusion, a missing weight, "not measured" under the PSF family, or the weight gate.
+    pub kept: bool,
 }
 
 /// A frame's stacking weight: per colour channel, raw and divided by the group's best, plus the channel mean.
@@ -308,7 +313,8 @@ pub fn compute_weights(
 /// largest (its streaks hold the light of round stars), and the 5 % floor ([`weight_gate`]) would then drop healthy
 /// frames; selection drops the gross frame itself under every weight mode ([`select_frames`]), and a path that keeps it
 /// in the stack anyway (a manual reference pin) gives it no weight, never a normalized weight over 1. Athenaeum #29: this
-/// is the path Athenaeum's run gave a frame its catalog had judged trailed (removed there with the catalog read).
+/// is the path Athenaeum's run gave a frame its catalog had judged trailed (removed there with the catalog read). A frame
+/// the user keeps ([`WeightInput::kept`]) is no gross frame here: it sets the maximum and weighs like any other.
 pub fn compute_group_weights(
     inputs: &[WeightInput],
     mode: WeightMode,
@@ -316,7 +322,7 @@ pub fn compute_group_weights(
     excluded: &[bool],
     selection: &SelectionConfig,
 ) -> Vec<FrameWeight> {
-    let gross: Vec<bool> = inputs.iter().map(|i| gross_fault(i.measurement, selection).is_some()).collect();
+    let gross: Vec<bool> = inputs.iter().map(|i| !i.kept && gross_fault(i.measurement, selection).is_some()).collect();
     let not_max: Vec<bool> = gross
         .iter()
         .enumerate()
@@ -348,6 +354,10 @@ pub struct SelectionConfig {
     pub max_eccentricity: Option<f64>,
     /// Exclude a frame whose lowest per-channel fitted-star count is below this; `None` = no limit.
     pub min_stars: Option<usize>,
+    /// Exclude a frame whose mean elongation over its channels exceeds this, in image pixels (the smear: each star's
+    /// long-axis FWHM less its short-axis FWHM, the shape voters' median, `ChannelMeasurement::elongation_px`); range
+    /// 0.1 to 20 px (Athenaeum #29 part 2); `None` = no limit (the default). A stored config without the field reads `None`.
+    pub max_elongation_px: Option<f64>,
     /// A frame whose registration failed is dropped from its group (spec
     /// §9.2). Read by the run orchestration, not by [`select_frames`] —
     /// this stage has no registration outcome to check, so the field is
@@ -387,6 +397,7 @@ impl Default for SelectionConfig {
             max_fwhm_px: None,
             max_eccentricity: None,
             min_stars: None,
+            max_elongation_px: None,
             exclude_on_registration_failure: true,
             max_streak_share: Some(DEFAULT_MAX_STREAK_SHARE),
             streak_cover: DEFAULT_STREAK_COVER,
@@ -482,11 +493,142 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
     None
 }
 
+/// Which per-frame rule drops a frame ([`FrameDrop`]): the two gross bars, a figure the frame lacks, and the four caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum DropKind {
+    /// The gross trail bar ([`SelectionConfig::max_streak_share`]).
+    Trailed,
+    /// The gross defocus bar ([`SelectionConfig::max_ring_share`]).
+    Defocused,
+    /// The frame's star list did not measure (under the PSF family), or a set cap met an absent figure.
+    NotMeasured,
+    /// The FWHM cap ([`SelectionConfig::max_fwhm_px`]).
+    Fwhm,
+    /// The eccentricity cap ([`SelectionConfig::max_eccentricity`]).
+    Eccentricity,
+    /// The elongation cap ([`SelectionConfig::max_elongation_px`]).
+    Elongation,
+    /// The star-count floor ([`SelectionConfig::min_stars`]).
+    Stars,
+}
+
+/// A frame the selection drops for its own Measure (Athenaeum #29 part 2): the rule, the frame's figure, the bar it
+/// crossed, and the reason text the selection gives ([`FrameDrop::reason`]). The run and the plan read the same
+/// judgement ([`measurement_drop`]), so they cannot diverge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct FrameDrop {
+    /// The rule.
+    pub kind: DropKind,
+    /// The frame's figure the rule read: the streak share, the ring share (rings over tested), the FWHM in px, the
+    /// eccentricity, the elongation in px, the weighted star count; `None` for [`DropKind::NotMeasured`] (the figure is
+    /// absent).
+    pub value: Option<f64>,
+    /// The bar the figure crossed: [`SelectionConfig::max_streak_share`], [`SelectionConfig::max_ring_share`], the cap or
+    /// the floor; `None` for [`DropKind::NotMeasured`] under the PSF family (no bar), the cap's own value when a set cap
+    /// met an absent figure.
+    pub bar: Option<f64>,
+    /// The exact reason text ([`Self::reason`]): it names facts the two figures above do not (the judged seeds and the
+    /// cover of a trail, the rings and tested stars of a defocus, the rounded count of a star floor).
+    pub text: String,
+}
+
+impl FrameDrop {
+    /// The selection's reason text for this drop, exactly as `select_frames` gives it.
+    pub fn reason(&self) -> String {
+        self.text.clone()
+    }
+
+    fn of(kind: DropKind, value: Option<f64>, bar: Option<f64>, text: String) -> FrameDrop {
+        FrameDrop { kind, value, bar, text }
+    }
+}
+
+/// The gross bars of the frame's own Measure as a [`FrameDrop`] (trailed first).
+fn gross_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
+    Some(match gross_fault(m, cfg)? {
+        fault @ GrossFault::Trailed { share, .. } => {
+            FrameDrop::of(DropKind::Trailed, Some(share), cfg.max_streak_share, fault.reason())
+        }
+        fault @ GrossFault::Defocused { rings, tested } => {
+            FrameDrop::of(DropKind::Defocused, Some(f64::from(rings) / f64::from(tested)), cfg.max_ring_share, fault.reason())
+        }
+    })
+}
+
+/// A frame whose list did not measure, under the PSF family (which weighs on the star list).
+fn psf_not_measured(m: &FrameMeasurement, psf_family: bool) -> Option<FrameDrop> {
+    (psf_family && !m.is_measured()).then(|| FrameDrop::of(DropKind::NotMeasured, None, None, NOT_MEASURED.to_string()))
+}
+
+/// The four caps, in the selection's order (FWHM, eccentricity, elongation, stars). A set cap never passes an absent
+/// figure (spec 5.2): the frame is left out as not measured (carrying the cap as the bar).
+fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
+    let not_measured = |bar: f64| FrameDrop::of(DropKind::NotMeasured, None, Some(bar), NOT_MEASURED.to_string());
+    if let Some(max) = cfg.max_fwhm_px {
+        match m.mean_fwhm_px_measured() {
+            None => return Some(not_measured(max)),
+            Some(f) if f > max => {
+                return Some(FrameDrop::of(DropKind::Fwhm, Some(f), Some(max), format!("FWHM {f:.2} px above {max:.2}")))
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(max) = cfg.max_eccentricity {
+        match m.mean_eccentricity_measured() {
+            None => return Some(not_measured(max)),
+            Some(e) if e > max => {
+                return Some(FrameDrop::of(DropKind::Eccentricity, Some(e), Some(max), format!("eccentricity {e:.2} above {max:.2}")))
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(max) = cfg.max_elongation_px {
+        match m.mean_elongation_px_measured() {
+            None => return Some(not_measured(max)),
+            Some(e) if e > max => {
+                return Some(FrameDrop::of(
+                    DropKind::Elongation,
+                    Some(e),
+                    Some(max),
+                    format!("elongation {e:.2} px above {max:.2}"),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(min) = cfg.min_stars {
+        // The comparison reads the weighted count unrounded (F3 #15); only the count shown is rounded, and a
+        // count that rounds up to the minimum is shown with its decimal so the reason does not read as met.
+        let s = m.min_stars_weighted();
+        if s < min as f64 {
+            let shown = m.min_stars();
+            let text = if shown >= min { format!("{s:.1} stars below {min}") } else { format!("{shown} stars below {min}") };
+            return Some(FrameDrop::of(DropKind::Stars, Some(s), Some(min as f64), text));
+        }
+    }
+    None
+}
+
+/// Why the frame's own Measure drops it under `cfg`, `None` when it passes (Athenaeum #29 part 2): the per-frame rules
+/// of the selection in its order, the gross bars ([`gross_fault`]), "not measured" when `psf_family` (the weight mode
+/// weighs on the star list, [`defers_weight_gate`]), then the caps (FWHM, eccentricity, elongation, stars). It never reads
+/// the manual exclusion, a missing weight, the weight gate or a frame the user keeps: the plan reports the drop and
+/// marks it kept itself. [`select_frames`] runs these same rules, with the weight gate between "not measured" and the caps.
+pub fn measurement_drop(m: &FrameMeasurement, cfg: &SelectionConfig, psf_family: bool) -> Option<FrameDrop> {
+    gross_drop(m, cfg).or_else(|| psf_not_measured(m, psf_family)).or_else(|| cap_drop(m, cfg))
+}
+
 /// One exclusion reason per frame (`None` = included), checked in the
 /// spec's order: manual exclusion, missing weight input, the gross bars
 /// ([`gross_fault`], under every weight mode), the weight gate,
-/// then the optional FWHM / eccentricity / star-count filters (frame-level:
-/// channel means for FWHM and eccentricity, the channel minimum for stars).
+/// then the optional FWHM / eccentricity / elongation / star-count filters (frame-level:
+/// channel means for FWHM, eccentricity and elongation, the channel minimum for stars). A frame
+/// the user keeps ([`WeightInput::kept`]) skips the gross bars and the four filters. The per-frame rules are
+/// [`measurement_drop`]'s.
 /// `SelectionConfig::exclude_on_registration_failure` is not read here — see
 /// its own doc comment. `weights` are [`compute_group_weights`]' under the same `cfg`, so a gross frame set no maximum.
 pub fn select_frames(
@@ -534,39 +676,22 @@ fn select_with(
             }
             let m = inp.measurement;
             // A gross frame is dropped under every weight mode, before "not measured", so its reason tells it from a
-            // sparse frame (Athenaeum #29).
-            if let Some(fault) = gross_fault(m, cfg) {
-                return Some(fault.reason());
+            // sparse frame (Athenaeum #29). A frame the user keeps waives the gross bars and the caps below.
+            if !inp.kept {
+                if let Some(drop) = gross_drop(m, cfg) {
+                    return Some(drop.reason());
+                }
             }
             // The PSF family weighs on the star list; a frame whose list did not measure it has no PSF signal to weigh.
-            if defers && !m.is_measured() {
-                return Some(NOT_MEASURED.to_string());
+            if let Some(drop) = psf_not_measured(m, defers) {
+                return Some(drop.reason());
             }
             if let Some(reason) = gate(w, cfg) {
                 return Some(reason);
             }
-            // A set cap never passes an absent figure (spec 5.2): the frame is left out as not measured.
-            if let Some(max) = cfg.max_fwhm_px {
-                match m.mean_fwhm_px_measured() {
-                    None => return Some(NOT_MEASURED.to_string()),
-                    Some(f) if f > max => return Some(format!("FWHM {f:.2} px above {max:.2}")),
-                    Some(_) => {}
-                }
-            }
-            if let Some(max) = cfg.max_eccentricity {
-                match m.mean_eccentricity_measured() {
-                    None => return Some(NOT_MEASURED.to_string()),
-                    Some(e) if e > max => return Some(format!("eccentricity {e:.2} above {max:.2}")),
-                    Some(_) => {}
-                }
-            }
-            if let Some(min) = cfg.min_stars {
-                // The comparison reads the weighted count unrounded (F3 #15); only the count shown is rounded, and a
-                // count that rounds up to the minimum is shown with its decimal so the reason does not read as met.
-                let s = m.min_stars_weighted();
-                if s < min as f64 {
-                    let shown = m.min_stars();
-                    return Some(if shown >= min { format!("{s:.1} stars below {min}") } else { format!("{shown} stars below {min}") });
+            if !inp.kept {
+                if let Some(drop) = cap_drop(m, cfg) {
+                    return Some(drop.reason());
                 }
             }
             None
@@ -823,6 +948,7 @@ mod tests {
                     common_stars: None,
                     fwhm_px: Some(fwhm),
                     eccentricity: Some(ecc),
+                    elongation_px: None,
                     tflux: 1.0,
                     tmean_flux: 1.0,
                     mean_flux_rejected: 0,
@@ -858,6 +984,7 @@ mod tests {
             measurement: m,
             exposure_s: Some(120.0),
             keyword_value: None,
+            kept: false,
         }
     }
 
@@ -915,11 +1042,13 @@ mod tests {
                 measurement: &m,
                 exposure_s: Some(300.0),
                 keyword_value: Some(0.7),
+                kept: false,
             },
             WeightInput {
                 measurement: &m,
                 exposure_s: None,
                 keyword_value: None,
+                kept: false,
             },
         ];
         let f = FormulaWeights::default();
@@ -1292,6 +1421,187 @@ mod tests {
         assert_eq!((c.judged, c.streak_share, c.streak_cover, c.rings, c.ring_tested), (0, None, 0.0, None, None));
     }
 
+    /// `m` with the frame's elongation, in px, on every channel.
+    fn with_elongation(mut m: FrameMeasurement, px: Option<f64>) -> FrameMeasurement {
+        for c in &mut m.channels {
+            c.elongation_px = px;
+        }
+        m
+    }
+
+    /// Athenaeum #29 part 2: the elongation cap drops over its bar and passes at it; an absent figure under a set cap reads
+    /// "not measured"; the cap is off by default.
+    #[test]
+    fn the_elongation_cap_drops_passes_and_reads_an_absent_figure_as_not_measured() {
+        let ok = |px: Option<f64>| with_elongation(meas(&[1.0], 3.0, 0.1, 400, 5.0), px);
+        let ms = [ok(Some(0.8)), ok(Some(1.5)), ok(Some(1.25)), ok(None)];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let w = compute_weights(&inputs, WeightMode::Noise, &FormulaWeights::default(), &[false; 4]);
+        let cfg = SelectionConfig { max_elongation_px: Some(1.25), ..Default::default() };
+        let r = select_frames(&inputs, &w, &[false; 4], &cfg);
+        assert_eq!(r[0], None);
+        assert_eq!(r[1].as_deref(), Some("elongation 1.50 px above 1.25"));
+        assert_eq!(r[2], None, "at the bar passes");
+        assert_eq!(r[3].as_deref(), Some(NOT_MEASURED));
+        let drop = measurement_drop(&ms[1], &cfg, false).unwrap();
+        assert_eq!((drop.kind, drop.value, drop.bar), (DropKind::Elongation, Some(1.5), Some(1.25)));
+        let drop = measurement_drop(&ms[3], &cfg, false).unwrap();
+        assert_eq!((drop.kind, drop.value, drop.bar), (DropKind::NotMeasured, None, Some(1.25)));
+        // off by default: nothing is dropped for it, an absent figure included
+        let r = select_frames(&inputs, &w, &[false; 4], &SelectionConfig::default());
+        assert_eq!(r, vec![None; 4]);
+        assert_eq!(SelectionConfig::default().max_elongation_px, None);
+        // the frame's mean over its channels is what the cap reads
+        let mut two = with_elongation(meas(&[1.0, 1.0], 3.0, 0.1, 400, 5.0), Some(1.0));
+        two.channels[1].elongation_px = Some(2.0);
+        assert_eq!(two.mean_elongation_px_measured(), Some(1.5));
+    }
+
+    /// Athenaeum #29 part 2: a frame the user keeps waives the gross bars and the four caps, in the selection and in the
+    /// weights, and never the manual exclusion, a missing weight, "not measured" under the PSF family or the weight gate.
+    #[test]
+    fn a_kept_frame_waives_the_gross_bars_and_the_caps_but_not_the_rest() {
+        let kept = |m| WeightInput { kept: true, ..input(m) };
+        let ok = |w: f64| meas(&[w], 3.0, 0.1, 400, 5.0);
+        let cfg = SelectionConfig {
+            max_fwhm_px: Some(2.0),
+            max_eccentricity: Some(0.05),
+            max_elongation_px: Some(0.1),
+            min_stars: Some(1000),
+            ..Default::default()
+        };
+        let trailed = with_facts(ok(1.0), 347, 0.694, 0.92, 0, 30);
+        let defocused = with_facts(ok(1.0), 300, 0.05, 0.0, 18, 30);
+        let capped = with_elongation(ok(1.0), Some(5.0));
+        let ms = [&trailed, &defocused, &capped];
+        for psf in [false, true] {
+            let mode = if psf { WeightMode::PsfSignalWeight } else { WeightMode::Noise };
+            let plain: Vec<_> = ms.iter().map(|m| input(m)).collect();
+            let keep: Vec<_> = ms.iter().map(|m| kept(m)).collect();
+            let w = compute_group_weights(&keep, mode, &FormulaWeights::default(), &[false; 3], &cfg);
+            let pick = |inputs: &[WeightInput]| {
+                if psf {
+                    select_frames_deferring_weight_gate(inputs, &w, &[false; 3], &cfg)
+                } else {
+                    select_frames(inputs, &w, &[false; 3], &cfg)
+                }
+            };
+            assert!(pick(&plain).iter().all(|r| r.is_some()), "premise: each is dropped when not kept");
+            assert_eq!(pick(&keep), vec![None; 3], "psf {psf}: kept frames are in");
+            // the manual exclusion and a missing weight are never waived
+            let manual = select_frames(&keep, &w, &[true, false, false], &cfg);
+            assert_eq!(manual[0].as_deref(), Some("excluded manually"));
+            assert_eq!(select_frames(&keep, &w[..2], &[false; 3], &cfg)[2].as_deref(), Some("no weight computed"));
+        }
+        // "not measured" under the PSF family is never waived
+        let unmeasured = {
+            let mut m = ok(1.0);
+            for c in &mut m.channels {
+                (c.fwhm_px, c.eccentricity) = (None, None);
+            }
+            m
+        };
+        let inputs = [kept(&unmeasured)];
+        let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false]);
+        assert_eq!(select_frames_deferring_weight_gate(&inputs, &w, &[false], &cfg)[0].as_deref(), Some(NOT_MEASURED));
+        // and neither is the weight gate (a kept frame under the floor is dropped by it)
+        let mut low = capped.clone();
+        low.channels[0].psf_signal_weight = 0.01;
+        let both = [kept(&trailed), kept(&low)];
+        let w = compute_weights(&both, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 2]);
+        let r = select_frames(&both, &w, &[false; 2], &cfg);
+        assert_eq!(r[0], None);
+        assert!(r[1].as_deref().is_some_and(|t| t.starts_with("weight ")), "{:?}", r[1]);
+        // a kept gross frame sets the weight maximum like any frame; the same frame not kept sets none
+        let mut big = trailed.clone();
+        big.channels[0].noise = 0.0005;
+        let healthy = {
+            let mut m = ok(1.0);
+            m.channels[0].noise = 0.01;
+            m
+        };
+        let w_kept = compute_group_weights(&[kept(&big), kept(&healthy)], WeightMode::Noise, &FormulaWeights::default(), &[false; 2], &cfg);
+        assert_eq!(w_kept[0].normalized_mean, 1.0, "the kept gross frame sets the maximum");
+        assert!(w_kept[1].normalized_mean < 0.05);
+        let w_plain = compute_group_weights(&[input(&big), input(&healthy)], WeightMode::Noise, &FormulaWeights::default(), &[false; 2], &cfg);
+        assert_eq!((w_plain[0].normalized_mean, w_plain[1].normalized_mean), (0.0, 1.0));
+    }
+
+    /// Athenaeum #29 part 2: `measurement_drop(...).reason()` is `select_frames`' reason for every per-frame rule, in the
+    /// selection's order, under and outside the PSF family.
+    #[test]
+    fn measurement_drop_reasons_equal_the_selections_for_every_per_frame_case() {
+        let ok = || meas(&[1.0], 3.0, 0.1, 400, 5.0);
+        let unmeasured = {
+            let mut m = ok();
+            for c in &mut m.channels {
+                (c.fwhm_px, c.eccentricity, c.elongation_px) = (None, None, None);
+            }
+            m
+        };
+        let mut few = ok();
+        few.channels[0].stars_fitted = 1500.6;
+        let cases: Vec<(&str, FrameMeasurement)> = vec![
+            ("clean", with_elongation(ok(), Some(0.5))),
+            ("trailed", with_facts(ok(), 347, 0.694, 0.92, 0, 30)),
+            ("defocused", with_facts(ok(), 300, 0.05, 0.0, 18, 30)),
+            ("both gross", with_facts(ok(), 347, 0.694, 0.92, 18, 30)),
+            ("unmeasured", unmeasured.clone()),
+            ("unmeasured and gross", with_facts(unmeasured, 800, 0.78, 0.98, 0, 0)),
+            ("wide", meas(&[1.0], 6.0, 0.1, 400, 5.0)),
+            ("eccentric", meas(&[1.0], 3.0, 0.9, 400, 5.0)),
+            ("smeared", with_elongation(ok(), Some(4.0))),
+            ("no smear figure", ok()),
+            ("sparse", meas(&[1.0], 3.0, 0.1, 10, 5.0)),
+            ("rounds up", few),
+        ];
+        let cfgs = [
+            SelectionConfig::default(),
+            SelectionConfig { max_fwhm_px: Some(4.0), max_eccentricity: Some(0.5), max_elongation_px: Some(1.0), min_stars: Some(50), ..Default::default() },
+            SelectionConfig { min_stars: Some(1501), ..Default::default() },
+            SelectionConfig { max_streak_share: None, max_ring_share: None, max_elongation_px: Some(1.0), ..Default::default() },
+        ];
+        for cfg in &cfgs {
+            for psf in [false, true] {
+                let mode = if psf { WeightMode::PsfSignalWeight } else { WeightMode::Noise };
+                for (name, m) in &cases {
+                    let inputs = [input(m)];
+                    let mut w = compute_weights(&inputs, mode, &FormulaWeights::default(), &[false]);
+                    w[0].normalized_mean = 1.0; // the weight gate is not under test: the frame is the group's maximum
+                    let r = if psf {
+                        select_frames_deferring_weight_gate(&inputs, &w, &[false], cfg)
+                    } else {
+                        select_frames(&inputs, &w, &[false], cfg)
+                    };
+                    let drop = measurement_drop(m, cfg, psf);
+                    assert_eq!(drop.as_ref().map(FrameDrop::reason), r[0], "{name}, psf {psf}, {cfg:?}");
+                }
+            }
+        }
+        let cfg = &cfgs[0];
+        let t = measurement_drop(&cases[1].1, cfg, false).unwrap();
+        assert_eq!((t.kind, t.value, t.bar), (DropKind::Trailed, Some(0.694), Some(0.40)));
+        let d = measurement_drop(&cases[2].1, cfg, false).unwrap();
+        assert_eq!((d.kind, d.value, d.bar), (DropKind::Defocused, Some(0.6), Some(0.5)));
+        let n = measurement_drop(&cases[4].1, cfg, true).unwrap();
+        assert_eq!((n.kind, n.value, n.bar), (DropKind::NotMeasured, None, None));
+        assert_eq!(measurement_drop(&cases[4].1, cfg, false), None, "outside the PSF family and with no cap set, an unmeasured frame is kept");
+        let s = measurement_drop(&cases[11].1, &cfgs[2], false).unwrap();
+        assert_eq!((s.kind, s.value, s.bar), (DropKind::Stars, Some(1500.6), Some(1501.0)));
+        assert_eq!(serde_json::to_value(DropKind::NotMeasured).unwrap(), serde_json::json!("notMeasured"));
+    }
+
+    /// Athenaeum #29 part 2: a stored selection without the elongation cap reads `None`; a stored value round-trips.
+    #[test]
+    fn a_stored_selection_without_the_elongation_cap_reads_none() {
+        let old = r#"{"minWeightFraction":0.1,"maxFwhmPx":null}"#;
+        assert_eq!(serde_json::from_str::<SelectionConfig>(old).unwrap().max_elongation_px, None);
+        let cfg: SelectionConfig = serde_json::from_str(r#"{"maxElongationPx":1.5}"#).unwrap();
+        assert_eq!(cfg.max_elongation_px, Some(1.5));
+        assert_eq!(serde_json::from_str::<SelectionConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(), cfg);
+        assert!(serde_json::to_string(&SelectionConfig::default()).unwrap().contains(r#""maxElongationPx":null"#));
+    }
+
     #[test]
     fn selection_reasons_in_order() {
         let ms = [
@@ -1435,11 +1745,13 @@ mod tests {
                 measurement: &m,
                 exposure_s: Some(60.0),
                 keyword_value: None,
+                kept: false,
             },
             WeightInput {
                 measurement: &m,
                 exposure_s: None,
                 keyword_value: None,
+                kept: false,
             },
         ];
         let w = compute_weights(

@@ -864,6 +864,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
                     measurement: f.measurement.as_ref()?,
                     exposure_s: sources.get(&f.file).and_then(|s| s.exptime_s),
                     keyword_value,
+                    kept: false, // the CLI keeps nothing
                 })
             })
             .collect();

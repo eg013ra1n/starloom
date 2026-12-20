@@ -428,6 +428,7 @@ fn reweigh(
                 measurement: finished.frames[i].measurement.as_ref().expect("a member is measured"),
                 exposure_s: sources.get(&finished.frames[i].file).and_then(|s| s.exptime_s),
                 keyword_value: None,
+                kept: false, // the CLI keeps nothing
             })
             .collect();
         let excluded = vec![false; inputs.len()];

@@ -36,6 +36,7 @@
     "maxFwhmPx": null,
     "maxEccentricity": null,
     "minStars": null,
+    "maxElongationPx": null,
     "excludeOnRegistrationFailure": true,
     "maxStreakShare": 0.4,
     "streakCover": 0.3,

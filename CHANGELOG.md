@@ -10,12 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
-`MEASURE_VERSION` 11, its `MeasureOptions::block_floor` and its streak facts (`PlaneMeasurement::judged`, `streak_share`, `streak_cover`). Versions that move: `MEASURE_STAGE_VERSION` 5 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37, 5 = the channel carries the gross facts, issue #29), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
-`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 4 and `NORMALIZE_REPORT_VERSION` 3;
+`MEASURE_VERSION` 11, its `MeasureOptions::block_floor` and its streak facts (`PlaneMeasurement::judged`, `streak_share`, `streak_cover`). Versions that move: `MEASURE_STAGE_VERSION` 6 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37, 5 = the channel carries the gross facts, issue #29, 6 = it carries the elongation, issue #29 part 2), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 5 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
 ### Changed
 
+- **The user's strictness: an elongation cap, a per-frame judgement the plan shares, and a kept frame** (Athenaeum issue
+  #29 part 2). `ChannelMeasurement::elongation_px` is the frame's smear in pixels (rustafits'
+  `FrameAggregates::elongation_px`: the shape voters' median long-axis FWHM less short-axis FWHM, before the pixel's box;
+  `None` exactly where `eccentricity` is; `FrameMeasurement::mean_elongation_px_measured`), and
+  `SelectionConfig::max_elongation_px` (range 0.1 to 20 px, default `None` = off; a stored selection without it reads
+  `None`) drops a frame over it with `elongation 1.50 px above 1.25`, an absent figure under a set cap reading
+  `not measured`. `weights::measurement_drop(measurement, selection, psf_family)` is the one per-frame judgement of
+  the selection's rules (the gross bars, "not measured" under the PSF family, then the caps FWHM, eccentricity,
+  elongation, stars) as a `FrameDrop { kind: DropKind, value, bar, text }` whose `reason()` is `select_frames`' text; it
+  never reads the manual exclusion, a missing weight, the weight gate or a kept frame. `WeightInput::kept` is a frame the
+  user keeps: it waives the gross bars and the four caps in `select_frames` and in `compute_group_weights` (a kept gross
+  frame sets the weight maximum like any frame), and never the manual exclusion, a missing weight, "not measured" under
+  the PSF family or the weight gate. `resolve_algorithm` clamps the gross bars and the elongation cap to their ranges
+  (streak share 0.25 to 0.75, cover 0.25 to 0.8, ring share 0.3 to 0.9, elongation 0.1 to 20 px). The Measure payload
+  gains `elongationPx` (`MEASURE_STAGE_VERSION` 6) and `measure.json` carries it (`MEASURE_REPORT_VERSION` 5: a version
+  4 file is measured again); no figure moves, and the selection's bars stay out of the Measure, registration and
+  normalization subtrees. The pipeline and the CLI keep nothing.
 - **Selection drops a grossly trailed or grossly defocused frame by its own Measure** (Athenaeum issue #29), under every
   weight mode and before "not measured", so a gross frame is told from a sparse one. Stacking's Measure asks for the
   ring census, and `ChannelMeasurement` carries the frame's one list's `judged`, `streakShare`, `streakCover`, `rings` and

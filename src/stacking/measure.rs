@@ -103,7 +103,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// 5 = the channel carries the frame's gross facts (Athenaeum #29): the judged seeds, the streak share and cover
 /// (rustafits' `star_measure::streak`) and the ring census, which stacking's Measure now asks for; no figure moves, the
 /// payload does.
-pub const MEASURE_STAGE_VERSION: u32 = 5;
+/// 6 = the channel carries the frame's elongation in pixels (Athenaeum #29 part 2; rustafits'
+/// `FrameAggregates::elongation_px`, the median long axis less short axis over the shape voters): the payload gains one
+/// field, no figure moves.
+pub const MEASURE_STAGE_VERSION: u32 = 6;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
@@ -209,6 +212,11 @@ pub struct ChannelMeasurement {
     /// The frame's star eccentricity (0 is round, towards 1 is elongated): the median debiased eccentricity of the shape
     /// voters. `None` = not measured.
     pub eccentricity: Option<f64>,
+    /// The frame's star elongation, in image pixels (the smear): the median over the shape voters of each star's long-axis
+    /// FWHM less its short-axis FWHM before the pixel's box (rustafits' `FrameAggregates::elongation_px`). The frame's one
+    /// list's figure, equal on every channel; `None` exactly where [`Self::eccentricity`] is, and in a payload written
+    /// before it (Athenaeum #29, `MEASURE_STAGE_VERSION` 6).
+    pub elongation_px: Option<f64>,
     /// TFlux: the total flux of the frame's accepted stars not flagged saturated (model flux times the aperture correction `c`) as a
     /// Horvitz-Thompson sum (Σ w · signal), in normalized units; one input of the PSF Signal Weight.
     pub tflux: f64,
@@ -304,6 +312,7 @@ impl<'de> Deserialize<'de> for ChannelMeasurement {
         if c.fwhm_px.is_some_and(|f| f <= 0.0) {
             c.fwhm_px = None;
             c.eccentricity = None;
+            c.elongation_px = None;
         }
         Ok(c)
     }
@@ -469,6 +478,10 @@ impl FrameMeasurement {
     /// The mean over planes of the star eccentricity (0 is round, towards 1 is elongated); `None` when not measured.
     pub fn mean_eccentricity_measured(&self) -> Option<f64> {
         self.mean_of_some(|c| c.eccentricity)
+    }
+    /// The mean over planes of the star elongation, in image pixels (the long axis less the short); `None` when not measured.
+    pub fn mean_elongation_px_measured(&self) -> Option<f64> {
+        self.mean_of_some(|c| c.elongation_px)
     }
     /// Whether the frame is measured: it has planes and its star list gave a FWHM on every one (equal on every channel
     /// of one list). A frame under [`sm::MIN_VOTERS`] voters is not; its figures are absent, never 0. A measured frame
@@ -766,6 +779,7 @@ fn channel_of(
         common_stars: None,
         fwhm_px: m.frame.fwhm_px,
         eccentricity: m.frame.eccentricity,
+        elongation_px: m.frame.elongation_px,
         tflux: ht.tflux / s,
         tmean_flux: ht.tmean_flux / s,
         mean_flux_rejected: ht.rejected,
@@ -1851,7 +1865,7 @@ mod tests {
     /// keys, so the cached `metrics` payload of a plain frame carries nothing the later plans added. The byte string is
     /// the 11a wire (the figures became `Option`s and `whole` arrived; `MEASURE_STAGE_VERSION` 2), pinned afresh: the
     /// pre-B0 literal could not survive that change. Athenaeum #29 (`MEASURE_STAGE_VERSION` 5) appends the gross facts,
-    /// which every channel writes (0 / `null` on a channel that has none).
+    /// which every channel writes (0 / `null` on a channel that has none); version 6 adds `elongationPx` after `eccentricity`.
     #[test]
     fn a_plain_channel_writes_none_of_the_optional_keys() {
         let plain = ChannelMeasurement { stars_detected: 5, stars_fitted: 3.0, fwhm_px: Some(2.5), ..Default::default() };
@@ -1871,7 +1885,7 @@ mod tests {
     }
 
     /// The bytes of [`a_plain_channel_writes_none_of_the_optional_keys`]'s channel on the 11a wire.
-    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"listNoise\":0.0,\"listMStar\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0,\"judged\":0,\"streakShare\":null,\"streakCover\":0.0,\"rings\":null,\"ringTested\":null}";
+    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"elongationPx\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"listNoise\":0.0,\"listMStar\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0,\"judged\":0,\"streakShare\":null,\"streakCover\":0.0,\"rings\":null,\"ringTested\":null}";
 
     /// Plan D D1w: the frame-common fields ride `stacking_run_frames.metrics_json` under camelCase names and a payload
     /// written before them decodes with all three `None`.

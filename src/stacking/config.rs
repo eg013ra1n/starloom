@@ -720,7 +720,47 @@ pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
         );
         config.integration.large_scale.growth = MAX_GROWTH;
     }
+    resolve_selection_bars(&mut config.selection);
     resolve_ln_fields(config);
+}
+
+/// The smallest and largest [`SelectionConfig::max_streak_share`] [`resolve_algorithm`] keeps.
+pub const STREAK_SHARE_RANGE: (f64, f64) = (0.25, 0.75);
+/// The smallest and largest [`SelectionConfig::streak_cover`] [`resolve_algorithm`] keeps.
+pub const STREAK_COVER_RANGE: (f64, f64) = (0.25, 0.8);
+/// The smallest and largest [`SelectionConfig::max_ring_share`] [`resolve_algorithm`] keeps.
+pub const RING_SHARE_RANGE: (f64, f64) = (0.3, 0.9);
+/// The smallest and largest [`SelectionConfig::max_elongation_px`], in pixels, [`resolve_algorithm`] keeps.
+pub const ELONGATION_PX_RANGE: (f64, f64) = (0.1, 20.0);
+
+/// `value` into `range`, a NaN to its minimum (`!(x >= MIN)`, as the other clamps), with one `warn!` when it moves.
+fn clamp_bar(name: &'static str, value: f64, range: (f64, f64)) -> f64 {
+    let clamped = if !(value >= range.0) {
+        range.0
+    } else if value > range.1 {
+        range.1
+    } else {
+        value
+    };
+    if clamped.to_bits() != value.to_bits() {
+        warn!(value, clamped, "stacking config: {name} out of range; clamped");
+    }
+    clamped
+}
+
+/// The documented ranges of the selection's gross bars and its elongation cap (Athenaeum #29): the user's strictness is
+/// bounded, a hand-edited or stored value outside it is clamped. A bar that is off (`None`) stays off. Idempotent.
+fn resolve_selection_bars(sel: &mut SelectionConfig) {
+    if let Some(v) = sel.max_streak_share {
+        sel.max_streak_share = Some(clamp_bar("selection.maxStreakShare", v, STREAK_SHARE_RANGE));
+    }
+    sel.streak_cover = clamp_bar("selection.streakCover", sel.streak_cover, STREAK_COVER_RANGE);
+    if let Some(v) = sel.max_ring_share {
+        sel.max_ring_share = Some(clamp_bar("selection.maxRingShare", v, RING_SHARE_RANGE));
+    }
+    if let Some(v) = sel.max_elongation_px {
+        sel.max_elongation_px = Some(clamp_bar("selection.maxElongationPx", v, ELONGATION_PX_RANGE));
+    }
 }
 
 /// L-9 and the spec §6 clamps for the LN fields (and the `detectionThreshold` clamp), on any config that came from
@@ -962,6 +1002,33 @@ mod tests {
         assert_eq!(cfg.normalization.local.scale, 768, "700 px snaps to the nearest supported size");
         assert_eq!(cfg.normalization.local.grid_size, crate::stacking::ln::MIN_GRID_SIZE);
         assert_eq!(cfg.normalization.local.star_selection.saturation, 1.0);
+        let once = cfg.clone();
+        resolve_algorithm(&mut cfg);
+        assert_eq!(cfg, once);
+    }
+
+    /// Athenaeum #29 part 2: the selection's gross bars and its elongation cap are clamped into their documented ranges,
+    /// a bar that is off stays off, a NaN reads the minimum, and the defaults are inside the ranges.
+    #[test]
+    fn resolve_algorithm_clamps_the_selection_bars_into_their_ranges() {
+        let mut cfg = AlgorithmConfig::default();
+        let before = cfg.selection;
+        resolve_algorithm(&mut cfg);
+        assert_eq!(cfg.selection, before, "the defaults are in range");
+        cfg.selection.max_streak_share = Some(0.9);
+        cfg.selection.streak_cover = 0.1;
+        cfg.selection.max_ring_share = Some(0.1);
+        cfg.selection.max_elongation_px = Some(50.0);
+        resolve_algorithm(&mut cfg);
+        let s = cfg.selection;
+        assert_eq!((s.max_streak_share, s.streak_cover, s.max_ring_share, s.max_elongation_px), (Some(0.75), 0.25, Some(0.3), Some(20.0)));
+        cfg.selection.max_elongation_px = Some(0.0);
+        cfg.selection.max_streak_share = None;
+        cfg.selection.streak_cover = f64::NAN;
+        cfg.selection.max_ring_share = Some(f64::NAN);
+        resolve_algorithm(&mut cfg);
+        let s = cfg.selection;
+        assert_eq!((s.max_streak_share, s.streak_cover, s.max_ring_share, s.max_elongation_px), (None, 0.25, Some(0.3), Some(0.1)));
         let once = cfg.clone();
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg, once);

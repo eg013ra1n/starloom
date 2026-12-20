@@ -3569,24 +3569,24 @@ fn written_report(dir: &Path) -> PathBuf {
 fn a_measure_report_v1_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let path = written_report(tmp.path());
-    MeasureReport::read(&path).expect("a version 3 report reads");
+    MeasureReport::read(&path).expect("a current report reads");
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     v["version"] = serde_json::json!(1);
     std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
     let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
-    assert!(text.contains("made by another starloom: starloom-measure version 1, this build reads 4"), "{text}");
+    assert!(text.contains("made by another starloom: starloom-measure version 1, this build reads 5"), "{text}");
 }
 
 /// The one yardstick has no group profile, so the report carries no such key.
 #[test]
-fn measure_report_v4_has_no_group_beta() {
+fn measure_report_v5_has_no_group_beta() {
     let tmp = tempfile::tempdir().unwrap();
     let path = written_report(tmp.path());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.to_lowercase().contains("groupbeta") && !text.contains("group_beta"), "{text}");
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["version"], 4);
-    assert_eq!(starloom::pipeline::formats::MEASURE_REPORT_VERSION, 4);
+    assert_eq!(value["version"], 5);
+    assert_eq!(starloom::pipeline::formats::MEASURE_REPORT_VERSION, 5);
 }
 
 #[test]
