@@ -237,6 +237,7 @@ mod tests {
             included: true,
             reason: None,
             measure_floored: false,
+            folded_from: Vec::new(),
         }];
         report
     }
@@ -357,9 +358,10 @@ mod tests {
             back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits),
             report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits)
         );
-        set_version(&path, 2);
+        // version 3 held the fold's record at report level: refused, measured again (a folded v3 file would fold twice)
+        set_version(&path, 3);
         let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
-        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 2, this build reads 3")), "{text}");
+        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads 4")), "{text}");
 
         // The transforms: the PixelMap of `to_json` comes back bit-equal.
         let report = transforms_report(work);

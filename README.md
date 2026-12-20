@@ -92,7 +92,7 @@ A stage builds each product beside its destination and renames it into place, an
 
 ### Formats and versions
 
-Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 3), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 3; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 4) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
+Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 4), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 3; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 4) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
 
 ### The cards
 
@@ -178,7 +178,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 | `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | signal: enters no hash |
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
 | `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
-| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 3, 1, 1, 3 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 and 2 too; `normalize.json` also reads the older versions) |
+| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 4, 1, 1, 3 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1, 2 and 3 too; `normalize.json` also reads the older versions) |
 | `MEASURE_VERSION` | 11 | lives in `rustafits` | star measurement; unchanged by starloom |
 
 A change that moves a stage's bytes bumps the stage's version in the same change; the stage goldens below are what notices when it does not.

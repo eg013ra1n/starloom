@@ -649,6 +649,7 @@ mod tests {
             included: true,
             reason: None,
             measure_floored: false,
+            folded_from: Vec::new(),
         }
     }
 

@@ -364,9 +364,12 @@ pub struct SelectionConfig {
     /// streaks are the majority, a cell counting at 5 judged seeds or more (`ChannelMeasurement::streak_cover`), so a
     /// satellite, a comet's tail or a tree edge (streaks on a line or in a region) does not make a frame trailed: a
     /// straight line crosses at most 15 cells of the grid, so one line reads at most 15 / 64 = 0.234 whatever the field's
-    /// density. Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (#29's research note, re-read
-    /// on the 64-cell cover: the satellite frames read 0.17 at most, the gross trails 0.34 at least). A sparse field (few
-    /// cells with 5 judged seeds) cannot read as grossly trailed: it is left to the label and the user, the safe side.
+    /// density; the bound is per line, so two parallel trails can read up to about 30 / 64 (0.47) and a sparse field
+    /// crossed by two satellites can read as grossly trailed (a residual: no research frame came near, the satellite
+    /// frames read 0.17 at most). Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (#29's
+    /// research note, re-read on the 64-cell cover: the gross trails read 0.34 at least). A sparse field (few cells
+    /// with 5 judged seeds) cannot read as grossly trailed by one line: it is left to the label and the user, the safe
+    /// side.
     /// Read only when [`Self::max_streak_share`] is set.
     pub streak_cover: f64,
     /// The gross defocus bar (Athenaeum #29): a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`]

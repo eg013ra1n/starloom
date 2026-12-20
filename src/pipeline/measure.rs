@@ -605,6 +605,7 @@ fn build(
             included: false,
             reason: m.unreadable.clone(),
             measure_floored: false,
+            folded_from: Vec::new(),
         })
         .collect();
     let mut produced: Vec<PathBuf> = Vec::new();
@@ -719,21 +720,23 @@ fn keyword_value(path: &Path, keyword: &str) -> Option<f64> {
     number_as_written(&map, keyword)
 }
 
-/// Puts the planes a fold substituted back to the values the module measured (`report.folded_from`), and clears the
-/// record: the report is then what `measure` stored, apart from [`MeasureReport::folded`] and `group_c`, which `finish`
-/// sets again. A record that names no plane of the report is logged and skipped.
+/// Puts the planes a fold substituted back to the values the module measured (each row's `folded_from`), and clears
+/// the records: the report is then what `measure` stored, apart from [`MeasureReport::folded`] and `group_c`, which
+/// `finish` sets again. The records sit on their own frame's row, so a report whose frames were removed or reordered
+/// unfolds each frame by its own figures. A record that names no plane of its frame is logged and skipped.
 fn unfold(report: &mut MeasureReport) {
-    for p in std::mem::take(&mut report.folded_from) {
-        let plane = report.frames.get_mut(p.frame).and_then(|f| f.measurement.as_mut()).and_then(|m| m.channels.get_mut(p.plane));
-        match plane {
-            Some(c) => {
-                c.tflux = p.tflux;
-                c.tmean_flux = p.tmean_flux;
-                c.psf_signal_weight = p.psf_signal_weight;
-                c.psf_snr = p.psf_snr;
-                c.aperture_correction_group = None;
+    for f in &mut report.frames {
+        for p in std::mem::take(&mut f.folded_from) {
+            match f.measurement.as_mut().and_then(|m| m.channels.get_mut(p.plane)) {
+                Some(c) => {
+                    c.tflux = p.tflux;
+                    c.tmean_flux = p.tmean_flux;
+                    c.psf_signal_weight = p.psf_signal_weight;
+                    c.psf_snr = p.psf_snr;
+                    c.aperture_correction_group = None;
+                }
+                None => tracing::warn!(file = %f.file.display(), plane = p.plane, "measure: a folded plane is not in its frame; skipped"),
             }
-            None => tracing::warn!(frame = p.frame, plane = p.plane, "measure: a folded plane is not in the report; skipped"),
         }
     }
 }
@@ -745,7 +748,7 @@ fn unfold(report: &mut MeasureReport) {
 /// with no measurement keeps its reason. `group_c` holds the per-plane inputs of the fold.
 ///
 /// `report` holds the module's values, as `measure.json` stores them. The result is marked
-/// [`folded`](MeasureReport::folded) and records the values the fold replaced ([`MeasureReport::folded_from`]). A report
+/// [`folded`](MeasureReport::folded) and records the values the fold replaced (each row's [`MeasureFrame::folded_from`]). A report
 /// that is already marked is put back to its measured values first and folded again under `cfg`, so the fold, which
 /// depends on which frames the selection's gross bars leave out, is always the one `cfg` gives: finishing a result under
 /// other bars gives exactly what finishing the measured report under those bars gives. `sources` gives each frame's raw-light facts by the frame's path: the exposure
@@ -797,8 +800,8 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             _ => tracing::info!(plane, planes = c.planes, count = c.count, "measure: aperture correction resolved per channel"),
         }
         // The values the substitution is about to replace (every plane at the floor, outside the gross frames), which
-        // `unfold` puts back.
-        let before: Vec<FoldedPlane> = out
+        // `unfold` puts back; each goes onto the row of its own frame once the substitution happened.
+        let before: Vec<(usize, FoldedPlane)> = out
             .frames
             .iter()
             .enumerate()
@@ -806,13 +809,8 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             .filter(|(_, m)| gross_fault(m, &cfg.selection).is_none())
             .filter_map(|(frame, m)| Some((frame, m.channels.get(plane)?)))
             .filter(|(_, c)| c.at_floor())
-            .map(|(frame, c)| FoldedPlane {
-                frame,
-                plane,
-                tflux: c.tflux,
-                tmean_flux: c.tmean_flux,
-                psf_signal_weight: c.psf_signal_weight,
-                psf_snr: c.psf_snr,
+            .map(|(frame, c)| {
+                (frame, FoldedPlane { plane, tflux: c.tflux, tmean_flux: c.tmean_flux, psf_signal_weight: c.psf_signal_weight, psf_snr: c.psf_snr })
             })
             .collect();
         let mut at_plane: Vec<&mut ChannelMeasurement> = out
@@ -823,7 +821,9 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             .filter_map(|m| m.channels.get_mut(plane))
             .collect();
         if let Some((m, count)) = substitute_group_c(&mut at_plane) {
-            out.folded_from.extend(before);
+            for (frame, record) in before {
+                out.frames[frame].folded_from.push(record);
+            }
             tracing::info!(plane, count, aperture_correction = m, "measure: floored planes took the group channel's median aperture correction");
         }
     }
@@ -951,6 +951,7 @@ fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::weights::subset_measure;
 
     /// A plane the fold sees: measured (a fit), `c` its own aperture correction, the gross facts of a trailed frame when
     /// `gross` (Athenaeum issue #29).
@@ -1007,6 +1008,7 @@ mod tests {
                 included: false,
                 reason: None,
                 measure_floored: false,
+                folded_from: Vec::new(),
             });
         }
         report
@@ -1028,10 +1030,12 @@ mod tests {
         let trail_off = finish(&report, &off, &sources);
         assert_eq!(trail_off.group_c[0].median, Some(1.2), "with the bar off the gross frame donates");
         assert_eq!(trail_off.frames[4].measurement.as_ref().unwrap().channels[0].aperture_correction_group, Some(1.2));
-        assert_eq!(trail_off.folded_from.len(), 2);
+        // the records sit on the rows of the frames they belong to (the two floored planes), none elsewhere
+        let recorded: Vec<usize> = trail_off.frames.iter().enumerate().filter(|(_, f)| !f.folded_from.is_empty()).map(|(i, _)| i).collect();
+        assert_eq!(recorded, vec![3, 4]);
         // the record is stored with the report: a folded report written and read back finishes the same
         let stored: MeasureReport = serde_json::from_str(&serde_json::to_string(&trail_off).unwrap()).unwrap();
-        assert_eq!(stored.folded_from, trail_off.folded_from);
+        assert_eq!(stored.frames[3].folded_from, trail_off.frames[3].folded_from);
         assert_eq!(serde_json::to_string(&finish(&stored, &defaults, &sources)).unwrap(), serde_json::to_string(&finish(&report, &defaults, &sources)).unwrap());
 
         let direct = finish(&report, &defaults, &sources);
@@ -1048,6 +1052,64 @@ mod tests {
         assert_eq!(json(&back), json(&trail_off));
         // the same bars again change nothing
         assert_eq!(json(&finish(&direct, &defaults, &sources)), json(&direct));
+    }
+
+    /// Four frames A, B, C, D with a figure of their own in every field the fold touches: A, B and D donate (1.1, 1.2,
+    /// 1.3), C is a healthy floored plane that takes the donors' median. `order` permutes the rows.
+    fn abcd_report(cfg: &AlgorithmConfig, order: [usize; 4]) -> MeasureReport {
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        let planes = [Some(1.1), Some(1.2), None, Some(1.3)];
+        for &i in &order {
+            let mut m = fold_plane(planes[i], false);
+            let k = (i + 1) as f64;
+            m.channels[0].tflux = 10.0 * k;
+            m.channels[0].tmean_flux = 20.0 * k;
+            m.channels[0].psf_signal_weight = 30.0 * k;
+            m.channels[0].psf_snr = 40.0 * k;
+            report.frames.push(MeasureFrame {
+                file: std::env::temp_dir().join(format!("{}.fits", ["a", "b", "c", "d"][i])),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            });
+        }
+        report
+    }
+
+    /// Athenaeum issue #29, Codex r3 and the Fable judge: the undo record is on the frame's own row, so removing a frame
+    /// with `subset_measure` between two finishes leaves every other frame its own figures. Donors A, B and D and a
+    /// floored C in the order A/B/C/D; finish, remove A, finish: the result equals finishing the original, unfolded,
+    /// subset. Reversed rows give the same, and so does a serde round trip of the subset.
+    #[test]
+    fn finish_remove_a_frame_finish_equals_finishing_the_subset() {
+        let cfg = AlgorithmConfig::default();
+        let sources = FrameMap::default();
+        let tmp = std::env::temp_dir();
+        let json = |r: &MeasureReport| serde_json::to_string(r).unwrap();
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let original = abcd_report(&cfg, order);
+            let folded = finish(&original, &cfg, &sources);
+            let c_row = folded.frames.iter().find(|f| f.file == tmp.join("c.fits")).unwrap();
+            assert_eq!(c_row.folded_from.len(), 1, "the floored C carries its own record");
+            assert_eq!(folded.frames.iter().filter(|f| !f.folded_from.is_empty()).count(), 1);
+
+            let keep = [tmp.join("b.fits"), tmp.join("c.fits"), tmp.join("d.fits")];
+            let direct = finish(&subset_measure(&original, &keep).unwrap(), &cfg, &sources);
+            let via = finish(&subset_measure(&folded, &keep).unwrap(), &cfg, &sources);
+            assert_eq!(json(&via), json(&direct), "order {order:?}");
+            let c = |r: &MeasureReport| r.frames.iter().find(|f| f.file == tmp.join("c.fits")).unwrap().measurement.as_ref().unwrap().channels[0].clone();
+            let d = |r: &MeasureReport| r.frames.iter().find(|f| f.file == tmp.join("d.fits")).unwrap().measurement.as_ref().unwrap().channels[0].clone();
+            assert_eq!(d(&via).tflux.to_bits(), 40.0f64.to_bits(), "D keeps its own flux");
+            assert_eq!(c(&via).tflux.to_bits(), (30.0 * 1.25f64).to_bits(), "C takes the median of B and D once");
+
+            // the subset written and read back
+            let sub = subset_measure(&folded, &keep).unwrap();
+            let stored: MeasureReport = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
+            assert_eq!(json(&finish(&stored, &cfg, &sources)), json(&direct), "order {order:?}, round trip");
+        }
     }
 
     /// A header that cannot be read is logged, never dropped silently: the weight keyword and the gain both say so.
