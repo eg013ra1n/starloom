@@ -217,8 +217,12 @@ The hot-pixel map (a threshold of `median + k · 1.4826 · MAD` over a master da
 | The damped least-squares step of the profile fit | Levenberg, K. (1944). A method for the solution of certain non-linear problems in least squares. Quarterly of Applied Mathematics 2, 164. [doi:10.1090/qam/10666](https://doi.org/10.1090/qam/10666) |
 | The same method, in the form that is implemented | Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. Journal of the Society for Industrial and Applied Mathematics 11, 431. [doi:10.1137/0111030](https://doi.org/10.1137/0111030) |
 | The frame noise from the multiresolution support (an iterated 3-sigma cut on the wavelet layers) | Starck, J.-L., Murtagh, F. (1998). Automatic Noise Estimation from the Multiresolution Support. Publications of the Astronomical Society of the Pacific 110, 193. [doi:10.1086/316124](https://doi.org/10.1086/316124) |
+| The design weights of the star limit's sample, which the frame's sums and the gross trail bar's streak share read | Horvitz, D. G., Thompson, D. J. (1952). A Generalization of Sampling Without Replacement From a Finite Universe. Journal of the American Statistical Association 47, 663. [doi:10.1080/01621459.1952.10483446](https://doi.org/10.1080/01621459.1952.10483446) |
+| The ring census (a star far out of focus is the pupil's image, a ring with a dark core), which the gross defocus bar reads | Tokovinin, A., Heathcote, S. (2006). DONUT: Measuring Optical Aberrations from a Single Extrafocal Image. Publications of the Astronomical Society of the Pacific 118, 1165. [doi:10.1086/506972](https://doi.org/10.1086/506972) |
 
 The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow math reference §1, and the weight reads the frame-common star set described in `src/stacking/common_set.rs`.
+
+The gross trail bar's cover (the share of the field's 8 × 8 cells in which the streaks are the majority, so a satellite or a comet's tail does not make a frame trailed) has no paper; it is a count over equal areas, and the published test for streaks on one line, the Hough transform (Duda, R. O., Hart, P. E. (1972). Use of the Hough transformation to detect lines and curves in pictures. Communications of the ACM 15, 11. [doi:10.1145/361237.361242](https://doi.org/10.1145/361237.361242)), was not needed by the data.
 
 ### Registration and resampling
 

@@ -302,8 +302,9 @@ pub fn compute_weights(
     out
 }
 
-/// The thresholds that exclude a frame from its group: a weight floor and optional limits on FWHM, eccentricity and
-/// star count.
+/// The thresholds that exclude a frame from its group: a weight floor, optional limits on FWHM, eccentricity and
+/// star count, and the two gross bars on the frame's own Measure (grossly trailed, grossly defocused; Athenaeum #29,
+/// [`gross_fault`]). A stored config that lacks a field reads its default.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -322,6 +323,24 @@ pub struct SelectionConfig {
     /// this stage has no registration outcome to check, so the field is
     /// carried here only so a stored config round-trips.
     pub exclude_on_registration_failure: bool,
+    /// The gross trail bar's streak share (Athenaeum #29): a frame of at least [`GROSS_TRAIL_MIN_JUDGED`] judged seeds is
+    /// grossly trailed when more than this share of them are streaks (`ChannelMeasurement::streak_share`) and the
+    /// streaks cover more than [`Self::streak_cover`] of the field. Range 0.25 to 0.75; default 0.40 (production's bar
+    /// was "more than half of at least 100 seeds cannot be contained in a fit region"; 0.40 also drops Horse C11's
+    /// 70002, s 0.465, and keeps every frame production stacked there, s 0.30 at most: Athenaeum #29's research note,
+    /// bars B1 and B2). `None` = the trail bar is off.
+    pub max_streak_share: Option<f64>,
+    /// The gross trail bar's cover: the share of the field's occupied cells the streaks must be the majority in
+    /// (`ChannelMeasurement::streak_cover`), so a satellite, a comet's tail or a tree edge (streaks on a line or in a
+    /// region) does not make a frame trailed. Range 0.2 to 0.8; default 0.30 (#29's research note: the satellite frames
+    /// read 0.22 at most, the gross trails 0.38 at least). Read only when [`Self::max_streak_share`] is set.
+    pub streak_cover: f64,
+    /// The gross defocus bar (Athenaeum #29): a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`]
+    /// stars is grossly defocused when more than this share of them are rings (`ChannelMeasurement::rings` of
+    /// `ring_tested`; the test is Tokovinin & Heathcote 2006's pupil image). Range 0.3 to 0.9; default 0.5 (#29's research
+    /// note, bar B5: the focus-run donuts read above it, the soft frames and lopsided focus snapshots 0.50 at most).
+    /// `None` = the defocus bar is off.
+    pub max_ring_share: Option<f64>,
 }
 
 impl Default for SelectionConfig {
@@ -332,6 +351,9 @@ impl Default for SelectionConfig {
             max_eccentricity: None,
             min_stars: None,
             exclude_on_registration_failure: true,
+            max_streak_share: Some(DEFAULT_MAX_STREAK_SHARE),
+            streak_cover: DEFAULT_STREAK_COVER,
+            max_ring_share: Some(DEFAULT_MAX_RING_SHARE),
         }
     }
 }
@@ -339,8 +361,93 @@ impl Default for SelectionConfig {
 /// The reason of a frame whose figures were not measured (spec 5.2).
 pub const NOT_MEASURED: &str = "not measured";
 
+/// The fewest judged seeds the gross trail bar reads (Athenaeum #29; production's trail verdict read at least 100
+/// seeds): a frame with fewer is judged by the other rules alone.
+pub const GROSS_TRAIL_MIN_JUDGED: usize = 100;
+
+/// The fewest ring-tested stars the gross defocus bar reads (Athenaeum #29): a frame with fewer is judged by the other
+/// rules alone.
+pub const GROSS_DEFOCUS_MIN_TESTED: u32 = 10;
+
+/// [`SelectionConfig::max_streak_share`]'s default.
+pub const DEFAULT_MAX_STREAK_SHARE: f64 = 0.40;
+
+/// [`SelectionConfig::streak_cover`]'s default.
+pub const DEFAULT_STREAK_COVER: f64 = 0.30;
+
+/// [`SelectionConfig::max_ring_share`]'s default.
+pub const DEFAULT_MAX_RING_SHARE: f64 = 0.5;
+
+/// The start of every grossly trailed frame's reason ([`GrossFault::reason`]).
+pub const TRAILED_REASON_PREFIX: &str = "trailed: ";
+
+/// The start of every grossly defocused frame's reason ([`GrossFault::reason`]).
+pub const DEFOCUSED_REASON_PREFIX: &str = "defocused: ";
+
+/// Which gross bar a frame's own Measure fails (Athenaeum #29, [`gross_fault`]), with the facts that fail it. A frame
+/// that is not measured (under 10 voters) is a separate fact (`FrameMeasurement::is_measured`): a frame can be both, and
+/// a sparse frame (too few judged or tested stars) fails no gross bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GrossFault {
+    /// More than [`SelectionConfig::max_streak_share`] of the judged seeds are streaks, over more than
+    /// [`SelectionConfig::streak_cover`] of the field.
+    Trailed {
+        /// The weighted streak share.
+        share: f64,
+        /// The judged seeds.
+        judged: usize,
+        /// The streak cover.
+        cover: f64,
+    },
+    /// More than [`SelectionConfig::max_ring_share`] of the ring-tested stars are rings.
+    Defocused {
+        /// The ring stars.
+        rings: u32,
+        /// The testable stars.
+        tested: u32,
+    },
+}
+
+impl GrossFault {
+    /// The selection's reason: `trailed: streaks 0.69 of 347 judged stars, over 0.92 of the field` or
+    /// `defocused: 18 of 30 tested stars are rings` (starting [`TRAILED_REASON_PREFIX`] / [`DEFOCUSED_REASON_PREFIX`]).
+    pub fn reason(&self) -> String {
+        match *self {
+            GrossFault::Trailed { share, judged, cover } => {
+                format!("{TRAILED_REASON_PREFIX}streaks {share:.2} of {judged} judged stars, over {cover:.2} of the field")
+            }
+            GrossFault::Defocused { rings, tested } => format!("{DEFOCUSED_REASON_PREFIX}{rings} of {tested} tested stars are rings"),
+        }
+    }
+}
+
+/// Whether a selection reason is a gross bar's ([`GrossFault::reason`]).
+pub fn is_gross_reason(reason: &str) -> bool {
+    reason.starts_with(TRAILED_REASON_PREFIX) || reason.starts_with(DEFOCUSED_REASON_PREFIX)
+}
+
+/// The gross bar the frame's own Measure fails under `cfg`, trailed first; `None` when it fails neither, when a bar is
+/// off, and when the frame has too few judged seeds ([`GROSS_TRAIL_MIN_JUDGED`]) or ring-tested stars
+/// ([`GROSS_DEFOCUS_MIN_TESTED`]) for it. The facts are the frame's one list's, equal on every channel: the first
+/// channel's are read. No bar compares a frame with its group.
+pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossFault> {
+    let c = m.channels.first()?;
+    if let (Some(max), Some(share)) = (cfg.max_streak_share, c.streak_share) {
+        if c.judged >= GROSS_TRAIL_MIN_JUDGED && share > max && c.streak_cover > cfg.streak_cover {
+            return Some(GrossFault::Trailed { share, judged: c.judged, cover: c.streak_cover });
+        }
+    }
+    if let (Some(max), Some(rings), Some(tested)) = (cfg.max_ring_share, c.rings, c.ring_tested) {
+        if tested >= GROSS_DEFOCUS_MIN_TESTED && f64::from(rings) > max * f64::from(tested) {
+            return Some(GrossFault::Defocused { rings, tested });
+        }
+    }
+    None
+}
+
 /// One exclusion reason per frame (`None` = included), checked in the
-/// spec's order: manual exclusion, missing weight input, the weight gate,
+/// spec's order: manual exclusion, missing weight input, the gross bars
+/// ([`gross_fault`], under every weight mode), the weight gate,
 /// then the optional FWHM / eccentricity / star-count filters (frame-level:
 /// channel means for FWHM and eccentricity, the channel minimum for stars).
 /// `SelectionConfig::exclude_on_registration_failure` is not read here — see
@@ -389,6 +496,11 @@ fn select_with(
                 return Some(m.clone());
             }
             let m = inp.measurement;
+            // A gross frame is dropped under every weight mode, before "not measured", so its reason tells it from a
+            // sparse frame (Athenaeum #29).
+            if let Some(fault) = gross_fault(m, cfg) {
+                return Some(fault.reason());
+            }
             // The PSF family weighs on the star list; a frame whose list did not measure it has no PSF signal to weigh.
             if defers && !m.is_measured() {
                 return Some(NOT_MEASURED.to_string());
@@ -694,6 +806,11 @@ mod tests {
                     scale: 0.01,
                     psf_signal_weight: w,
                     psf_snr: w * 2.0,
+                    judged: 0,
+                    streak_share: None,
+                    streak_cover: 0.0,
+                    rings: None,
+                    ring_tested: None,
                     timings: MeasureTimings::default(),
                 })
                 .collect(),
@@ -969,6 +1086,127 @@ mod tests {
         assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0], None);
         let cfg = SelectionConfig { min_stars: Some(1502), ..Default::default() };
         assert_eq!(select_frames(&inputs, &w, &[false], &cfg)[0].as_deref(), Some("1501 stars below 1502"));
+    }
+
+    /// `m` with its one list's gross facts (Athenaeum #29) on every channel.
+    fn with_facts(mut m: FrameMeasurement, judged: usize, share: f64, cover: f64, rings: u32, tested: u32) -> FrameMeasurement {
+        for c in &mut m.channels {
+            (c.judged, c.streak_share, c.streak_cover, c.rings, c.ring_tested) = (judged, Some(share), cover, Some(rings), Some(tested));
+        }
+        m
+    }
+
+    /// Athenaeum #29: a grossly trailed and a grossly defocused frame are dropped under the PSF family and under Noise
+    /// weights, with their reasons; a frame under both bars, a satellite (many streaks on few cells) and a frame at exactly
+    /// half rings are kept.
+    #[test]
+    fn gross_frames_are_dropped_under_every_weight_mode_with_their_reasons() {
+        let ok = |w: f64| meas(&[w], 3.0, 0.1, 400, 5.0);
+        let ms = [
+            with_facts(ok(1.0), 347, 0.02, 0.0, 0, 30),
+            with_facts(ok(0.9), 347, 0.694, 0.92, 0, 30),
+            with_facts(ok(0.9), 300, 0.05, 0.0, 18, 30),
+            with_facts(ok(0.9), 347, 0.39, 0.92, 15, 30),
+            with_facts(ok(0.9), 347, 0.69, 0.22, 0, 30),
+        ];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let cfg = SelectionConfig::default();
+        for mode in [WeightMode::PsfSignalWeight, WeightMode::PsfSnr, WeightMode::Noise, WeightMode::Exposure] {
+            let w = compute_weights(&inputs, mode, &FormulaWeights::default(), &[false; 5]);
+            let r = if defers_weight_gate(mode) {
+                select_frames_deferring_weight_gate(&inputs, &w, &[false; 5], &cfg)
+            } else {
+                select_frames(&inputs, &w, &[false; 5], &cfg)
+            };
+            assert_eq!(r[0], None, "{mode:?}");
+            assert_eq!(r[1].as_deref(), Some("trailed: streaks 0.69 of 347 judged stars, over 0.92 of the field"), "{mode:?}");
+            assert_eq!(r[2].as_deref(), Some("defocused: 18 of 30 tested stars are rings"), "{mode:?}");
+            assert_eq!(r[3], None, "{mode:?}: under the streak bar, and half rings is not over half");
+            assert_eq!(r[4], None, "{mode:?}: the streaks cover too little of the field");
+            assert!(is_gross_reason(r[1].as_deref().unwrap()) && is_gross_reason(r[2].as_deref().unwrap()));
+        }
+        assert!(!is_gross_reason(NOT_MEASURED));
+        assert_eq!(gross_fault(&ms[1], &cfg), Some(GrossFault::Trailed { share: 0.694, judged: 347, cover: 0.92 }));
+        assert_eq!(gross_fault(&ms[2], &cfg), Some(GrossFault::Defocused { rings: 18, tested: 30 }));
+        // a frame failing both is trailed first
+        let both = with_facts(ok(0.9), 347, 0.694, 0.92, 18, 30);
+        assert!(matches!(gross_fault(&both, &cfg), Some(GrossFault::Trailed { .. })));
+    }
+
+    /// Athenaeum #29: a gross frame's reason comes before "not measured", so a gross verdict is told from a sparse frame;
+    /// a frame with too few judged or tested stars fails no gross bar and is judged by the existing rules alone.
+    #[test]
+    fn a_sparse_frame_fails_no_gross_bar_and_a_gross_one_is_told_from_it() {
+        let unmeasured = |m: FrameMeasurement| {
+            let mut m = m;
+            for c in &mut m.channels {
+                (c.fwhm_px, c.eccentricity) = (None, None);
+            }
+            m
+        };
+        let ok = |w: f64| meas(&[w], 3.0, 0.1, 400, 5.0);
+        let ms = [
+            ok(1.0),
+            with_facts(ok(0.9), 99, 0.9, 1.0, 0, 30),
+            with_facts(ok(0.9), 347, 0.0, 0.0, 9, 9),
+            unmeasured(with_facts(ok(0.9), 99, 0.9, 1.0, 9, 9)),
+            unmeasured(with_facts(ok(0.9), 800, 0.78, 0.98, 0, 0)),
+        ];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let w = compute_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 5]);
+        let r = select_frames_deferring_weight_gate(&inputs, &w, &[false; 5], &SelectionConfig::default());
+        assert_eq!(r[0], None);
+        assert_eq!(r[1], None, "99 judged seeds: no trail bar");
+        assert_eq!(r[2], None, "9 tested stars: no defocus bar");
+        assert_eq!(r[3].as_deref(), Some(NOT_MEASURED), "sparse: the existing rule");
+        assert_eq!(r[4].as_deref(), Some("trailed: streaks 0.78 of 800 judged stars, over 0.98 of the field"), "gross, and not measured too");
+        for m in &ms[1..4] {
+            assert_eq!(gross_fault(m, &SelectionConfig::default()), None);
+        }
+        // an old payload (no facts) fails no gross bar
+        assert_eq!(gross_fault(&ok(1.0), &SelectionConfig::default()), None);
+        assert_eq!(gross_fault(&FrameMeasurement { channels: Vec::new(), ..ok(1.0) }, &SelectionConfig::default()), None);
+    }
+
+    /// Athenaeum #29: `None` switches a bar off; a cover bar of its own moves the trail bar.
+    #[test]
+    fn none_switches_a_gross_bar_off() {
+        let trailed = with_facts(meas(&[1.0], 3.0, 0.1, 400, 5.0), 347, 0.694, 0.92, 18, 30);
+        let off = SelectionConfig { max_streak_share: None, ..Default::default() };
+        assert_eq!(gross_fault(&trailed, &off), Some(GrossFault::Defocused { rings: 18, tested: 30 }));
+        let both_off = SelectionConfig { max_streak_share: None, max_ring_share: None, ..Default::default() };
+        assert_eq!(gross_fault(&trailed, &both_off), None);
+        let inputs = [input(&trailed)];
+        let w = compute_weights(&inputs, WeightMode::Noise, &FormulaWeights::default(), &[false]);
+        assert_eq!(select_frames(&inputs, &w, &[false], &both_off), vec![None]);
+        let strict_cover = SelectionConfig { streak_cover: 0.95, max_ring_share: None, ..Default::default() };
+        assert_eq!(gross_fault(&trailed, &strict_cover), None);
+        let loose = SelectionConfig { max_streak_share: Some(0.25), streak_cover: 0.2, ..Default::default() };
+        let mild = with_facts(meas(&[1.0], 3.0, 0.1, 400, 5.0), 347, 0.30, 0.25, 0, 30);
+        assert!(matches!(gross_fault(&mild, &loose), Some(GrossFault::Trailed { .. })));
+        assert_eq!(gross_fault(&mild, &SelectionConfig::default()), None);
+    }
+
+    /// Athenaeum #29: a stored selection written before the gross bars reads their defaults; a stored `null` is off. An
+    /// old channel payload reads no facts.
+    #[test]
+    fn a_stored_selection_without_the_gross_fields_reads_the_defaults() {
+        let old = r#"{"minWeightFraction":0.1,"maxFwhmPx":null,"maxEccentricity":null,"minStars":null,"excludeOnRegistrationFailure":true}"#;
+        let cfg: SelectionConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg, SelectionConfig { min_weight_fraction: 0.1, ..Default::default() });
+        assert_eq!((cfg.max_streak_share, cfg.streak_cover, cfg.max_ring_share), (Some(0.40), 0.30, Some(0.5)));
+        let off: SelectionConfig = serde_json::from_str(r#"{"maxStreakShare":null,"maxRingShare":null}"#).unwrap();
+        assert_eq!((off.max_streak_share, off.max_ring_share), (None, None));
+        let text = serde_json::to_string(&SelectionConfig::default()).unwrap();
+        assert!(text.contains(r#""maxStreakShare":0.4"#) && text.contains(r#""streakCover":0.3"#) && text.contains(r#""maxRingShare":0.5"#), "{text}");
+        assert_eq!(serde_json::from_str::<SelectionConfig>(&text).unwrap(), SelectionConfig::default());
+        // a channel payload written before the facts
+        let mut v = serde_json::to_value(&meas(&[1.0], 3.0, 0.1, 400, 5.0).channels[0]).unwrap();
+        for k in ["judged", "streakShare", "streakCover", "rings", "ringTested"] {
+            assert!(v.as_object_mut().unwrap().remove(k).is_some(), "{k} is serialized");
+        }
+        let c: ChannelMeasurement = serde_json::from_value(v).unwrap();
+        assert_eq!((c.judged, c.streak_share, c.streak_cover, c.rings, c.ring_tested), (0, None, 0.0, None, None));
     }
 
     #[test]

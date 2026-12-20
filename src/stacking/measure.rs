@@ -100,7 +100,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// registration's budget of fits it keeps (at every positive budget, at any limit), so the rest is drawn over what is
 /// left, and the clipped stars fitted apart carry `BLOCK`; a frame whose first ⌈N / 2⌉ voters already hold the budget in
 /// kept fits, and a list that is whole, are the same bits.
-pub const MEASURE_STAGE_VERSION: u32 = 4;
+/// 5 = the channel carries the frame's gross facts (Athenaeum #29): the judged seeds, the streak share and cover
+/// (rustafits' `star_measure::streak`) and the ring census, which stacking's Measure now asks for; no figure moves, the
+/// payload does.
+pub const MEASURE_STAGE_VERSION: u32 = 5;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
@@ -261,6 +264,23 @@ pub struct ChannelMeasurement {
     /// PSF SNR of the frame (see [`psf_signal::psf_snr`]), once per frame as the weight; dimensionless, 0 when it cannot
     /// be computed.
     pub psf_snr: f64,
+    /// The frame's judged seeds (Athenaeum #29; rustafits' `PlaneMeasurement::judged`): every seed of its list whose fit
+    /// window was tried, accepted or refused. Equal on every channel (the one list). 0 in a payload written before it.
+    pub judged: usize,
+    /// The frame's streak share (rustafits' `PlaneMeasurement::streak_share`): the judged seeds the fit refused as a
+    /// streak (`Line`, `Runaway`, `CentreAtRim`, `CentreMoved`), weighted by the star limit's design weights; `None` when
+    /// no seed was judged and in a payload written before it. Equal on every channel.
+    pub streak_share: Option<f64>,
+    /// The frame's streak cover (rustafits' `PlaneMeasurement::streak_cover`): the share of the field's occupied 8 × 8
+    /// cells whose weighted streak share is over one half. 0 in a payload written before it. Equal on every channel.
+    pub streak_cover: f64,
+    /// The ring stars of the frame's ring census (rustafits' `PlaneMeasurement::rings`: a core darker than the ring
+    /// around it, the pupil's image of a star far out of focus) among [`Self::ring_tested`]; `None` in a payload written
+    /// before it. Equal on every channel.
+    pub rings: Option<u32>,
+    /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
+    /// `None` in a payload written before it. Equal on every channel.
+    pub ring_tested: Option<u32>,
     /// Per-phase wall time of this plane's measurement (perf tier 1 Task 0).
     /// Not part of the cached `metrics` artifact payload — a timing, not a measurement.
     #[serde(skip)]
@@ -602,7 +622,8 @@ fn ht_sums(fits: &[StarFit]) -> HtSums {
 }
 
 /// The module's options for the frame's list: the stacking limit, the calibrated domain with the caller's gain, and the
-/// plane facts the caller states.
+/// plane facts the caller states. The ring census is on (Athenaeum #29): selection's gross defocus bar reads it, and no
+/// figure does.
 fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNoise, domain: sm::Domain) -> sm::MeasureOptions {
     // A three-plane image is a debayered colour image's: its planes 0 / 1 / 2 are R / G / B, and the list is read on G.
     let colour = n_planes == 3;
@@ -614,6 +635,7 @@ fn star_options(opts: &MeasureOptions, n_planes: usize, pixel_noise: sm::PixelNo
         pixel_noise,
         cfa_site_share: colour.then_some(0.5),
         block_floor: opts.block_floor,
+        ring_census: true,
         ..sm::MeasureOptions::with_limit(opts.max_stars)
     }
 }
@@ -772,6 +794,11 @@ fn channel_of(
         // scale-invariant, so the ADU-unit inputs give the native-unit answer.
         psf_signal_weight: psf_signal::psf_signal_weight(ht.tflux, ht.tmean_flux, m.noise.sigma, m.noise.m_star),
         psf_snr: psf_signal::psf_snr(ht.tflux, m.noise.sigma),
+        judged: m.judged,
+        streak_share: m.streak_share,
+        streak_cover: m.streak_cover,
+        rings: m.rings,
+        ring_tested: m.ring_tested,
         timings: MeasureTimings::default(),
     }
 }
@@ -1839,7 +1866,8 @@ mod tests {
     /// Plan B B0 (PB-1) and Plan D D1w: a channel without `c` and without the frame-common figures writes none of their
     /// keys, so the cached `metrics` payload of a plain frame carries nothing the later plans added. The byte string is
     /// the 11a wire (the figures became `Option`s and `whole` arrived; `MEASURE_STAGE_VERSION` 2), pinned afresh: the
-    /// pre-B0 literal could not survive that change.
+    /// pre-B0 literal could not survive that change. Athenaeum #29 (`MEASURE_STAGE_VERSION` 5) appends the gross facts,
+    /// which every channel writes (0 / `null` on a channel that has none).
     #[test]
     fn a_plain_channel_writes_none_of_the_optional_keys() {
         let plain = ChannelMeasurement { stars_detected: 5, stars_fitted: 3.0, fwhm_px: Some(2.5), ..Default::default() };
@@ -1859,7 +1887,7 @@ mod tests {
     }
 
     /// The bytes of [`a_plain_channel_writes_none_of_the_optional_keys`]'s channel on the 11a wire.
-    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"listNoise\":0.0,\"listMStar\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0}";
+    const PLAIN_CHANNEL_JSON: &str = "{\"starsDetected\":5,\"starsFitted\":3.0,\"starsRefused\":0,\"refusedByReason\":{},\"starsUnsaturated\":0.0,\"beta\":null,\"fwhmPx\":2.5,\"eccentricity\":null,\"tflux\":0.0,\"tmeanFlux\":0.0,\"meanFluxRejected\":0,\"whole\":false,\"mStar\":0.0,\"nStar\":0.0,\"noise\":0.0,\"noiseSource\":\"mrs\",\"median\":0.0,\"mad\":0.0,\"medianMeanDev\":0.0,\"snrWeight\":0.0,\"noiseScaleLow\":0.0,\"noiseScaleHigh\":0.0,\"location\":0.0,\"scale\":0.0,\"listNoise\":0.0,\"listMStar\":0.0,\"psfSignalWeight\":0.0,\"psfSnr\":0.0,\"judged\":0,\"streakShare\":null,\"streakCover\":0.0,\"rings\":null,\"ringTested\":null}";
 
     /// Plan D D1w: the frame-common fields ride `stacking_run_frames.metrics_json` under camelCase names and a payload
     /// written before them decodes with all three `None`.

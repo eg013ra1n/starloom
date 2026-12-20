@@ -254,13 +254,13 @@ mod tests {
     /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
     /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
     /// defaults to 6, Task 11b, fix round 11bx; the measurement, registration and normalization pins again with rustafits'
-    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three; the registration pins alone with `ALIGN_VERSION` 2 → 3, issue #37: the measurement and normalization pins stand, the block's floor key is absent at N 9000 and B 2000; and again with `MEASURE_STAGE_VERSION` 4, issue #37 round F1: the measurement, registration and normalization pins all move, the calibration one stands; and again with the floor at every positive budget, issue #37 round F2: the block's floor key is folded at N 9000 and B 2000 too, so the measurement and normalization pins move, the registration and calibration ones stand).
+    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three; the registration pins alone with `ALIGN_VERSION` 2 → 3, issue #37: the measurement and normalization pins stand, the block's floor key is absent at N 9000 and B 2000; and again with `MEASURE_STAGE_VERSION` 4, issue #37 round F1: the measurement, registration and normalization pins all move, the calibration one stands; and again with the floor at every positive budget, issue #37 round F2: the block's floor key is folded at N 9000 and B 2000 too, so the measurement and normalization pins move, the registration and calibration ones stand; and again with `MEASURE_STAGE_VERSION` 5, issue #29: the measurement, registration and normalization pins all move with the version they fold, the calibration one stands, and no subtree reads `selection`, whose gross bars are hashed only where selection is: the stack stage hash and the config hash).
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "bab47b14b709aebe", "88302fd028ad7ed8", "79298f2404b391a7"),
-            ("FastPreview", "0f3177998fbce0da", "bab47b14b709aebe", "0ff7d45f46a0bc86", "f733b8e9ff6e0992"),
-            ("MaximumQuality", "0f3177998fbce0da", "bab47b14b709aebe", "e6a71766bc25872c", "2d67cb5291dbc3d2"),
+            ("Default", "0f3177998fbce0da", "b0403ceaaec1c22a", "22e899b241314f2f", "f69d82df6ccde941"),
+            ("FastPreview", "0f3177998fbce0da", "b0403ceaaec1c22a", "1f8bf284a9caee2c", "869205dd9a9738d7"),
+            ("MaximumQuality", "0f3177998fbce0da", "b0403ceaaec1c22a", "fa7ec01308f239bf", "bf783b52e679871a"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

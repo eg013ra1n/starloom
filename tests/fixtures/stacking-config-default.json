@@ -36,7 +36,10 @@
     "maxFwhmPx": null,
     "maxEccentricity": null,
     "minStars": null,
-    "excludeOnRegistrationFailure": true
+    "excludeOnRegistrationFailure": true,
+    "maxStreakShare": 0.4,
+    "streakCover": 0.3,
+    "maxRingShare": 0.5
   },
   "reference": {
     "mode": "auto",
