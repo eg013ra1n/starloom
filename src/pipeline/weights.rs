@@ -31,7 +31,7 @@ use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::measure::ChannelMeasurement;
 use crate::stacking::psf_signal::{self, StarFit};
 use crate::stacking::run_helpers::map_scale;
-use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, WeightInput};
+use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, NotMeasuredScale, WeightInput};
 
 /// `reason` of a fallback names "under 20 common stars"; the count it names is the module's.
 const _: () = assert!(common_set::COMMON_MIN_STARS == 20);
@@ -127,8 +127,8 @@ fn member_frame<'a>(ch: &ChannelMeasurement, fits: &'a [StarFit], map: &'a Pixel
 /// The common set of the group and every member's flux over it: the anchor's candidates, then each member's match
 /// through its own stored map, one member's fits resident at a time (`frame_outcome` of Athenaeum's reweigh, reading the
 /// `.athf` files of `fits_root`, the folder of the measurement report in use). One set per FRAME: an OSC frame's three
-/// channels share its one list, so the group has one set. A member that is not measured (no FWHM: only outside the PSF
-/// family, which leaves such a frame out) has no list to match and matches nothing.
+/// channels share its one list, so the group has one set. A frame that is not measured (no FWHM) is no member of the set (its few
+/// voters would count against the set's presence): it has no list to match.
 fn frame_outcome(
     ctx: &Ctx<'_>,
     fits_root: &Path,
@@ -277,16 +277,33 @@ pub(crate) fn weigh(
     };
     let mut report = WeightsReport::new(settings);
 
-    // The members: included, measured, weighed, registered.
+    // The members: included, measured (ten voters or more), weighed, registered. A frame under ten voters is no member of
+    // the common set (its few voters would count against the set's presence); under the PSF family it is weighed apart
+    // (issue #38), as Athenaeum's reweigh does.
     let members: Vec<usize> = finished
         .frames
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.included && f.measurement.is_some() && f.weight.is_some())
+        .filter(|(_, f)| f.included && f.weight.is_some() && f.measurement.as_ref().is_some_and(|m| m.is_measured()))
         .map(|(i, _)| i)
         .collect();
+    let sparse: Vec<usize> = if defers_weight_gate(cfg.measurement.weight_mode) {
+        finished
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.included && f.weight.is_some() && f.measurement.as_ref().is_some_and(|m| !m.is_measured()))
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
     if !members.is_empty() {
-        reweigh(ctx, &mut finished, &members, &rows, transforms, sources, cfg, &mut report)?;
+        reweigh(ctx, &mut finished, &members, &sparse, &rows, transforms, sources, cfg, &mut report)?;
+    } else {
+        // No member, so no set to build: the not-measured frames keep their Measure-time weights, floor judged.
+        let pinned: Option<&Path> = transforms.reference_pinned.then_some(transforms.reference.as_path());
+        weigh_not_measured(ctx, &mut finished, &sparse, None, pinned, cfg);
     }
     report.frames = finished
         .frames
@@ -303,6 +320,7 @@ fn reweigh(
     ctx: &Ctx<'_>,
     finished: &mut MeasureReport,
     members: &[usize],
+    sparse: &[usize],
     rows: &FrameMap<&TransformFrame>,
     transforms: &TransformsReport,
     sources: &FrameMap<FrameFacts>,
@@ -440,6 +458,12 @@ fn reweigh(
         Some(w) => w,
         None => members.iter().map(|&i| finished.frames[i].weight.clone().expect("a member is weighed")).collect(),
     };
+    // The not-measured frames' scale reads the members' Measure-time weights, taken before the loop below replaces them.
+    let scale: Option<NotMeasuredScale> = (any_measured && !sparse.is_empty()).then(|| {
+        let measure_time: Vec<&FrameWeight> =
+            members.iter().map(|&i| finished.frames[i].weight.as_ref().expect("a member is weighed")).collect();
+        NotMeasuredScale::of_members(&measure_time, &weights)
+    });
     // PD-17: only a named reference stays under the floor (Athenaeum forces a manual pin in despite the selection); an
     // auto reference is the geometry's origin and nothing more, and is excluded like any frame.
     let pinned: Option<&Path> = transforms.reference_pinned.then_some(transforms.reference.as_path());
@@ -451,21 +475,13 @@ fn reweigh(
             }
         }
         let gate = weight_gate(&w, &cfg.selection);
-        let frame = &mut finished.frames[i];
-        frame.weight = Some(w);
-        if let Some(reason) = gate {
-            if pinned.is_some_and(|p| same_frame(p, &frame.file)) {
-                warn_user(ctx, &format!("the reference frame {} is kept despite its weight: {reason}", frame.file.display()));
-            } else {
-                tracing::warn!(path = %frame.file.display(), reason = %reason, "frame excluded");
-                frame.included = false;
-                frame.reason = Some(reason);
-            }
-        }
+        finished.frames[i].weight = Some(w);
+        apply_weight_floor(ctx, &mut finished.frames[i], gate, pinned);
     }
+    weigh_not_measured(ctx, finished, sparse, scale.as_ref(), pinned, cfg);
     // One scale per weights table (PD-6): a frame the reweigh did not weigh carries no weight.
     if any_measured {
-        let member_set: HashSet<usize> = members.iter().copied().collect();
+        let member_set: HashSet<usize> = members.iter().chain(sparse).copied().collect();
         for (i, f) in finished.frames.iter_mut().enumerate() {
             if !member_set.contains(&i) {
                 f.weight = None;
@@ -473,4 +489,139 @@ fn reweigh(
         }
     }
     Ok(())
+}
+
+/// The 5 % weight floor's verdict on one included frame, applied the same way to a member and to a not-measured frame
+/// (issue #38): a frame under it is excluded with the floor's reason, except the named reference, which stays with a
+/// warning (PD-17). The caller has already stored the frame's weight.
+fn apply_weight_floor(ctx: &Ctx<'_>, frame: &mut MeasureFrame, gate: Option<String>, pinned: Option<&Path>) {
+    let Some(reason) = gate else { return };
+    if pinned.is_some_and(|p| same_frame(p, &frame.file)) {
+        warn_user(ctx, &format!("the reference frame {} is kept despite its weight: {reason}", frame.file.display()));
+    } else {
+        tracing::warn!(path = %frame.file.display(), reason = %reason, "frame excluded");
+        frame.included = false;
+        frame.reason = Some(reason);
+    }
+}
+
+/// `weigh_not_measured` of Athenaeum's reweigh: weighs the included, not-measured frames of a PSF-family group (issue #38)
+/// on the members' scale when the group has a set (`scale`), at their Measure-time weight when it fell back or has no
+/// member (`None`); then the floor and the named-reference exception, as for a member. One `info!` names the frames.
+fn weigh_not_measured(
+    ctx: &Ctx<'_>,
+    finished: &mut MeasureReport,
+    sparse: &[usize],
+    scale: Option<&NotMeasuredScale>,
+    pinned: Option<&Path>,
+    cfg: &AlgorithmConfig,
+) {
+    if sparse.is_empty() {
+        return;
+    }
+    let mut named: Vec<String> = Vec::with_capacity(sparse.len());
+    for &i in sparse {
+        let measure_time = finished.frames[i].weight.clone().expect("a not-measured frame is weighed");
+        let w = match scale {
+            Some(scale) => scale.weigh(&measure_time),
+            None => measure_time,
+        };
+        tracing::debug!(path = %finished.frames[i].file.display(), weight = w.normalized_mean, "frame weighed without a star set");
+        named.push(finished.frames[i].file.display().to_string());
+        let gate = weight_gate(&w, &cfg.selection);
+        finished.frames[i].weight = Some(w);
+        apply_weight_floor(ctx, &mut finished.frames[i], gate, pinned);
+    }
+    tracing::info!(
+        count = named.len(),
+        frames = %named.join(", "),
+        basis = if scale.is_some() { "members_scale" } else { "measure_time" },
+        "weights: not-measured frames weighed"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::pipeline::NoProgress;
+
+    fn weight(raw: f64, normalized: f64) -> FrameWeight {
+        FrameWeight { channels: vec![raw], normalized: vec![normalized], mean: raw, normalized_mean: normalized, missing: None }
+    }
+
+    fn row(name: &str, w: FrameWeight) -> MeasureFrame {
+        MeasureFrame {
+            file: PathBuf::from(name),
+            measurement: None,
+            weight: Some(w),
+            included: true,
+            reason: None,
+            measure_floored: true,
+            folded_from: Vec::new(),
+        }
+    }
+
+    fn with_ctx(f: impl FnOnce(&Ctx<'_>)) {
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let cancel = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx { pool, cancel: &cancel, progress: &NoProgress, memory_budget_bytes: 1 << 30, work_dir: dir.path() };
+        f(&ctx);
+    }
+
+    fn report(frames: Vec<MeasureFrame>) -> MeasureReport {
+        let mut r = MeasureReport::new(AlgorithmConfig::default(), BTreeMap::new());
+        r.frames = frames;
+        r
+    }
+
+    /// Athenaeum issue #38, the pipeline's mirror of the reweigh: a not-measured frame is weighed on the members' scale
+    /// (its Measure-time raw weight times the median of set weight over Measure-time weight, over the members' maximum,
+    /// capped at 1), the 5 % floor judges it as a member, and the named reference stays under it.
+    #[test]
+    fn a_not_measured_frame_is_weighed_on_the_members_scale_and_meets_the_floor() {
+        let cfg = AlgorithmConfig::default();
+        // Members: Measure-time raw 4, 2, 1 became 8, 6, 5 on the set (ratios 2, 3, 5: the median is 3; the maximum 8).
+        let measure_time = [weight(4.0, 1.0), weight(2.0, 0.5), weight(1.0, 0.25)];
+        let set = [weight(8.0, 1.0), weight(6.0, 0.75), weight(5.0, 0.625)];
+        let scale = NotMeasuredScale::of_members(&measure_time.iter().collect::<Vec<_>>(), &set);
+        assert_eq!((scale.ratio.clone(), scale.max.clone()), (vec![3.0], vec![8.0]));
+        let frames = vec![
+            row("big.fits", weight(2.0, 0.5)),      // 2 x 3 = 6: 0.75
+            row("huge.fits", weight(10.0, 1.0)),    // 30: capped at 1, sets no maximum
+            row("faint.fits", weight(0.1, 0.025)),  // 0.3 / 8 = 0.0375: under the floor
+            row("pinned.fits", weight(0.1, 0.025)), // the same, but the named reference
+        ];
+        with_ctx(|ctx| {
+            let mut finished = report(frames);
+            let pinned = PathBuf::from("pinned.fits");
+            weigh_not_measured(ctx, &mut finished, &[0, 1, 2, 3], Some(&scale), Some(&pinned), &cfg);
+            let at = |i: usize| finished.frames[i].weight.clone().unwrap();
+            assert!((at(0).normalized_mean - 0.75).abs() < 1e-12 && (at(0).channels[0] - 6.0).abs() < 1e-12);
+            assert_eq!(at(1).normalized_mean, 1.0, "capped at 1");
+            assert!((at(2).normalized_mean - 0.0375).abs() < 1e-12);
+            assert!(finished.frames[0].included && finished.frames[1].included);
+            assert!(!finished.frames[2].included);
+            assert!(finished.frames[2].reason.as_deref().is_some_and(|r| r.contains("below 0.05 of the group maximum")));
+            assert!(finished.frames[3].included, "the named reference stays under the floor");
+        });
+    }
+
+    /// With no set (a group that fell back, or has no member) a not-measured frame keeps its Measure-time weight, and the
+    /// floor still judges it.
+    #[test]
+    fn a_not_measured_frame_without_a_set_keeps_its_measure_time_weight() {
+        let cfg = AlgorithmConfig::default();
+        with_ctx(|ctx| {
+            let mut finished = report(vec![row("a.fits", weight(2.0, 0.5)), row("b.fits", weight(0.1, 0.03))]);
+            weigh_not_measured(ctx, &mut finished, &[0, 1], None, None, &cfg);
+            assert_eq!(finished.frames[0].weight, Some(weight(2.0, 0.5)));
+            assert!(finished.frames[0].included);
+            assert!(!finished.frames[1].included, "0.03 is under the 5 % floor");
+        });
+    }
 }

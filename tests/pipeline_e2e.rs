@@ -3868,10 +3868,13 @@ fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     let sparse = &back.frames[3];
     let ch = &sparse.measurement.as_ref().expect("the frame was read and its stars fitted").channels[0];
     assert!(ch.fwhm_px.is_none() && ch.eccentricity.is_none(), "figures absent in measure.json, never 0: {ch:?}");
-    // A frame under ten voters is not measured: the PSF family leaves it out with that reason (spec 5.2), and it is never
-    // given a 0.0 FWHM that would rank it sharpest.
-    assert!(!report.frames[3].included, "{:?}", report.frames[3].reason);
-    assert_eq!(report.frames[3].reason.as_deref(), Some("not measured"));
+    // A frame under ten voters is not measured, and is never given a 0.0 FWHM that would rank it sharpest. Athenaeum issue
+    // #38: the PSF family no longer leaves it out for that: it keeps its fits' weight, stays in the stack and is no
+    // reference candidate (`measure_floored`); only a frame with no fitted star weighs 0 and leaves.
+    assert!(report.frames[3].included, "{:?}", report.frames[3].reason);
+    assert_eq!(report.frames[3].reason, None);
+    assert!(report.frames[3].measure_floored, "never the reference");
+    assert!(report.frames[3].weight.as_ref().is_some_and(|w| w.normalized_mean > 0.0), "{:?}", report.frames[3].weight);
     assert!(report.frames[..3].iter().all(|f| f.included && !f.measure_floored), "the full frames are kept");
     assert_eq!(back.frames[3].reason, report.frames[3].reason);
     // measure.csv leaves the cells empty.

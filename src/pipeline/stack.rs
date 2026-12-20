@@ -73,7 +73,7 @@ use crate::stacking::integrate::{
 };
 use crate::stacking::ln::LnFrameGrids;
 use crate::stacking::rej::RejBitmapSet;
-use crate::stacking::weights::FrameWeight;
+use crate::stacking::weights::{defers_weight_gate, FrameWeight};
 
 /// The stage's folder under the working folder: `weights.json` lives there.
 pub const STACK_DIR: &str = "stack";
@@ -362,7 +362,7 @@ fn run(
     };
     let anchor = {
         let refs: Vec<&StackFrame> = members.iter().collect();
-        Ranking::of(&refs, width, height).anchor(ctx).ok_or_else(|| anyhow!("no included frame to anchor normalization"))?
+        Ranking::of(&refs, width, height, defers_weight_gate(cfg.measurement.weight_mode)).anchor(ctx).ok_or_else(|| anyhow!("no included frame to anchor normalization"))?
     };
     let channels = members[anchor].measurement.channels.len();
 

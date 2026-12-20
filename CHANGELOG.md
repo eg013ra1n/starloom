@@ -16,6 +16,20 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
 
 ### Changed
 
+- **A frame under ten voters keeps its place in the stack under the PSF-family weights** (Athenaeum issue #38). The
+  selection no longer leaves a not-measured frame out for that (`weights::selection_drop` and `measurement_drop` read no
+  "not measured" rule of their own; `measurement_drop` lost its `psf_family` argument, and `keep_takes` is gone: a stored
+  keep takes wherever it can): such a frame is judged by its weight like any frame, "weight 0: no PSF signal" when it
+  kept no fit and the 5 % floor after Register otherwise. A set FWHM, eccentricity, elongation or star-count cap still
+  never passes an absent figure (`DropKind::NotMeasured`). `ChannelMeasurement::takes_group_c` makes a not-measured plane
+  with kept fits and no `c` take the group channel's median `c` as a plane at floor (i) does (`substitute_group_c`; it
+  still donates no `c` and is not counted at floor; the `metrics` payload is unchanged). The reweigh (pipeline
+  `current_weights`, mirrored in Athenaeum's run) leaves such a frame out of the frame-common star set and weighs it on
+  the members' scale (`weights::NotMeasuredScale`: its Measure-time raw weight times the median over the members of set
+  weight over Measure-time weight, over the members' maximum, capped at 1; at its Measure-time weight when the group
+  has no set), and the floor and the named-reference exception run on it as on a member. It is never a reference
+  candidate (`MeasureFrame::measure_floored` is set for it) and ranks with weight 0 for the normalization anchor and the LN
+  reference (`weights::ranking_weights`). No stage's bytes move and no version changes.
 - **The user's strictness: an elongation cap, a per-frame judgement the plan shares, and a kept frame** (Athenaeum issue
   #29 part 2). `ChannelMeasurement::elongation_px` is the frame's smear in pixels (rustafits'
   `FrameAggregates::elongation_px`: the shape voters' median long-axis FWHM less short-axis FWHM, before the pixel's box;

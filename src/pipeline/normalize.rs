@@ -66,7 +66,7 @@ use crate::stacking::ln::{
 };
 use crate::stacking::psf_signal::StarFit;
 use crate::stacking::run_helpers::{pick_ln_anchor, AnchorPick};
-use crate::stacking::weights::{reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
+use crate::stacking::weights::{defers_weight_gate, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
 
 /// The stage's folder under the working folder.
 pub const NORMALIZE_DIR: &str = "ln";
@@ -99,9 +99,14 @@ pub(crate) struct Ranking {
 }
 
 impl Ranking {
-    pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize) -> Ranking {
+    pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize, psf_family: bool) -> Ranking {
         Ranking {
-            weights: members.iter().map(|m| m.weight.clone()).collect(),
+            // A frame that did not measure ranks with weight 0 under the PSF family (issue #38).
+            weights: crate::stacking::weights::ranking_weights(
+                &members.iter().map(|m| &m.weight).collect::<Vec<_>>(),
+                &members.iter().map(|m| &m.measurement).collect::<Vec<_>>(),
+                psf_family,
+            ),
             star_counts: star_count_ranks(members.iter().map(|m| m.measurement.min_stars_weighted())),
             sky: members.iter().map(|m| m.measurement.mean_median()).collect(),
             coverage: members
@@ -307,7 +312,7 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         (reader.width(), reader.height())
     };
     let frame_refs: Vec<&StackFrame> = stack_frames.iter().collect();
-    let ranking = Ranking::of(&frame_refs, ref_w, ref_h);
+    let ranking = Ranking::of(&frame_refs, ref_w, ref_h, defers_weight_gate(cfg.measurement.weight_mode));
 
     // Spec §2.3 (L-10): the one scale rule, on this group's LN geometry.
     let scale_px = resolve_scale(&ln_cfg, ref_w, ref_h);
@@ -400,7 +405,7 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
             warn_user(ctx, &message);
         } else {
             let refs: Vec<&StackFrame> = survivors.iter().map(|&k| &stack_frames[k]).collect();
-            report.anchor_after_exclusions = Ranking::of(&refs, ref_w, ref_h).anchor(ctx).map(|i| member_file(survivors[i]));
+            report.anchor_after_exclusions = Ranking::of(&refs, ref_w, ref_h, defers_weight_gate(cfg.measurement.weight_mode)).anchor(ctx).map(|i| member_file(survivors[i]));
         }
     }
 
@@ -740,7 +745,7 @@ mod tests {
             let frames: Vec<StackFrame> = counts.iter().enumerate().map(|(i, &c)| frame(i as i64, c)).collect();
             assert_eq!(frames[0].measurement.min_stars(), frames[1].measurement.min_stars(), "premise: both round alike");
             let members: Vec<&StackFrame> = frames.iter().collect();
-            let r = Ranking::of(&members, 64, 48);
+            let r = Ranking::of(&members, 64, 48, false);
             let (pick, _) = pick_ln_anchor(&r.weights, &r.star_counts, &r.sky, &r.coverage);
             assert_eq!(pick.map(|p| p.idx), Some(expected), "counts {counts:?}");
         }

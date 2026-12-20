@@ -891,7 +891,9 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             None => {
                 f.included = true;
                 // The deferred floor will judge the frame after registration; the reference pick must not see it.
-                f.measure_floored = defers_weight_gate(mode) && weight_gate(&weights[k], &cfg.selection).is_some();
+                // A frame that did not measure has no FWHM: weighed and stacked, but no reference candidate (issue #38).
+                let sparse = f.measurement.as_ref().is_some_and(|m| !m.is_measured());
+                f.measure_floored = defers_weight_gate(mode) && (sparse || weight_gate(&weights[k], &cfg.selection).is_some());
             }
         }
         tracing::debug!(path = %f.file.display(), weight = weights[k].normalized_mean, included = f.included, "frame measured");

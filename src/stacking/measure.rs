@@ -337,6 +337,22 @@ impl ChannelMeasurement {
         self.fwhm_px.is_some() && !self.aperture_correction_reported_only && self.aperture_correction.is_none()
     }
 
+    /// Whether the group fold gives this plane the group channel's `c` ([`Self::take_group_c`]): a plane at floor (i)
+    /// ([`Self::at_floor`]), or a plane whose frame did not measure (under [`sm::MIN_VOTERS`] voters: no ring was read, so
+    /// no `c`) but kept fits (`stars_fitted > 0`) whose `c` was never applied elsewhere (not
+    /// [`Self::aperture_correction_reported_only`], no own `c`). Such a frame stays in the stack under the PSF-family
+    /// weights (Athenaeum issue #38); its fits' `signal` is the model flux alone, exactly a floor plane's, so the group's
+    /// `c` is the same stand-in (R-PB4-5). A plane with no fit at all weighs 0 and takes nothing. Only the substitution
+    /// reads this: [`Self::at_floor`], [`channel_c_inputs`] and [`channel_c_summary`] are unchanged, so a not-measured
+    /// plane donates no `c` and is not counted at floor.
+    pub fn takes_group_c(&self) -> bool {
+        self.at_floor()
+            || (self.fwhm_px.is_none()
+                && self.stars_fitted > 0.0
+                && !self.aperture_correction_reported_only
+                && self.aperture_correction.is_none())
+    }
+
     /// Substitutes the channel's group-median aperture correction `c` for this plane's missing one.
     ///
     /// Plan B B4 (R-PB4-5): take the group channel's median kept `c` `m` as this plane's stand-in. `tflux` and
@@ -356,7 +372,8 @@ impl ChannelMeasurement {
 /// do.
 ///
 /// Plan B B4 (R-PB4-5), one channel of a group: when at least two planes carry a measured `c`, every plane at floor (i)
-/// takes the median of those `c`s ([`ChannelMeasurement::take_group_c`]). Returns `Some((m, planes substituted))`, or
+/// takes the median of those `c`s ([`ChannelMeasurement::take_group_c`]), and so does every plane of a frame under ten
+/// voters that kept fits ([`ChannelMeasurement::takes_group_c`], Athenaeum issue #38). Returns `Some((m, planes substituted))`, or
 /// `None` when nothing was substituted (under two peers, or no plane at floor). Pure: the caller logs.
 pub fn substitute_group_c(planes: &mut [&mut ChannelMeasurement]) -> Option<(f64, usize)> {
     let kept = channel_c_inputs(planes.iter().map(|p| &**p));
@@ -366,7 +383,7 @@ pub fn substitute_group_c(planes: &mut [&mut ChannelMeasurement]) -> Option<(f64
         return None;
     }
     let mut n = 0;
-    for p in planes.iter_mut().filter(|p| p.at_floor()) {
+    for p in planes.iter_mut().filter(|p| p.takes_group_c()) {
         p.take_group_c(m);
         n += 1;
     }
@@ -1569,21 +1586,44 @@ mod tests {
         assert_eq!(channel_c_summary(&kept).count, 0, "no 'fewer than 5' warning fired on the mosaic");
     }
 
-    /// Task 11x A2 (a): a frame under ten voters is not a floor plane: it takes no group `c` and is not counted.
+    /// Athenaeum issue #38 (Task 11x A2 (a), reworked): a frame under ten voters that kept fits is not a floor plane (it
+    /// donates no `c` and is not counted at floor) but takes the group's `c` like one, so its PSF-family weight stands on
+    /// the same correction; a plane with no fit at all takes nothing.
     #[test]
-    fn a_frame_under_ten_voters_takes_no_group_c_and_is_not_counted_at_floor() {
+    fn a_frame_under_ten_voters_takes_the_group_c_and_is_not_counted_at_floor() {
         let (mut a, mut b) = (plane_with(Some(1.2), Some(3.0)), plane_with(Some(1.3), Some(3.0)));
         let mut floor = plane_with(None, Some(3.0));
         let mut few = plane_with(None, None);
-        let kept = channel_c_inputs([&a, &b, &floor, &few]);
+        let mut starless = ChannelMeasurement { stars_fitted: 0.0, ..plane_with(None, None) };
+        assert!(!few.at_floor() && few.takes_group_c(), "not floor, but takes the group c");
+        assert!(!starless.takes_group_c(), "no fit at all: nothing to scale");
+        let kept = channel_c_inputs([&a, &b, &floor, &few, &starless]);
         let summary = channel_c_summary(&kept);
         assert_eq!((summary.planes, summary.count), (2, 1), "only the measured plane at floor is counted");
-        let got = substitute_group_c(&mut [&mut a, &mut b, &mut floor, &mut few]).expect("one floor plane");
-        assert_eq!(got.1, 1);
+        assert_eq!(summary.median, Some(1.25), "the not-measured plane donates no c");
+        let got = substitute_group_c(&mut [&mut a, &mut b, &mut floor, &mut few, &mut starless]).expect("two planes take it");
+        assert_eq!(got.1, 2, "the floor plane and the not-measured plane");
         assert!((got.0 - 1.25).abs() < 1e-12);
-        assert_eq!(few.aperture_correction_group, None);
-        assert_eq!(few.tflux, 1.0);
+        assert_eq!(few.aperture_correction_group, Some(1.25));
+        assert_eq!(few.aperture_correction, None, "the module's own c stays None");
+        assert!((few.tflux - 1.25).abs() < 1e-12 && (few.tmean_flux - 1.25).abs() < 1e-12);
+        assert!((few.psf_signal_weight - 1.25 * 1.25).abs() < 1e-12, "psf_signal_weight scales by m squared");
+        assert!((few.psf_snr - 1.25 * 1.25).abs() < 1e-12);
+        assert_eq!(starless.aperture_correction_group, None);
+        assert_eq!((starless.tflux, starless.psf_signal_weight), (1.0, 1.0));
         assert_eq!(floor.aperture_correction_group, Some(1.25));
+    }
+
+    /// An OSC mosaic's not-measured plane never takes a group `c` (its signals never carried one to replace).
+    #[test]
+    fn a_not_measured_mosaic_plane_never_takes_the_group_c() {
+        let osc = |c: Option<f64>, fwhm: Option<f64>| ChannelMeasurement {
+            aperture_correction_reported_only: true,
+            ..plane_with(c, fwhm)
+        };
+        let (mut a, mut b, mut few) = (osc(Some(1.2), Some(3.0)), osc(Some(1.3), Some(3.0)), osc(None, None));
+        assert!(!few.takes_group_c());
+        assert!(substitute_group_c(&mut [&mut a, &mut b, &mut few]).is_none());
     }
 
     #[test]
