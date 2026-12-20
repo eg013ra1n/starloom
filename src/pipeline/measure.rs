@@ -50,7 +50,7 @@ use crate::stacking::measure::{
 };
 use crate::stacking::psf_signal::StarFit;
 use crate::stacking::weights::{
-    compute_group_weights, defers_weight_gate, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
+    compute_group_weights, defers_weight_gate, gross_fault, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
     WeightMode,
 };
 
@@ -748,14 +748,22 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
         }
     }
 
-    // The fold: one channel at a time, over every measured member (never narrowed to the included ones).
+    // The fold: one channel at a time, over every measured member (never narrowed to the included ones), except a frame
+    // that fails a gross bar of its own Measure (`gross_fault`, Athenaeum issue #29): it donates no `c` and takes none,
+    // as in the run's `measure_group_finish`.
     let channels = if already_folded {
         0
     } else {
         out.frames.iter().filter_map(|f| f.measurement.as_ref()).map(|m| m.channels.len()).max().unwrap_or(0)
     };
     for plane in 0..channels {
-        let kept = channel_c_inputs(out.frames.iter().filter_map(|f| f.measurement.as_ref()).filter_map(|m| m.channels.get(plane)));
+        let kept = channel_c_inputs(
+            out.frames
+                .iter()
+                .filter_map(|f| f.measurement.as_ref())
+                .filter(|m| gross_fault(m, &cfg.selection).is_none())
+                .filter_map(|m| m.channels.get(plane)),
+        );
         let c = channel_c_summary(&kept);
         out.group_c.push(GroupC { plane, planes: c.planes, count: c.count, median: c.median, min: c.min, max: c.max });
         match (c.median, c.min, c.max) {
@@ -774,6 +782,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             .frames
             .iter_mut()
             .filter_map(|f| f.measurement.as_mut())
+            .filter(|m| gross_fault(m, &cfg.selection).is_none())
             .filter_map(|m| m.channels.get_mut(plane))
             .collect();
         if let Some((m, count)) = substitute_group_c(&mut at_plane) {
@@ -904,6 +913,60 @@ fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plane the fold sees: measured (a fit), `c` its own aperture correction, the gross facts of a trailed frame when
+    /// `gross` (Athenaeum issue #29).
+    fn fold_plane(c: Option<f64>, gross: bool) -> FrameMeasurement {
+        let plane = ChannelMeasurement {
+            stars_fitted: 400.0,
+            stars_unsaturated: 380.0,
+            fwhm_px: Some(3.0),
+            aperture_correction: c,
+            aperture_se: c.map(|_| 0.01),
+            aperture_stars: c.map(|_| 20),
+            tflux: 1.0,
+            tmean_flux: 1.0,
+            psf_signal_weight: 1.0,
+            psf_snr: 1.0,
+            judged: if gross { 347 } else { 0 },
+            streak_share: gross.then_some(0.7),
+            streak_cover: if gross { 0.9 } else { 0.0 },
+            ..ChannelMeasurement::default()
+        };
+        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0 }
+    }
+
+    /// Athenaeum issue #29, Codex r1: the CLI's fold leaves a gross frame out of the donation and out of the take, as the
+    /// run's `measure_group_finish` does. Healthy donors at 1.1 and 1.2, a gross donor at 1.5, a healthy floored plane
+    /// and a gross floored plane: the healthy one takes 1.15 (the median of the healthy donors, not 1.2), and the gross
+    /// one takes nothing.
+    #[test]
+    fn the_fold_leaves_a_gross_frame_out_of_the_donation_and_the_take() {
+        let cfg = AlgorithmConfig::default();
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        let planes = [(Some(1.1), false), (Some(1.2), false), (Some(1.5), true), (None, false), (None, true)];
+        for (i, (c, gross)) in planes.into_iter().enumerate() {
+            report.frames.push(MeasureFrame {
+                file: PathBuf::from(format!("f{i}.fits")),
+                measurement: Some(fold_plane(c, gross)),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+            });
+        }
+        assert!(gross_fault(report.frames[2].measurement.as_ref().unwrap(), &cfg.selection).is_some());
+        assert!(gross_fault(report.frames[0].measurement.as_ref().unwrap(), &cfg.selection).is_none());
+        let folded = finish(&report, &cfg, &FrameMap::default());
+        let at = |i: usize| &folded.frames[i].measurement.as_ref().unwrap().channels[0];
+        assert_eq!(folded.group_c[0].median, Some(1.15), "the gross donor gives no c");
+        assert_eq!(folded.group_c[0].planes, 2);
+        assert_eq!(at(3).aperture_correction_group, Some(1.15));
+        assert_eq!(at(3).tflux.to_bits(), 1.15f64.to_bits());
+        assert_eq!(at(4).aperture_correction_group, None, "the gross frame takes none");
+        assert_eq!(at(4).tflux.to_bits(), 1.0f64.to_bits());
+        assert_eq!(at(2).aperture_correction, Some(1.5), "its own c is left as measured");
+    }
 
     /// A header that cannot be read is logged, never dropped silently: the weight keyword and the gain both say so.
     #[test]

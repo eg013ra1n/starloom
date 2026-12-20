@@ -271,8 +271,8 @@ pub struct ChannelMeasurement {
     /// streak (`Line`, `Runaway`, `CentreAtRim`, `CentreMoved`), weighted by the star limit's design weights; `None` when
     /// no seed was judged and in a payload written before it. Equal on every channel.
     pub streak_share: Option<f64>,
-    /// The frame's streak cover (rustafits' `PlaneMeasurement::streak_cover`): the share of the field's occupied 8 × 8
-    /// cells whose weighted streak share is over one half. 0 in a payload written before it. Equal on every channel.
+    /// The frame's streak cover (rustafits' `PlaneMeasurement::streak_cover`): the share of the field's 8 × 8 cells that hold a
+    /// judged seed whose weighted streak share is over one half with at least 5 judged seeds. 0 in a payload written before it. Equal on every channel.
     pub streak_cover: f64,
     /// The ring stars of the frame's ring census (rustafits' `PlaneMeasurement::rings`: a core darker than the ring
     /// around it, the pupil's image of a star far out of focus) among [`Self::ring_tested`]; `None` in a payload written

@@ -360,8 +360,8 @@ pub struct SelectionConfig {
     /// 70002, s 0.465, and keeps every frame production stacked there, s 0.30 at most: Athenaeum #29's research note,
     /// bars B1 and B2). `None` = the trail bar is off.
     pub max_streak_share: Option<f64>,
-    /// The gross trail bar's cover: the share of the field's occupied cells the streaks must be the majority in
-    /// (`ChannelMeasurement::streak_cover`), so a satellite, a comet's tail or a tree edge (streaks on a line or in a
+    /// The gross trail bar's cover: the share of the field's cells that hold a star (of the 8 × 8) the streaks must be the
+    /// majority in, at 5 judged seeds or more a cell (`ChannelMeasurement::streak_cover`), so a satellite, a comet's tail or a tree edge (streaks on a line or in a
     /// region) does not make a frame trailed. Range 0.2 to 0.8; default 0.30 (#29's research note: the satellite frames
     /// read 0.22 at most, the gross trails 0.38 at least). Read only when [`Self::max_streak_share`] is set.
     pub streak_cover: f64,
