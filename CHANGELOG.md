@@ -39,7 +39,8 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   weight input); `weights::keep_takes(measurement, psf_family)` is the one rule for whether a stored keep takes (not for
   a frame that did not measure under the PSF family); and `resolve_ln_fields`, the path every entry point shares, now
   clamps the selection's ranges, so a plan override or a decoded preset resolves them as `resolve_algorithm` does. No
-  output bit moves.
+  output bit moves. Part 3: the FWHM, eccentricity and elongation caps' reason text tells a value just above its bar
+  from the bar (`FWHM 4.003 px above 4.000`, never `4.00 px above 4.00`): two decimals, or as many more as the two need.
 - **Selection drops a grossly trailed or grossly defocused frame by its own Measure** (Athenaeum issue #29), under every
   weight mode and before "not measured", so a gross frame is told from a sparse one. Stacking's Measure asks for the
   ring census, and `ChannelMeasurement` carries the frame's one list's `judged`, `streakShare`, `streakCover`, `rings` and

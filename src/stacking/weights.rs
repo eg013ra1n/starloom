@@ -574,6 +574,26 @@ fn psf_not_measured(m: &FrameMeasurement, psf_family: bool) -> Option<FrameDrop>
     (psf_family && !m.is_measured()).then(|| FrameDrop::of(DropKind::NotMeasured, None, None, NOT_MEASURED.to_string()))
 }
 
+/// A value above its bar and the bar, as the reason text shows them: two decimals, or as many more as tell the two apart,
+/// so a value just above its bar never reads as the bar itself ("1.004 px above 1.000", not "1.00 px above 1.00"). Past
+/// six decimals the shortest exact forms are shown, which differ for any two distinct values.
+fn value_above_bar(value: f64, bar: f64) -> (String, String) {
+    for decimals in 2..=6 {
+        let (v, b) = (format!("{value:.decimals$}"), format!("{bar:.decimals$}"));
+        if v != b {
+            return (v, b);
+        }
+    }
+    (format!("{value}"), format!("{bar}"))
+}
+
+/// The reason text of a cap a figure is above: `name`, the value with its `unit` (" px" or ""), "above" and the bar,
+/// through [`value_above_bar`]. The one formatter of the FWHM, eccentricity and elongation caps.
+fn above_cap(name: &str, unit: &str, value: f64, bar: f64) -> String {
+    let (v, b) = value_above_bar(value, bar);
+    format!("{name} {v}{unit} above {b}")
+}
+
 /// The four caps, in the selection's order (FWHM, eccentricity, elongation, stars). A set cap never passes an absent
 /// figure (spec 5.2): the frame is left out as not measured (carrying the cap as the bar).
 fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
@@ -582,7 +602,7 @@ fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
         match m.mean_fwhm_px_measured() {
             None => return Some(not_measured(max)),
             Some(f) if f > max => {
-                return Some(FrameDrop::of(DropKind::Fwhm, Some(f), Some(max), format!("FWHM {f:.2} px above {max:.2}")))
+                return Some(FrameDrop::of(DropKind::Fwhm, Some(f), Some(max), above_cap("FWHM", " px", f, max)))
             }
             Some(_) => {}
         }
@@ -591,7 +611,7 @@ fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
         match m.mean_eccentricity_measured() {
             None => return Some(not_measured(max)),
             Some(e) if e > max => {
-                return Some(FrameDrop::of(DropKind::Eccentricity, Some(e), Some(max), format!("eccentricity {e:.2} above {max:.2}")))
+                return Some(FrameDrop::of(DropKind::Eccentricity, Some(e), Some(max), above_cap("eccentricity", "", e, max)))
             }
             Some(_) => {}
         }
@@ -600,12 +620,7 @@ fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
         match m.mean_elongation_px_measured() {
             None => return Some(not_measured(max)),
             Some(e) if e > max => {
-                return Some(FrameDrop::of(
-                    DropKind::Elongation,
-                    Some(e),
-                    Some(max),
-                    format!("elongation {e:.2} px above {max:.2}"),
-                ))
+                return Some(FrameDrop::of(DropKind::Elongation, Some(e), Some(max), above_cap("elongation", " px", e, max)))
             }
             Some(_) => {}
         }
@@ -1459,6 +1474,27 @@ mod tests {
             c.elongation_px = px;
         }
         m
+    }
+
+    /// Athenaeum #29 part 3 (Codex r5 P3): a cap's reason text tells a value just above its bar from the bar, for the
+    /// FWHM, eccentricity and elongation caps alike; a value two decimals tell apart reads as before.
+    #[test]
+    fn a_value_just_above_its_cap_never_reads_as_the_cap() {
+        assert_eq!(value_above_bar(1.5, 1.25), ("1.50".to_string(), "1.25".to_string()));
+        assert_eq!(value_above_bar(1.004, 1.0), ("1.004".to_string(), "1.000".to_string()));
+        assert_eq!(value_above_bar(0.880_000_4, 0.88), ("0.8800004".to_string(), "0.88".to_string()));
+        let (v, b) = value_above_bar(1.0 + f64::EPSILON, 1.0);
+        assert_ne!(v, b, "any two distinct values read apart");
+        let base = meas(&[1.0], 3.0, 0.1, 400, 5.0);
+        let elongated = with_elongation(base.clone(), Some(1.004));
+        let cfg = SelectionConfig { max_elongation_px: Some(1.0), ..Default::default() };
+        assert_eq!(measurement_drop(&elongated, &cfg, false).unwrap().reason(), "elongation 1.004 px above 1.000");
+        let fwhm = meas(&[1.0], 4.003, 0.1, 400, 5.0);
+        let cfg = SelectionConfig { max_fwhm_px: Some(4.0), ..Default::default() };
+        assert_eq!(measurement_drop(&fwhm, &cfg, false).unwrap().reason(), "FWHM 4.003 px above 4.000");
+        let ecc = meas(&[1.0], 3.0, 0.7004, 400, 5.0);
+        let cfg = SelectionConfig { max_eccentricity: Some(0.7), ..Default::default() };
+        assert_eq!(measurement_drop(&ecc, &cfg, false).unwrap().reason(), "eccentricity 0.7004 above 0.7000");
     }
 
     /// Athenaeum #29 part 2: the elongation cap drops over its bar and passes at it; an absent figure under a set cap reads
