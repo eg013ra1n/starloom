@@ -88,6 +88,22 @@ pub fn pick_ln_anchor(
     pick_ln_anchor_among(weights, star_counts, sky, coverage, &vec![true; weights.len()])
 }
 
+/// The members a coverage-filtered pick reads, in the one order every LN path keeps (Athenaeum issue #38, Codex r2):
+/// first the eligibility (`eligible`, [`crate::stacking::weights::pick_eligible`]), then the coverage filter over the eligible
+/// members alone (`coverage[i] >= MIN_REFERENCE_COVERAGE`). The filter is dropped when fewer than 3 eligible members pass
+/// it, and the mask is then the eligible members as they are; the second value is the number that passed, `Some` only when
+/// the filter was dropped. A frame that is not eligible is never counted, so a member that is about to be filtered out
+/// cannot keep the filter alive for a group it would leave short.
+pub fn coverage_member_mask(coverage: &[f64], eligible: &[bool]) -> (Vec<bool>, Option<usize>) {
+    let mask: Vec<bool> = coverage.iter().zip(eligible).map(|(&c, &e)| e && c >= MIN_REFERENCE_COVERAGE).collect();
+    let passing = mask.iter().filter(|&&ok| ok).count();
+    if passing >= 3 {
+        (mask, None)
+    } else {
+        (eligible.to_vec(), Some(passing))
+    }
+}
+
 /// [`pick_ln_anchor`] over the members `eligible` allows (Athenaeum issue #38, Codex r1: a not-measured frame is eligible
 /// only when no measured frame is, [`crate::stacking::weights::pick_eligible`]): a member that is not eligible is never
 /// ranked, counted by the coverage filter or taken by its fallback.
@@ -98,17 +114,7 @@ pub fn pick_ln_anchor_among(
     coverage: &[f64],
     eligible: &[bool],
 ) -> (Option<AnchorPick>, Option<usize>) {
-    let coverage_mask: Vec<bool> = coverage
-        .iter()
-        .zip(eligible)
-        .map(|(&c, &e)| e && c >= MIN_REFERENCE_COVERAGE)
-        .collect();
-    let admissible_count = coverage_mask.iter().filter(|&&ok| ok).count();
-    let (included_mask, coverage_dropped) = if admissible_count >= 3 {
-        (coverage_mask, None)
-    } else {
-        (eligible.to_vec(), Some(admissible_count))
-    };
+    let (included_mask, coverage_dropped) = coverage_member_mask(coverage, eligible);
 
     // `sky_penalized_order` returning empty (every admissible member's background non-finite or non-positive, e.g. a
     // narrowband set whose dark slightly over-subtracts every frame) must not fail the whole group: a group with
@@ -148,6 +154,20 @@ mod tests {
             normalized_mean,
             missing: None,
         }
+    }
+
+    /// Athenaeum issue #38, Codex r2: the coverage filter counts the eligible members only. Three measured members cover
+    /// the reference at 100 %, 100 % and 95 % and a not-measured one at 100 %: counting all four keeps a filter that the
+    /// eligibility then empties to two; counted over the three eligible members the filter is dropped, with 2 passing, and
+    /// all three stay. With enough eligible members that pass, the filter holds.
+    #[test]
+    fn the_coverage_filter_counts_the_eligible_members_only() {
+        let coverage = [1.0, 1.0, 0.95, 1.0];
+        let eligible = [true, true, true, false];
+        assert_eq!(coverage_member_mask(&coverage, &eligible), (vec![true, true, true, false], Some(2)));
+        assert_eq!(coverage_member_mask(&coverage, &[true; 4]), (vec![true, true, false, true], None), "all eligible: three pass");
+        assert_eq!(coverage_member_mask(&[1.0; 4], &eligible), (vec![true, true, true, false], None));
+        assert_eq!(coverage_member_mask(&[0.1, 0.2], &[true, true]), (vec![true, true], Some(0)));
     }
 
     #[test]

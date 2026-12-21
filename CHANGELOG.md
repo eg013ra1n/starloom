@@ -41,6 +41,10 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
     not-measured frame's normalized weight is capped at 1 (its stand-in `c` can lift its raw weight over every measured
     frame's, and must not push them under the 5 % floor). A group with no measured frame normalizes over its frames as
     before; outside the PSF family nothing changes.
+  - **Codex r2.** The automatic registration reference needs a usable star list (`pipeline::register::pick_auto` skips a
+    candidate with fewer than `align::MIN_INLIERS` stars after registration's cuts and takes the next, for any frame).
+    The coverage filter of the LN reference's members counts the eligible frames only, in the anchor's order
+    (`run_helpers::coverage_member_mask`, used by `pick_ln_anchor_among` and `Ranking::member_mask`). No stage's bytes move.
   - The pipeline's fold records every plane that `takes_group_c()` in `folded_from` (a not-measured plane too), so a
     second finish, or a finish after `subset_measure`, restores it before it folds again.
 - **The user's strictness: an elongation cap, a per-frame judgement the plan shares, and a kept frame** (Athenaeum issue

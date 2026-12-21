@@ -65,8 +65,8 @@ use crate::stacking::ln::{
     LnScaleSeeds, TileTable, CLEANING, LN_MIN_OVERLAP,
 };
 use crate::stacking::psf_signal::StarFit;
-use crate::stacking::run_helpers::{pick_ln_anchor_among, AnchorPick};
-use crate::stacking::weights::{defers_weight_gate, pick_eligible, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
+use crate::stacking::run_helpers::{coverage_member_mask, pick_ln_anchor_among, AnchorPick};
+use crate::stacking::weights::{defers_weight_gate, pick_eligible, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight};
 
 /// The stage's folder under the working folder.
 pub const NORMALIZE_DIR: &str = "ln";
@@ -113,6 +113,14 @@ impl Ranking {
                 .collect(),
             eligible: pick_eligible(&members.iter().map(|m| &m.measurement).collect::<Vec<_>>(), &vec![true; members.len()], psf_family),
         }
+    }
+
+    /// The members the LN reference's candidates are ranked among, in the order every LN path keeps (Athenaeum issue #38,
+    /// Codex r2): the eligible members ([`pick_eligible`]: a frame that did not measure is out of the ranking, and so of the
+    /// top N, while a measured member is eligible), then the coverage filter over those alone, dropped with a warning
+    /// where fewer than 3 of them pass ([`coverage_member_mask`], the anchor's own).
+    pub(crate) fn member_mask(&self) -> (Vec<bool>, Option<usize>) {
+        coverage_member_mask(&self.coverage, &self.eligible)
     }
 
     /// The anchor over these members (`pick_reference_idx` of Athenaeum's run), with the two relaxations the pick made
@@ -329,19 +337,13 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
     let Some(anchor) = ranking.anchor(ctx) else {
         refuse!("no included frame can anchor the normalization");
     };
-    let coverage_mask: Vec<bool> = ranking.coverage.iter().map(|&c| c >= MIN_REFERENCE_COVERAGE).collect();
-    let admissible = coverage_mask.iter().filter(|&&ok| ok).count();
-    let included_mask = if admissible >= 3 {
-        coverage_mask
-    } else {
+    let (included_mask, coverage_dropped) = ranking.member_mask();
+    if let Some(admissible) = coverage_dropped {
         let message = format!(
             "reference-coverage filter dropped for the LN reference's member list: only {admissible} member(s) cover the reference geometry (need >= 3)"
         );
         warn_user(ctx, &message);
-        vec![true; stack_frames.len()]
-    };
-    // A frame that did not measure is out of the ranking, and so of the top N, while a measured member is admissible.
-    let included_mask: Vec<bool> = included_mask.iter().zip(&ranking.eligible).map(|(&a, &e)| a && e).collect();
+    }
     let ranked = sky_penalized_order(&ranking.weights, &included_mask, &ranking.star_counts, &ranking.sky);
     let n = (ln_cfg.reference_frames as usize).min(ranked.len());
     if n < 3 {
@@ -798,5 +800,32 @@ mod tests {
         assert_eq!(r.eligible, vec![true; 3]);
         let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
         assert_eq!(pick.map(|p| p.idx), Some(0));
+    }
+
+    /// Athenaeum issue #38, Codex r2: the LN reference's members are the eligible members first, then the coverage filter over
+    /// those alone. Three measured frames cover the reference at 100 %, 100 % and 95 % and a not-measured one at 100 %: the
+    /// eligible three keep all three (the filter is dropped, 2 passing) and the reference is built; a filter counted over all
+    /// four would have kept it, emptied it to two members and fallen back to the global normalization. A group of
+    /// not-measured frames alone is ranked as before.
+    #[test]
+    fn the_coverage_filter_counts_the_eligible_members_only() {
+        let frame = |weight: f64| FrameWeight { channels: vec![weight], normalized: vec![weight], mean: weight, normalized_mean: weight, missing: None };
+        let ranking = |eligible: Vec<bool>, coverage: Vec<f64>| Ranking {
+            weights: vec![frame(1.0), frame(0.9), frame(0.8), frame(0.7)],
+            star_counts: vec![0, 0, 0, 0],
+            sky: vec![0.1; 4],
+            coverage,
+            eligible,
+        };
+        let r = ranking(vec![false, true, true, true], vec![1.0, 1.0, 1.0, 0.95]);
+        let (mask, dropped) = r.member_mask();
+        assert_eq!((mask.as_slice(), dropped), ([false, true, true, true].as_slice(), Some(2)));
+        let ranked = sky_penalized_order(&r.weights, &mask, &r.star_counts, &r.sky);
+        assert_eq!(ranked.len(), 3, "the reference has its three members: {ranked:?}");
+        // the sparse frame is ranked when no measured frame is
+        let r = ranking(vec![true; 4], vec![1.0, 1.0, 1.0, 0.95]);
+        let (mask, dropped) = r.member_mask();
+        assert_eq!((mask.as_slice(), dropped), ([true, true, true, false].as_slice(), None));
+        assert_eq!(sky_penalized_order(&r.weights, &mask, &r.star_counts, &r.sky), vec![0, 1, 2]);
     }
 }

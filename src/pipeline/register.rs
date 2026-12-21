@@ -44,7 +44,8 @@ use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, 
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::{read_fits, FitsArtifact};
-use crate::stacking::register::align::{model_name, Alignment, SeedPolicy};
+use crate::stacking::register::align::{model_name, Alignment, SeedPolicy, MIN_INLIERS};
+use crate::stacking::register::detect::stars_from_fits;
 use crate::stacking::register::frame::{
     detect_frame_stars, identity_registration, reference_stars, register_detected, FrameRegistration, ReferenceStars,
 };
@@ -124,16 +125,44 @@ fn in_reference_pick(f: &MeasureFrame) -> bool {
     f.included && !f.measure_floored
 }
 
+/// Whether a frame's own star list can register frames: at least [`MIN_INLIERS`] stars after registration's own cuts
+/// (`stars_from_fits`, as `detect_frame_stars` takes them), for any frame, measured or not (Athenaeum issue #38, Codex r2:
+/// a reference whose list is too short refuses every other frame). A missing or unreadable list is logged by
+/// [`frame_list`] and is no usable list.
+fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
+    match frame_list(fits_root, file, None) {
+        Ok(list) => {
+            let usable = stars_from_fits(&list.fits, list.whole, &cfg.registration.detection, cfg.registration.max_stars).len();
+            if usable < MIN_INLIERS {
+                tracing::warn!(path = %file.display(), count = usable, "register: too few usable stars after cuts; the frame is no reference candidate");
+            }
+            usable >= MIN_INLIERS
+        }
+        Err(_) => false,
+    }
+}
+
 /// The best-weighted frame a reference pick may see (`best_included_idx`): a frame whose weight never computed ranks
-/// last rather than dropping out.
-fn pick_auto(frames: &[MeasureFrame]) -> Result<usize> {
+/// last rather than dropping out. A candidate whose list is not usable (`usable`, [`usable_list`]) is skipped and the
+/// ranking takes the next, so the reference can register the others.
+fn pick_auto(frames: &[MeasureFrame], usable: &dyn Fn(usize) -> bool) -> Result<usize> {
     let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
     let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
-    let included: Vec<bool> = frames.iter().map(in_reference_pick).collect();
+    let mut included: Vec<bool> = frames.iter().map(in_reference_pick).collect();
     // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
     let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
-    best_by_weight(&weights, &included, &star_counts)
-        .ok_or_else(|| anyhow!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE"))
+    let mut any = false;
+    while let Some(idx) = best_by_weight(&weights, &included, &star_counts) {
+        any = true;
+        if usable(idx) {
+            return Ok(idx);
+        }
+        included[idx] = false;
+    }
+    if any {
+        bail!("no frame can be the reference: none of the included frames has a usable star list (at least {MIN_INLIERS} stars after registration's cuts); name one with --reference FILE");
+    }
+    bail!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE")
 }
 
 /// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
@@ -386,7 +415,8 @@ fn run(
             (idx.map_or_else(|| path.clone(), |i| files[i].clone()), true, idx)
         }
         ReferenceChoice::Auto => {
-            let idx = pick_auto(&finished.frames)?;
+            let fits_root = finished.fits_root(ctx.work_dir);
+            let idx = pick_auto(&finished.frames, &|i| usable_list(&fits_root, &files[i], cfg))?;
             (files[idx].clone(), false, Some(idx))
         }
     };
@@ -664,7 +694,24 @@ mod tests {
                 frames[1].measurement.as_ref().unwrap().min_stars(),
                 "premise: both round alike"
             );
-            assert_eq!(pick_auto(&frames).unwrap(), expected, "counts {counts:?}");
+            assert_eq!(pick_auto(&frames, &|_| true).unwrap(), expected, "counts {counts:?}");
         }
+    }
+
+    /// Athenaeum issue #38, Codex r2: the automatic reference must have a usable star list. Three frames with eight usable
+    /// stars each and a higher-weight frame with seven: the top-weight frame is skipped and the ranking takes the next, so
+    /// the reference can register the others; when no included frame has a usable list the pick refuses with that reason.
+    #[test]
+    fn the_automatic_reference_has_a_usable_star_list() {
+        let mut frames: Vec<MeasureFrame> = (0..4).map(|i| row(i, 50.0)).collect();
+        for (i, w) in [(0, 1.0), (1, 0.9), (2, 0.8), (3, 0.7)] {
+            frames[i].weight = Some(FrameWeight { channels: vec![w], normalized: vec![w], mean: w, normalized_mean: w, missing: None });
+        }
+        let usable_counts = [7usize, 8, 8, 8];
+        let usable = |i: usize| usable_counts[i] >= MIN_INLIERS;
+        assert_eq!(pick_auto(&frames, &|_| true).unwrap(), 0, "premise: the seven-star frame wins on weight");
+        assert_eq!(pick_auto(&frames, &usable).unwrap(), 1, "the next frame with a usable list");
+        let err = pick_auto(&frames, &|_| false).unwrap_err().to_string();
+        assert!(err.contains("usable star list"), "{err}");
     }
 }
