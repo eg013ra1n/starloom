@@ -10,11 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of
-`MEASURE_VERSION` 11, its `MeasureOptions::block_floor` and its streak facts (`PlaneMeasurement::judged`, `streak_share`, `streak_cover`). Versions that move: `MEASURE_STAGE_VERSION` 6 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37, 5 = the channel carries the gross facts, issue #29, 6 = it carries the elongation, issue #29 part 2), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
+`MEASURE_VERSION` 12, its `MeasureOptions::block_floor` and its streak facts (`PlaneMeasurement::judged`, `streak_share`, `streak_cover`). Versions that move: `MEASURE_STAGE_VERSION` 7 (2 = the one star list per frame, 3 = the flux sums take no fit flagged saturated, issue #35, 4 = a binding limit's list under the block's floor, issue #37, 5 = the channel carries the gross facts, issue #29, 6 = it carries the elongation, issue #29 part 2, 7 = a calibrated plane's fits read the noise by position, issue #42), `FITS_ARTIFACT_VERSION` 4 (the `.athf` file),
 `LN_MODEL_VERSION` 6, `SNR_GAIN_VERSION` 3, `ALIGN_VERSION` 3 (2 = the quad seed's retry on the brightest stars, issue #4; 3 = registration's star list, issue #37), `MEASURE_REPORT_VERSION` 5 and `NORMALIZE_REPORT_VERSION` 3;
 `PASS1_ARTIFACT_VERSION` is retired. Every other version stays.
 
 ### Changed
+
+- **A calibrated plane's fits read the noise by position** (Athenaeum issue #42; rustafits' `MEASURE_VERSION` 12).
+  `MEASURE_STAGE_VERSION` 6 -> 7: a star's window, pre-screen, fit and vote SNR on a flat-divided plane read the plane's
+  noise times a local noise shape (the finest a trous layer's scatter per 128-px cell) at the star, where they read one
+  noise for the whole frame, so the corners vote as the centre does. A raw plane's figures do not move. The measurement,
+  registration and normalization stage hashes move with the versions they fold (the calibration one stands); the
+  register, ln_model and pipeline stage goldens move, the measure, integrate and snr_gain ones do not.
 
 - **A frame under ten voters keeps its place in the stack under the PSF-family weights** (Athenaeum issue #38). The
   selection no longer leaves a not-measured frame out for that (`weights::selection_drop` and `measurement_drop` read no

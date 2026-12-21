@@ -106,7 +106,11 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// 6 = the channel carries the frame's elongation in pixels (Athenaeum #29 part 2; rustafits'
 /// `FrameAggregates::elongation_px`, the median long axis less short axis over the shape voters): the payload gains one
 /// field, no figure moves.
-pub const MEASURE_STAGE_VERSION: u32 = 6;
+/// 7 = the noise a fit reads on a calibrated plane follows the position (Athenaeum issue #42; rustafits'
+/// `MEASURE_VERSION` 12, `domain::noise_by_position`): a star's window, pre-screen, fit and vote SNR read the plane's
+/// noise times the local noise shape, so the fits of a calibrated plane move (a raw plane's do not). The stages that read
+/// them move with it.
+pub const MEASURE_STAGE_VERSION: u32 = 7;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
