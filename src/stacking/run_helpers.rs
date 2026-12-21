@@ -85,15 +85,29 @@ pub fn pick_ln_anchor(
     sky: &[f64],
     coverage: &[f64],
 ) -> (Option<AnchorPick>, Option<usize>) {
+    pick_ln_anchor_among(weights, star_counts, sky, coverage, &vec![true; weights.len()])
+}
+
+/// [`pick_ln_anchor`] over the members `eligible` allows (Athenaeum issue #38, Codex r1: a not-measured frame is eligible
+/// only when no measured frame is, [`crate::stacking::weights::pick_eligible`]): a member that is not eligible is never
+/// ranked, counted by the coverage filter or taken by its fallback.
+pub fn pick_ln_anchor_among(
+    weights: &[FrameWeight],
+    star_counts: &[usize],
+    sky: &[f64],
+    coverage: &[f64],
+    eligible: &[bool],
+) -> (Option<AnchorPick>, Option<usize>) {
     let coverage_mask: Vec<bool> = coverage
         .iter()
-        .map(|&c| c >= MIN_REFERENCE_COVERAGE)
+        .zip(eligible)
+        .map(|(&c, &e)| e && c >= MIN_REFERENCE_COVERAGE)
         .collect();
     let admissible_count = coverage_mask.iter().filter(|&&ok| ok).count();
     let (included_mask, coverage_dropped) = if admissible_count >= 3 {
         (coverage_mask, None)
     } else {
-        (vec![true; weights.len()], Some(admissible_count))
+        (eligible.to_vec(), Some(admissible_count))
     };
 
     // `sky_penalized_order` returning empty (every admissible member's background non-finite or non-positive, e.g. a

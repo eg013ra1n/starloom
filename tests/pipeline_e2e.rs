@@ -3885,6 +3885,37 @@ fn a_pipeline_frame_under_ten_voters_is_not_measured() {
     }
 }
 
+/// Athenaeum issue #38, Codex r1: a group in which EVERY frame is under ten voters (short narrowband subs on a sparse
+/// field) has reference candidates: the not-measured frames are eligible when no measured frame is. It registers on an
+/// automatic reference among its own frames, and stacks.
+#[test]
+fn a_group_of_not_measured_frames_registers_and_stacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let c = ln_off(cfg());
+    let work = tmp.path().join("work");
+    let stars: Vec<(f64, f64, f64)> = grid_stars().into_iter().step_by(19).take(8).collect();
+    assert_eq!(stars.len(), 8);
+    let frames: Vec<PathBuf> = SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| field_frame_sky(&tmp.path().join("cal").join(format!("c_Light_{k:04}.fits")), &stars, dx, dy, 1.0, 60 + k as u64, &[], 0.08))
+        .collect();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    for f in &measured.frames {
+        let m = f.measurement.as_ref().expect("the frame was read and its stars fitted");
+        assert!(!m.is_measured(), "premise: under ten voters");
+        assert!(f.included && !f.measure_floored, "no measured frame: every frame is a candidate ({:?})", f.reason);
+        assert!(f.weight.as_ref().is_some_and(|w| w.normalized_mean > 0.0));
+    }
+    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, false).expect("the group registers");
+    assert!(frames.contains(&registered.transforms.reference), "the reference is one of the frames");
+    assert!(!registered.transforms.reference_pinned);
+    let out = tmp.path().join("out");
+    let report = stack(&env.ctx(&work), &c, &frames, &measured, &registered, None, &out, OutputFormat::Fits).expect("the group stacks");
+    assert!(report.stats.frames >= 3, "{:?}", report.stats);
+}
+
 #[test]
 fn drizzle_with_large_scale_rejection_reads_the_second_pass_bitmaps() {
     let tmp = tempfile::tempdir().unwrap();

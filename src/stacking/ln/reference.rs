@@ -686,6 +686,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -742,6 +743,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: 96,
@@ -796,6 +798,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: 96,
@@ -939,6 +942,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -1161,6 +1165,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -1244,6 +1249,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: SW,

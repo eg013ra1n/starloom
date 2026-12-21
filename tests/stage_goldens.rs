@@ -639,6 +639,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let integration = IntegrationConfig::default();
     let normalization = NormalizationConfig::default();
     let input = GroupInput {
+        psf_family: false,
         frames: &int_frames,
         reference: 0,
         width: 128,

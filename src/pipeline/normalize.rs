@@ -7,7 +7,7 @@
 //! 1. the weights come from [`current_weights`] under the caller's config (P2-R21), and the stack's members are the
 //!    frames it includes that have a transform;
 //! 2. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
-//!    square root of its sky ([`pick_ln_anchor`]); the LN reference is integrated from the best `referenceFrames`
+//!    square root of its sky ([`pick_ln_anchor_among`]); the LN reference is integrated from the best `referenceFrames`
 //!    members in that same order, with the anchor's measurement normalizing the others;
 //! 3. the reference's background model is built once per plane, its stars are measured by the one path and fitted once;
 //! 4. every member is normalized against the reference, with its star list (Measure's `.p0.athf`) as the seeds of its
@@ -65,8 +65,8 @@ use crate::stacking::ln::{
     LnScaleSeeds, TileTable, CLEANING, LN_MIN_OVERLAP,
 };
 use crate::stacking::psf_signal::StarFit;
-use crate::stacking::run_helpers::{pick_ln_anchor, AnchorPick};
-use crate::stacking::weights::{defers_weight_gate, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
+use crate::stacking::run_helpers::{pick_ln_anchor_among, AnchorPick};
+use crate::stacking::weights::{defers_weight_gate, pick_eligible, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight, MIN_REFERENCE_COVERAGE};
 
 /// The stage's folder under the working folder.
 pub const NORMALIZE_DIR: &str = "ln";
@@ -96,30 +96,29 @@ pub(crate) struct Ranking {
     star_counts: Vec<usize>,
     sky: Vec<f64>,
     coverage: Vec<f64>,
+    /// Which members a pick may choose among: under the PSF family a frame that did not measure is eligible only when no
+    /// measured member is ([`pick_eligible`], issue #38).
+    eligible: Vec<bool>,
 }
 
 impl Ranking {
     pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize, psf_family: bool) -> Ranking {
         Ranking {
-            // A frame that did not measure ranks with weight 0 under the PSF family (issue #38).
-            weights: crate::stacking::weights::ranking_weights(
-                &members.iter().map(|m| &m.weight).collect::<Vec<_>>(),
-                &members.iter().map(|m| &m.measurement).collect::<Vec<_>>(),
-                psf_family,
-            ),
+            weights: members.iter().map(|m| m.weight.clone()).collect(),
             star_counts: star_count_ranks(members.iter().map(|m| m.measurement.min_stars_weighted())),
             sky: members.iter().map(|m| m.measurement.mean_median()).collect(),
             coverage: members
                 .iter()
                 .map(|m| reference_coverage(&m.map, m.measurement.width, m.measurement.height, ref_w, ref_h))
                 .collect(),
+            eligible: pick_eligible(&members.iter().map(|m| &m.measurement).collect::<Vec<_>>(), &vec![true; members.len()], psf_family),
         }
     }
 
     /// The anchor over these members (`pick_reference_idx` of Athenaeum's run), with the two relaxations the pick made
     /// reported through `ctx` and the log.
     pub(crate) fn anchor(&self, ctx: &Ctx<'_>) -> Option<usize> {
-        let (pick, coverage_dropped) = pick_ln_anchor(&self.weights, &self.star_counts, &self.sky, &self.coverage);
+        let (pick, coverage_dropped) = pick_ln_anchor_among(&self.weights, &self.star_counts, &self.sky, &self.coverage, &self.eligible);
         if let Some(count) = coverage_dropped {
             warn_user(ctx, &format!(
                 "reference-coverage filter dropped for normalization anchoring: only {count} member(s) cover the reference geometry (need >= 3)"
@@ -341,6 +340,8 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         warn_user(ctx, &message);
         vec![true; stack_frames.len()]
     };
+    // A frame that did not measure is out of the ranking, and so of the top N, while a measured member is admissible.
+    let included_mask: Vec<bool> = included_mask.iter().zip(&ranking.eligible).map(|(&a, &e)| a && e).collect();
     let ranked = sky_penalized_order(&ranking.weights, &included_mask, &ranking.star_counts, &ranking.sky);
     let n = (ln_cfg.reference_frames as usize).min(ranked.len());
     if n < 3 {
@@ -459,6 +460,7 @@ fn build(
     let clamping = cfg.registration.clamping_threshold;
     let measure_opts = cfg.measure_options();
     let input = GroupInput {
+        psf_family: false,
         frames: stack_frames,
         reference: anchor,
         width: ref_w,
@@ -746,8 +748,55 @@ mod tests {
             assert_eq!(frames[0].measurement.min_stars(), frames[1].measurement.min_stars(), "premise: both round alike");
             let members: Vec<&StackFrame> = frames.iter().collect();
             let r = Ranking::of(&members, 64, 48, false);
-            let (pick, _) = pick_ln_anchor(&r.weights, &r.star_counts, &r.sky, &r.coverage);
+            let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
             assert_eq!(pick.map(|p| p.idx), Some(expected), "counts {counts:?}");
         }
+    }
+
+    /// Athenaeum issue #38, Codex r1: under the PSF family a not-measured frame is no anchor candidate and no LN reference
+    /// member while a measured frame is eligible, whatever its weight (a zero weight only sorts last; the frame is
+    /// filtered out before the ranking and the top N). A group with no measured frame ranks its frames as before.
+    #[test]
+    fn a_not_measured_frame_is_filtered_out_of_the_anchor_and_the_reference_members() {
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+        let frame = |id: i64, measured: bool, weight: f64| StackFrame {
+            path: PathBuf::from(format!("f{id}.fits")),
+            map: PixelMap::linear(Linear::identity()).unwrap(),
+            measurement: FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement {
+                    stars_fitted: 50.0,
+                    median: 0.1,
+                    fwhm_px: measured.then_some(3.0),
+                    ..Default::default()
+                }],
+                duration_ms: 0,
+            },
+            weight: FrameWeight { channels: vec![weight], normalized: vec![weight], mean: weight, normalized_mean: weight, missing: None },
+            exposure_s: 60.0,
+            date_obs: None,
+            frame_id: id,
+            registered_path: None,
+        };
+        // the not-measured frame 0 has the top weight; three measured frames follow
+        let frames = vec![frame(0, false, 1.0), frame(1, true, 0.9), frame(2, true, 0.8), frame(3, true, 0.7)];
+        let members: Vec<&StackFrame> = frames.iter().collect();
+        let r = Ranking::of(&members, 64, 48, true);
+        assert_eq!(r.eligible, vec![false, true, true, true]);
+        let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
+        assert_eq!(pick.map(|p| p.idx), Some(1), "the anchor is a measured frame");
+        let ranked = sky_penalized_order(&r.weights, &r.eligible, &r.star_counts, &r.sky);
+        assert_eq!(ranked, vec![1, 2, 3], "no not-measured frame in the top N");
+        // outside the PSF family nothing is filtered
+        assert_eq!(Ranking::of(&members, 64, 48, false).eligible, vec![true; 4]);
+        // a group with no measured frame keeps its frames
+        let sparse = vec![frame(0, false, 1.0), frame(1, false, 0.5), frame(2, false, 0.4)];
+        let members: Vec<&StackFrame> = sparse.iter().collect();
+        let r = Ranking::of(&members, 64, 48, true);
+        assert_eq!(r.eligible, vec![true; 3]);
+        let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
+        assert_eq!(pick.map(|p| p.idx), Some(0));
     }
 }

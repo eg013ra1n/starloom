@@ -799,7 +799,8 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             ),
             _ => tracing::info!(plane, planes = c.planes, count = c.count, "measure: aperture correction resolved per channel"),
         }
-        // The values the substitution is about to replace (every plane at the floor, outside the gross frames), which
+        // The values the substitution is about to replace (every plane that takes the group's `c`: at the floor, or a
+        // not-measured plane that kept fits, outside the gross frames), which
         // `unfold` puts back; each goes onto the row of its own frame once the substitution happened.
         let before: Vec<(usize, FoldedPlane)> = out
             .frames
@@ -808,7 +809,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             .filter_map(|(frame, f)| Some((frame, f.measurement.as_ref()?)))
             .filter(|(_, m)| gross_fault(m, &cfg.selection).is_none())
             .filter_map(|(frame, m)| Some((frame, m.channels.get(plane)?)))
-            .filter(|(_, c)| c.at_floor())
+            .filter(|(_, c)| c.takes_group_c())
             .map(|(frame, c)| {
                 (frame, FoldedPlane { plane, tflux: c.tflux, tmean_flux: c.tmean_flux, psf_signal_weight: c.psf_signal_weight, psf_snr: c.psf_snr })
             })
@@ -891,13 +892,22 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             None => {
                 f.included = true;
                 // The deferred floor will judge the frame after registration; the reference pick must not see it.
-                // A frame that did not measure has no FWHM: weighed and stacked, but no reference candidate (issue #38).
-                let sparse = f.measurement.as_ref().is_some_and(|m| !m.is_measured());
-                f.measure_floored = defers_weight_gate(mode) && (sparse || weight_gate(&weights[k], &cfg.selection).is_some());
+                f.measure_floored = defers_weight_gate(mode) && weight_gate(&weights[k], &cfg.selection).is_some();
             }
         }
         tracing::debug!(path = %f.file.display(), weight = weights[k].normalized_mean, included = f.included, "frame measured");
         f.weight = Some(weights[k].clone());
+    }
+    // A frame that did not measure (issue #38) has no FWHM: weighed and stacked, but a reference candidate only when the
+    // group has no measured frame that is (`pick_eligible`: one rule for every pick).
+    if defers_weight_gate(mode) {
+        let measured = |f: &MeasureFrame| f.measurement.as_ref().is_some_and(|m| m.is_measured());
+        let measured_candidate = out.frames.iter().any(|f| f.included && !f.measure_floored && measured(f));
+        for f in &mut out.frames {
+            if f.included && f.measurement.is_some() && !measured(f) {
+                f.measure_floored = measured_candidate || f.measure_floored;
+            }
+        }
     }
     out
 }
@@ -1113,6 +1123,103 @@ mod tests {
             let stored: MeasureReport = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
             assert_eq!(json(&finish(&stored, &cfg, &sources)), json(&direct), "order {order:?}, round trip");
         }
+    }
+
+    /// Athenaeum issue #38, Codex r1: a not-measured plane that takes the group's `c` is recorded in `folded_from` as a plane
+    /// at floor is, so a second finish (or a finish after a subset) puts it back before it folds again and never applies
+    /// `c` twice. Donors A and B at 1.2 and 1.3 (median 1.25) and a not-measured mono frame N with kept fits: finishing
+    /// the folded result equals one direct finish, bit for bit, and so does a finish of a subset that keeps N.
+    #[test]
+    fn a_not_measured_plane_that_took_the_group_c_is_unfolded_by_the_next_finish() {
+        let cfg = AlgorithmConfig::default();
+        let sources = FrameMap::default();
+        let json = |r: &MeasureReport| serde_json::to_string(r).unwrap();
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        for (i, c) in [Some(1.2), Some(1.3), None].into_iter().enumerate() {
+            let mut m = fold_plane(c, false);
+            if i == 2 {
+                m.channels[0].fwhm_px = None;
+                m.channels[0].eccentricity = None;
+                m.channels[0].stars_fitted = 6.0;
+            }
+            m.channels[0].tflux = 8.0;
+            m.channels[0].tmean_flux = 4.0;
+            m.channels[0].psf_signal_weight = 2.0;
+            m.channels[0].psf_snr = 3.0;
+            report.frames.push(MeasureFrame {
+                file: std::env::temp_dir().join(format!("n{i}.fits")),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            });
+        }
+        let once = finish(&report, &cfg, &sources);
+        let n = |r: &MeasureReport| r.frames.last().unwrap().measurement.as_ref().unwrap().channels[0].clone();
+        assert_eq!(n(&once).aperture_correction_group, Some(1.25));
+        assert_eq!(n(&once).tflux.to_bits(), (8.0f64 * 1.25).to_bits());
+        assert_eq!(once.frames[2].folded_from.len(), 1, "the not-measured plane is recorded");
+        let twice = finish(&once, &cfg, &sources);
+        assert_eq!(n(&twice).tflux.to_bits(), (8.0f64 * 1.25).to_bits(), "c is applied once");
+        assert_eq!(json(&twice), json(&once));
+        // a stored and re-read folded report finishes the same too
+        let stored: MeasureReport = serde_json::from_str(&json(&once)).unwrap();
+        assert_eq!(json(&finish(&stored, &cfg, &sources)), json(&once));
+        // a subset that keeps N and both donors
+        let keep = [std::env::temp_dir().join("n0.fits"), std::env::temp_dir().join("n1.fits"), std::env::temp_dir().join("n2.fits")];
+        let via = finish(&subset_measure(&once, &keep).unwrap(), &cfg, &sources);
+        assert_eq!(json(&via), json(&once));
+        // a subset that drops a donor leaves one peer: no fold, N back at its measured values
+        let alone = [std::env::temp_dir().join("n0.fits"), std::env::temp_dir().join("n2.fits")];
+        let direct = finish(&subset_measure(&report, &alone).unwrap(), &cfg, &sources);
+        let via = finish(&subset_measure(&once, &alone).unwrap(), &cfg, &sources);
+        assert_eq!(json(&via), json(&direct));
+        assert_eq!(n(&via).tflux.to_bits(), 8.0f64.to_bits());
+    }
+
+    /// Athenaeum issue #38, Codex r1: a not-measured frame is a reference candidate only when the group has no measured
+    /// frame that is (`measure_floored`), and it sets no weight maximum beside a measured frame. Three measured frames of
+    /// raw weight 1 and a not-measured frame of 0.95 whose group `c` lifts it to 1.484, under a floor of 0.8: the measured
+    /// frames stay clear of the floor and the not-measured frame is no candidate. A group of not-measured frames alone
+    /// has its candidates.
+    #[test]
+    fn a_not_measured_frame_is_no_reference_candidate_beside_a_measured_one_and_sets_no_maximum() {
+        let mut cfg = AlgorithmConfig::default();
+        cfg.selection.min_weight_fraction = 0.8;
+        let sources = FrameMap::default();
+        let frame = |i: usize, c: Option<f64>, measured: bool, w: f64| {
+            let mut m = fold_plane(c, false);
+            if !measured {
+                m.channels[0].fwhm_px = None;
+                m.channels[0].eccentricity = None;
+                m.channels[0].stars_fitted = 6.0;
+            }
+            m.channels[0].psf_signal_weight = w;
+            MeasureFrame {
+                file: std::env::temp_dir().join(format!("r{i}.fits")),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            }
+        };
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        report.frames = vec![frame(0, Some(1.2), true, 1.0), frame(1, Some(1.3), true, 1.0), frame(2, Some(1.25), true, 1.0), frame(3, None, false, 0.95)];
+        let done = finish(&report, &cfg, &sources);
+        assert!(done.frames.iter().all(|f| f.included), "{:?}", done.frames.iter().map(|f| &f.reason).collect::<Vec<_>>());
+        assert!(done.frames[..3].iter().all(|f| !f.measure_floored && f.weight.as_ref().unwrap().normalized_mean == 1.0));
+        assert!(done.frames[3].measure_floored, "no reference candidate beside a measured frame");
+        assert_eq!(done.frames[3].weight.as_ref().unwrap().normalized_mean, 1.0, "capped at 1");
+        // a group of not-measured frames alone: they are the candidates
+        let mut only = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        only.frames = vec![frame(0, None, false, 1.0), frame(1, None, false, 0.9), frame(2, None, false, 0.1)];
+        let done = finish(&only, &cfg, &sources);
+        assert!(done.frames[..2].iter().all(|f| f.included && !f.measure_floored));
+        assert!(done.frames[2].included && done.frames[2].measure_floored, "under the floor like any frame");
     }
 
     /// A header that cannot be read is logged, never dropped silently: the weight keyword and the gain both say so.

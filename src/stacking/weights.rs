@@ -329,6 +329,7 @@ pub fn compute_group_weights(
         .map(|(i, &g)| g || excluded.get(i).copied().unwrap_or(false))
         .collect();
     let mut out = compute_weights(inputs, mode, formula, &not_max);
+    not_measured_sets_no_maximum(&mut out, inputs, mode, formula, &not_max);
     for (w, _) in out.iter_mut().zip(&gross).filter(|(_, g)| **g) {
         w.channels.fill(0.0);
         w.normalized.fill(0.0);
@@ -336,6 +337,44 @@ pub fn compute_group_weights(
         w.normalized_mean = 0.0;
     }
     out
+}
+
+/// The weight maximum under the PSF family (Athenaeum issue #38, Codex r1): a frame whose star list did not measure (under
+/// ten voters) sets no maximum while the group has a measured frame that is weighed (measured, not in `not_max`, a raw
+/// weight above 0 on the channel). The measured frames' maximum normalizes every frame, and a not-measured frame's
+/// normalized weight is capped at 1: a sparse frame's stand-in `c` can raise its raw weight above every measured frame's,
+/// and it must neither push them under the 5 % floor nor weigh over 1. A channel with no such measured frame, a group with
+/// no measured frame and every mode outside the PSF family ([`defers_weight_gate`]) are left as [`compute_weights`] gave them.
+fn not_measured_sets_no_maximum(
+    out: &mut [FrameWeight],
+    inputs: &[WeightInput],
+    mode: WeightMode,
+    formula: &FormulaWeights,
+    not_max: &[bool],
+) {
+    if !defers_weight_gate(mode) || inputs.iter().all(|i| i.measurement.is_measured()) {
+        return;
+    }
+    let measured: Vec<bool> = inputs.iter().map(|i| i.measurement.is_measured()).collect();
+    let weighed = |i: usize| measured[i] && !not_max.get(i).copied().unwrap_or(false) && out[i].missing.is_none();
+    if !(0..inputs.len()).any(weighed) {
+        return;
+    }
+    let nch = out.iter().map(|w| w.normalized.len()).max().unwrap_or(0);
+    let has_max: Vec<bool> =
+        (0..nch).map(|c| (0..inputs.len()).any(|i| weighed(i) && out[i].channels.get(c).copied().unwrap_or(0.0) > 0.0)).collect();
+    let alt_not_max: Vec<bool> = not_max.iter().zip(&measured).map(|(&n, &m)| n || !m).collect();
+    let alt = compute_weights(inputs, mode, formula, &alt_not_max);
+    for (i, (w, a)) in out.iter_mut().zip(&alt).enumerate() {
+        for (c, &on) in has_max.iter().enumerate() {
+            if on {
+                if let (Some(slot), Some(&v)) = (w.normalized.get_mut(c), a.normalized.get(c)) {
+                    *slot = if measured[i] { v } else { v.min(1.0) };
+                }
+            }
+        }
+        w.normalized_mean = mean(&w.normalized);
+    }
 }
 
 /// The thresholds that exclude a frame from its group: a weight floor, optional limits on FWHM, eccentricity and
@@ -744,24 +783,21 @@ pub fn weight_gate(w: &FrameWeight, cfg: &SelectionConfig) -> Option<String> {
     })
 }
 
-/// The weights a ranking of a group's frames reads (Athenaeum issue #38): the frames' own, except that under the PSF family
-/// (`psf_family`, [`defers_weight_gate`]) a frame whose star list did not measure ranks with weight 0 on every channel, so
-/// it is never the normalization anchor ([`pick_ln_anchor`](crate::stacking::run_helpers::pick_ln_anchor)) or an LN
-/// reference member ([`sky_penalized_order`]) while a measured frame has a weight: it has no FWHM and its stacking weight
-/// stands on the members' scale. Where no frame measured, or outside the PSF family (whose weights do not read the star
-/// list), the weights are returned as they are. Its stacking weight is untouched: only the rankings read this.
-pub fn ranking_weights(weights: &[&FrameWeight], measurements: &[&FrameMeasurement], psf_family: bool) -> Vec<FrameWeight> {
-    let any_measured = measurements.iter().any(|m| m.is_measured());
-    weights
+/// Which frames a pick may choose among (Athenaeum issue #38, Codex r1): one rule for every pick (the auto registration
+/// reference, the two-pass candidates, the LN reference's members, the normalization anchor, the best sub). `admissible`
+/// is the pick's own mask (included, covering, clear of the floor, ...); under the PSF family (`psf_family`,
+/// [`defers_weight_gate`]) a frame whose star list did not measure (no FWHM: under ten voters) stays admissible only when
+/// no measured frame is: where the group has an admissible measured frame, the not-measured ones are filtered out BEFORE
+/// the ranking and before a top N is taken, never merely ranked last. Outside the PSF family, and for a group with no
+/// admissible measured frame (every frame short of voters), `admissible` is returned as it is. A manual pin is no pick and
+/// is not read here.
+pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], psf_family: bool) -> Vec<bool> {
+    let measured_exists = psf_family
+        && measurements.iter().zip(admissible).any(|(m, &a)| a && m.is_measured());
+    admissible
         .iter()
         .zip(measurements)
-        .map(|(w, m)| {
-            if !psf_family || !any_measured || m.is_measured() {
-                return (*w).clone();
-            }
-            let zeros = vec![0.0; w.channels.len()];
-            FrameWeight { channels: zeros.clone(), normalized: zeros, mean: 0.0, normalized_mean: 0.0, missing: w.missing.clone() }
-        })
+        .map(|(&a, m)| a && (!measured_exists || m.is_measured()))
         .collect()
 }
 
@@ -1830,20 +1866,54 @@ mod tests {
         assert_eq!(even.ratio[0], 3.0);
     }
 
-    /// Athenaeum issue #38: a ranking never reads a not-measured frame's weight under the PSF family, while a measured
-    /// frame has one; a group with no measured frame, or another weight mode, ranks as before.
+    /// Athenaeum issue #38 (Codex r1): a not-measured frame is eligible for a pick only when no measured frame is; outside
+    /// the PSF family the mask stands.
     #[test]
-    fn rankings_read_zero_for_a_not_measured_frame_under_the_psf_family() {
+    fn a_not_measured_frame_is_eligible_only_when_no_measured_frame_is() {
         let mut sparse = meas(&[1.0], 3.0, 0.1, 100, 5.0);
         sparse.channels[0].fwhm_px = None;
         let good = meas(&[1.0], 3.0, 0.1, 100, 5.0);
-        let w = FrameWeight { channels: vec![2.0], normalized: vec![1.0], mean: 2.0, normalized_mean: 1.0, missing: None };
-        let (ws, ms) = ([&w, &w], [&sparse, &good]);
-        let got = ranking_weights(&ws, &ms, true);
-        assert_eq!((got[0].normalized_mean, got[1].normalized_mean), (0.0, 1.0));
-        assert_eq!(best_by_weight(&got, &[true, true], &[0, 0]), Some(1));
-        assert_eq!(ranking_weights(&ws, &ms, false)[0], w, "outside the PSF family the weights stand");
-        assert_eq!(ranking_weights(&ws[..1], &ms[..1], true)[0], w, "no measured frame: nothing to rank against");
+        let ms = [&sparse, &good, &sparse];
+        assert_eq!(pick_eligible(&ms, &[true, true, true], true), vec![false, true, false]);
+        assert_eq!(pick_eligible(&ms, &[true, false, true], true), vec![true, false, true], "the measured frame is not admissible");
+        assert_eq!(pick_eligible(&ms, &[true, true, true], false), vec![true, true, true], "outside the PSF family");
+        assert_eq!(pick_eligible(&ms[..1], &[true], true), vec![true], "no measured frame: all are eligible");
+        assert_eq!(pick_eligible(&ms, &[false, true, true], true), vec![false, true, false]);
+    }
+
+    /// Athenaeum issue #38 (Codex r1): under the PSF family a not-measured frame sets no weight maximum while a measured
+    /// frame is weighed, and its normalized weight is capped at 1; a group with no measured frame normalizes over its
+    /// frames; outside the PSF family nothing changes.
+    #[test]
+    fn a_not_measured_frame_sets_no_weight_maximum_under_the_psf_family() {
+        let unmeasured = |w: f64| {
+            let mut m = meas(&[w], 3.0, 0.1, 100, 5.0);
+            m.channels[0].fwhm_px = None;
+            m
+        };
+        let ms = [meas(&[1.0], 3.0, 0.1, 100, 5.0), meas(&[1.0], 3.0, 0.1, 100, 5.0), unmeasured(1.484)];
+        let inputs: Vec<_> = ms.iter().map(input).collect();
+        let sel = SelectionConfig { min_weight_fraction: 0.8, ..Default::default() };
+        let w = compute_group_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 3], &sel);
+        assert_eq!(w[0].normalized_mean, 1.0, "the measured frames are not pushed under the floor");
+        assert_eq!(w[1].normalized_mean, 1.0);
+        assert_eq!(w[2].normalized_mean, 1.0, "capped at 1");
+        assert_eq!(w[2].channels, vec![1.484], "the raw weight is untouched");
+        assert!(weight_gate(&w[0], &sel).is_none());
+        // A smaller sparse weight is normalized by the measured maximum.
+        let ms2 = [meas(&[2.0], 3.0, 0.1, 100, 5.0), unmeasured(1.0)];
+        let inputs2: Vec<_> = ms2.iter().map(input).collect();
+        let w2 = compute_group_weights(&inputs2, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 2], &SelectionConfig::default());
+        assert_eq!((w2[0].normalized_mean, w2[1].normalized_mean), (1.0, 0.5));
+        // No measured frame: the group normalizes over its frames as before.
+        let ms3 = [unmeasured(1.0), unmeasured(4.0)];
+        let inputs3: Vec<_> = ms3.iter().map(input).collect();
+        let w3 = compute_group_weights(&inputs3, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 2], &SelectionConfig::default());
+        assert_eq!((w3[0].normalized_mean, w3[1].normalized_mean), (0.25, 1.0));
+        // Outside the PSF family nothing changes: the sparse frame's weight sets the maximum.
+        let w4 = compute_group_weights(&inputs2, WeightMode::Noise, &FormulaWeights::default(), &[false; 2], &SelectionConfig::default());
+        let plain = compute_weights(&inputs2, WeightMode::Noise, &FormulaWeights::default(), &[false; 2]);
+        assert_eq!(w4, plain);
     }
 
     /// Athenaeum #29 part 2: a stored selection without the elongation cap reads `None`; a stored value round-trips.

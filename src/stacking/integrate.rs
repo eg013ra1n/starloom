@@ -39,7 +39,7 @@ use crate::stacking::measure::{
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
 use crate::stacking::rej::{process_large_scale, RejBitmap, RejBitmapSet, RejForcedSource};
-use crate::stacking::weights::{best_by_weight, star_count_ranks, FrameWeight};
+use crate::stacking::weights::{best_by_weight, pick_eligible, star_count_ranks, FrameWeight};
 
 /// The integration settings of a stacking run: how samples are combined and rejected, the weight floor and the range
 /// limits.
@@ -610,6 +610,11 @@ pub struct GroupInput<'a> {
     /// [`GroupStats::snr_gain`] read only these stars (see [`common_psf_snr`], `paired_snr_gain`); how the integrate
     /// side tells the two apart is `log_no_positions`.
     pub common_stars: Option<&'a [Option<Vec<(f64, f64)>>]>,
+    /// Whether the group's weights are the PSF family's ([`crate::stacking::weights::defers_weight_gate`]). Then the group's best sub is picked among
+    /// the frames that measured when one is included ([`pick_eligible`]: Athenaeum issue #38, Codex r1), never a frame under
+    /// ten voters beside them; outside the PSF family every included frame is eligible. `false` for every caller that has
+    /// no such group (the LN reference builder, the probes).
+    pub psf_family: bool,
 }
 
 /// [`GroupStats::snr_gain_version`] of a gain measured now: `3` = the one yardstick's gain (spec 5.6): the master crop
@@ -1636,9 +1641,12 @@ pub fn large_scale_passes(integration: &IntegrationConfig, has_rej: bool) -> usi
 /// The group's best sub (spec §4.4): the included frame with the highest normalized mean weight, ties broken by the
 /// star count read unrounded (spec 5.2, [`star_count_ranks`]), so two frames that both show the same rounded count are
 /// still told apart. `None` when no frame is included.
-fn best_sub_idx(frames: &[StackFrame], weights: &[FrameWeight], included: &[bool]) -> Option<usize> {
+fn best_sub_idx(frames: &[StackFrame], weights: &[FrameWeight], included: &[bool], psf_family: bool) -> Option<usize> {
     let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.min_stars_weighted()));
-    best_by_weight(weights, included, &star_counts)
+    let measurements: Vec<&FrameMeasurement> = frames.iter().map(|f| &f.measurement).collect();
+    // Under the PSF family a frame under ten voters is the best sub only when no measured frame is included (issue #38).
+    let eligible = pick_eligible(&measurements, included, psf_family);
+    best_by_weight(weights, &eligible, &star_counts)
 }
 
 /// Filters every included frame's first-pass bitmap to its large-scale
@@ -1837,7 +1845,7 @@ pub fn integrate_group(
     // the frames this group actually kept.
     let weight_snapshot: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone()).collect();
     let included_mask: Vec<bool> = (0..frames.len()).map(|i| included.contains(&i)).collect();
-    let best_idx = best_sub_idx(frames, &weight_snapshot, &included_mask)
+    let best_idx = best_sub_idx(frames, &weight_snapshot, &included_mask, input.psf_family)
         .expect("included has at least 3 frames");
 
     let plane_pixels = input.width * input.height;
@@ -2478,8 +2486,36 @@ mod tests {
                 "premise: both counts round to 100"
             );
             let w: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone()).collect();
-            assert_eq!(best_sub_idx(&frames, &w, &[true, true, true]), Some(expected), "counts {counts:?}");
+            assert_eq!(best_sub_idx(&frames, &w, &[true, true, true], false), Some(expected), "counts {counts:?}");
         }
+    }
+
+    /// Athenaeum issue #38, Codex r1: under the PSF family a frame that did not measure is the best sub only when no
+    /// included frame measured, even with more stars and the same weight; outside it every included frame is eligible.
+    #[test]
+    fn the_best_sub_is_never_a_not_measured_frame_beside_a_measured_one_under_the_psf_family() {
+        let frame = |id: i64, measured: bool, stars: f64| {
+            let mut measurement = dummy_measurement(1);
+            measurement.channels[0].stars_fitted = stars;
+            measurement.channels[0].fwhm_px = measured.then_some(3.0);
+            StackFrame {
+                path: PathBuf::from(format!("f{id}.fits")),
+                map: identity_map(),
+                measurement,
+                weight: weight(1.0, 1),
+                exposure_s: 60.0,
+                date_obs: None,
+                frame_id: id,
+                registered_path: None,
+            }
+        };
+        let frames = vec![frame(0, false, 500.0), frame(1, true, 100.0), frame(2, true, 90.0)];
+        let w: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone()).collect();
+        assert_eq!(best_sub_idx(&frames, &w, &[true; 3], true), Some(1));
+        assert_eq!(best_sub_idx(&frames, &w, &[true; 3], false), Some(0), "outside the PSF family every frame is eligible");
+        let sparse = vec![frame(0, false, 500.0), frame(1, false, 100.0)];
+        let w: Vec<FrameWeight> = sparse.iter().map(|f| f.weight.clone()).collect();
+        assert_eq!(best_sub_idx(&sparse, &w, &[true; 2], true), Some(0), "no measured frame: all are eligible");
     }
 
     fn weight(w: f64, channels: usize) -> FrameWeight {
@@ -2803,6 +2839,7 @@ mod tests {
             })
             .collect();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -2880,6 +2917,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: 20,
@@ -3010,6 +3048,7 @@ mod tests {
         // 1.0 / 0.8 / 0.5 / 0.001 — the last drops, three remain.
         let frames = build([1.0, 0.8, 0.5, 0.001]);
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -3042,6 +3081,7 @@ mod tests {
         // 1.0 / 0.001 / 0.001 / 0.001 — only the reference clears the floor.
         let frames = build([1.0, 0.001, 0.001, 0.001]);
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             ..input
         };
@@ -3153,6 +3193,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: FW,
@@ -3377,6 +3418,7 @@ mod tests {
         normalization: &'a NormalizationConfig,
     ) -> GroupInput<'a> {
         GroupInput {
+            psf_family: false,
             frames,
             reference: 0,
             width: GAIN_W,
@@ -3937,6 +3979,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: FW,
@@ -4049,6 +4092,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let make_input = |coverage_map: bool| GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: FW,
@@ -4127,6 +4171,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: 400,
@@ -4252,6 +4297,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: 400,
@@ -4435,6 +4481,7 @@ mod tests {
         integration.write_rejection_maps = true;
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -4526,6 +4573,7 @@ mod tests {
         let integration = IntegrationConfig::default();
         let normalization = NormalizationConfig::default();
         let input = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: w,
@@ -4873,6 +4921,8 @@ mod tests {
         };
 
         let input_plain = GroupInput {
+
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -4930,6 +4980,8 @@ mod tests {
         let set = RejBitmapSet::create(&rej_dir, &stems, W, H, 1).unwrap();
 
         let input = GroupInput {
+
+            psf_family: false,
             rej: Some(&set),
             ..input_plain
         };
@@ -5021,6 +5073,8 @@ mod tests {
         let set = RejBitmapSet::create(&rej_dir, &stems, W, H, 1).unwrap();
 
         let input = GroupInput {
+
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -5070,6 +5124,7 @@ mod tests {
         let stems4: Vec<String> = (0..4).map(|i| format!("g{i}")).collect();
         let wrong_geom_set = RejBitmapSet::create(&geom_dir, &stems4, W / 2, H, 1).unwrap();
         let geom_input = GroupInput {
+            psf_family: false,
             rej: Some(&wrong_geom_set),
             ..input
         };
@@ -5202,6 +5257,7 @@ mod tests {
             },
         };
         let input_off = GroupInput {
+            psf_family: false,
             frames: &frames,
             reference: 0,
             width: W,
@@ -5244,6 +5300,7 @@ mod tests {
         let stems: Vec<String> = (0..6).map(|i| format!("t{i}")).collect();
         let set = RejBitmapSet::create(&rej_dir, &stems, W, H, 1).unwrap();
         let input_on = GroupInput {
+            psf_family: false,
             integration: &integration_on,
             rej: Some(&set),
             // This pin reads the second pass's own set, which is what a

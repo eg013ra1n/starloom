@@ -429,6 +429,7 @@ fn run(
     let common_stars: Option<&[Option<Vec<(f64, f64)>>]> =
         (!weights.common_stars.is_empty()).then_some(weights.common_stars.as_slice());
     let input = GroupInput {
+        psf_family: defers_weight_gate(cfg.measurement.weight_mode),
         frames: &members,
         reference: anchor,
         width,

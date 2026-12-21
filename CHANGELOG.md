@@ -27,9 +27,22 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
   `current_weights`, mirrored in Athenaeum's run) leaves such a frame out of the frame-common star set and weighs it on
   the members' scale (`weights::NotMeasuredScale`: its Measure-time raw weight times the median over the members of set
   weight over Measure-time weight, over the members' maximum, capped at 1; at its Measure-time weight when the group
-  has no set), and the floor and the named-reference exception run on it as on a member. It is never a reference
-  candidate (`MeasureFrame::measure_floored` is set for it) and ranks with weight 0 for the normalization anchor and the LN
-  reference (`weights::ranking_weights`). No stage's bytes move and no version changes.
+  has no set), and the floor and the named-reference exception run on it as on a member. No stage's bytes move and no
+  version changes. Two rules hold for it (Codex r1):
+  - **One eligibility for every pick** (`weights::pick_eligible`): under the PSF family a not-measured frame is eligible
+    for the auto registration reference, the two-pass candidates, the LN reference's members, the normalization anchor
+    (`run_helpers::pick_ln_anchor_among`) and the best sub (`GroupInput::psf_family`, a new field) only when the group has
+    no eligible measured frame; where it has one, the not-measured frames are filtered out BEFORE the ranking and before
+    the top N is taken (`MeasureFrame::measure_floored` is set for them then, and judged by their weight like a measured
+    frame where the group has no measured candidate, so a group of short subs alone registers and stacks). A manual pin
+    stays as it was. `ranking_weights` is gone.
+  - **The maximum** (`compute_group_weights`): under the PSF family a not-measured frame sets no Measure-time weight
+    maximum while the group has a measured frame that is weighed; the measured frames' maximum normalizes everyone, and a
+    not-measured frame's normalized weight is capped at 1 (its stand-in `c` can lift its raw weight over every measured
+    frame's, and must not push them under the 5 % floor). A group with no measured frame normalizes over its frames as
+    before; outside the PSF family nothing changes.
+  - The pipeline's fold records every plane that `takes_group_c()` in `folded_from` (a not-measured plane too), so a
+    second finish, or a finish after `subset_measure`, restores it before it folds again.
 - **The user's strictness: an elongation cap, a per-frame judgement the plan shares, and a kept frame** (Athenaeum issue
   #29 part 2). `ChannelMeasurement::elongation_px` is the frame's smear in pixels (rustafits'
   `FrameAggregates::elongation_px`: the shape voters' median long-axis FWHM less short-axis FWHM, before the pixel's box;
