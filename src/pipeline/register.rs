@@ -51,7 +51,8 @@ use crate::stacking::register::frame::{
 };
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
-use crate::stacking::weights::{best_by_weight, star_count_ranks, FrameWeight};
+use crate::stacking::measure::FrameMeasurement;
+use crate::stacking::weights::{best_by_weight, defers_weight_gate, pick_eligible, star_count_ranks, FrameWeight, NoReference};
 
 /// The stage's folder under the working folder.
 pub const REGISTER_DIR: &str = "register";
@@ -119,12 +120,6 @@ pub fn registered_path(work_dir: &Path, frame: &Path) -> PathBuf {
 // The reference
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A copy of Athenaeum's `MeasuredFrame::in_reference_pick`: included, and not under the Measure-time floor that the PSF
-/// family defers.
-fn in_reference_pick(f: &MeasureFrame) -> bool {
-    f.included && !f.measure_floored
-}
-
 /// Whether a frame's own star list can register frames: at least [`MIN_INLIERS`] stars after registration's own cuts
 /// (`stars_from_fits`, as `detect_frame_stars` takes them), for any frame, measured or not (Athenaeum issue #38, Codex r2:
 /// a reference whose list is too short refuses every other frame). A missing or unreadable list is logged by
@@ -142,27 +137,43 @@ fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
     }
 }
 
-/// The best-weighted frame a reference pick may see (`best_included_idx`): a frame whose weight never computed ranks
-/// last rather than dropping out. A candidate whose list is not usable (`usable`, [`usable_list`]) is skipped and the
-/// ranking takes the next, so the reference can register the others.
-fn pick_auto(frames: &[MeasureFrame], usable: &dyn Fn(usize) -> bool) -> Result<usize> {
+/// The frames the automatic reference may be (Athenaeum issue #38, Codex r3 and the Fable judge), the CLI's side of core's
+/// `reference_candidates`: included, clear of the Measure-time floor and with a usable star list (`usable`, [`usable_list`],
+/// asked for every frame that is included and clear of the floor, measured or not), then the measured preference LAST
+/// ([`pick_eligible`], PSF family only): a frame that did not measure is a candidate only when no admissible frame is
+/// measured. Never stored, so a frame that drops out of the admissible set (an unusable list) cannot leave the others
+/// ranked behind a preference it set.
+fn reference_candidates(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Vec<bool> {
+    let admissible: Vec<bool> = frames.iter().enumerate().map(|(i, f)| f.included && !f.measure_floored && usable(i)).collect();
+    // A frame with no measurement is not included, so it is not admissible; `pick_eligible` reads measured rows only.
+    let rows: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].measurement.is_some()).collect();
+    let measurements: Vec<&FrameMeasurement> = rows.iter().filter_map(|&i| frames[i].measurement.as_ref()).collect();
+    let admissible_rows: Vec<bool> = rows.iter().map(|&i| admissible[i]).collect();
+    let eligible = pick_eligible(&measurements, &admissible_rows, psf_family);
+    let mut out = vec![false; frames.len()];
+    for (k, &i) in rows.iter().enumerate() {
+        out[i] = eligible[k];
+    }
+    out
+}
+
+/// The best-weighted frame a reference pick may see ([`reference_candidates`]): a frame whose weight never computed ranks
+/// last rather than dropping out. When no frame is a candidate the refusal names the first step that emptied the mask
+/// ([`NoReference`], the wording core's run uses).
+fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {
     let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
     let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
-    let mut included: Vec<bool> = frames.iter().map(in_reference_pick).collect();
+    // The usable list is asked once per frame that is included and clear of the floor.
+    let usable_memo: Vec<std::cell::OnceCell<bool>> = frames.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let usable_once = |i: usize| *usable_memo[i].get_or_init(|| usable(i));
+    let candidates = reference_candidates(frames, psf_family, &usable_once);
     // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
     let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
-    let mut any = false;
-    while let Some(idx) = best_by_weight(&weights, &included, &star_counts) {
-        any = true;
-        if usable(idx) {
-            return Ok(idx);
-        }
-        included[idx] = false;
+    if let Some(idx) = best_by_weight(&weights, &candidates, &star_counts) {
+        return Ok(idx);
     }
-    if any {
-        bail!("no frame can be the reference: none of the included frames has a usable star list (at least {MIN_INLIERS} stars after registration's cuts); name one with --reference FILE");
-    }
-    bail!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE")
+    let step = NoReference::first_empty_step(frames.iter().enumerate().map(|(i, f)| (f.included, f.measure_floored, usable_memo[i].get().copied().unwrap_or(false))));
+    bail!("no frame can be the reference: {}; name one with --reference FILE", step.reason())
 }
 
 /// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
@@ -416,7 +427,7 @@ fn run(
         }
         ReferenceChoice::Auto => {
             let fits_root = finished.fits_root(ctx.work_dir);
-            let idx = pick_auto(&finished.frames, &|i| usable_list(&fits_root, &files[i], cfg))?;
+            let idx = pick_auto(&finished.frames, defers_weight_gate(cfg.measurement.weight_mode), &|i| usable_list(&fits_root, &files[i], cfg))?;
             (files[idx].clone(), false, Some(idx))
         }
     };
@@ -694,7 +705,7 @@ mod tests {
                 frames[1].measurement.as_ref().unwrap().min_stars(),
                 "premise: both round alike"
             );
-            assert_eq!(pick_auto(&frames, &|_| true).unwrap(), expected, "counts {counts:?}");
+            assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), expected, "counts {counts:?}");
         }
     }
 
@@ -709,9 +720,61 @@ mod tests {
         }
         let usable_counts = [7usize, 8, 8, 8];
         let usable = |i: usize| usable_counts[i] >= MIN_INLIERS;
-        assert_eq!(pick_auto(&frames, &|_| true).unwrap(), 0, "premise: the seven-star frame wins on weight");
-        assert_eq!(pick_auto(&frames, &usable).unwrap(), 1, "the next frame with a usable list");
-        let err = pick_auto(&frames, &|_| false).unwrap_err().to_string();
-        assert!(err.contains("usable star list"), "{err}");
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0, "premise: the seven-star frame wins on weight");
+        assert_eq!(pick_auto(&frames, true, &usable).unwrap(), 1, "the next frame with a usable list");
+        let err = pick_auto(&frames, true, &|_| false).unwrap_err().to_string();
+        assert!(err.contains("no included frame has a usable star list (at least 8 stars after registration's cuts)"), "{err}");
+    }
+
+    /// A frame that measured: a FWHM on its one plane.
+    fn measured_row(id: usize, stars: f64) -> MeasureFrame {
+        let mut f = row(id, stars);
+        f.measurement.as_mut().unwrap().channels[0].fwhm_px = Some(3.0);
+        f
+    }
+
+    /// Athenaeum issue #38, Codex r3 (the Fable judge): the measured preference is evaluated at the pick, over the frames
+    /// that are included, clear of the floor and usable. One measured frame with seven usable stars beside three
+    /// not-measured frames with eight each, all above the floor: the measured frame is no candidate, so the preference
+    /// never fires and a not-measured frame is the reference. With a usable measured frame the preference holds. Outside
+    /// the PSF family there is no preference at all.
+    #[test]
+    fn a_not_measured_reference_is_picked_when_the_only_measured_frame_has_no_usable_list() {
+        let mut frames = vec![measured_row(0, 50.0), row(1, 50.0), row(2, 50.0), row(3, 50.0)];
+        for (i, w) in [(0, 1.0), (1, 0.9), (2, 0.8), (3, 0.7)] {
+            frames[i].weight = Some(FrameWeight { channels: vec![w], normalized: vec![w], mean: w, normalized_mean: w, missing: None });
+        }
+        let counts = [7usize, 8, 8, 8];
+        let usable = |i: usize| counts[i] >= MIN_INLIERS;
+        assert_eq!(pick_auto(&frames, true, &usable).unwrap(), 1, "the best not-measured frame with a usable list");
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0, "a usable measured frame is preferred");
+        // the preference is not stored: a not-measured frame outweighing the measured one still loses to it
+        frames[1].weight = Some(FrameWeight { channels: vec![2.0], normalized: vec![2.0], mean: 2.0, normalized_mean: 2.0, missing: None });
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0);
+        assert_eq!(pick_auto(&frames, false, &|_| true).unwrap(), 1, "outside the PSF family every frame is a candidate");
+        // a measured frame under the floor is no candidate and must not block the others
+        frames[0].measure_floored = true;
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 1);
+    }
+
+    /// Issue #38, Codex r3: one reason per step that empties the mask, in the mask's order.
+    #[test]
+    fn an_empty_reference_mask_names_the_first_step_that_emptied_it() {
+        let mut frames: Vec<MeasureFrame> = (0..3).map(|i| measured_row(i, 50.0)).collect();
+        for f in &mut frames {
+            f.included = false;
+        }
+        let reason = |frames: &[MeasureFrame], usable: bool| pick_auto(frames, true, &move |_| usable).unwrap_err().to_string();
+        let nothing = reason(&frames, true);
+        assert!(nothing.contains("no frame is included to pick a reference from") && nothing.contains("--reference FILE"), "{nothing}");
+        for f in &mut frames {
+            f.included = true;
+            f.measure_floored = true;
+        }
+        assert!(reason(&frames, true).contains("no included frame is above the weight floor"));
+        for f in &mut frames {
+            f.measure_floored = false;
+        }
+        assert!(reason(&frames, false).contains("no included frame has a usable star list (at least 8 stars after registration's cuts)"));
     }
 }

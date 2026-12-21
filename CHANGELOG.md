@@ -33,8 +33,8 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
     for the auto registration reference, the two-pass candidates, the LN reference's members, the normalization anchor
     (`run_helpers::pick_ln_anchor_among`) and the best sub (`GroupInput::psf_family`, a new field) only when the group has
     no eligible measured frame; where it has one, the not-measured frames are filtered out BEFORE the ranking and before
-    the top N is taken (`MeasureFrame::measure_floored` is set for them then, and judged by their weight like a measured
-    frame where the group has no measured candidate, so a group of short subs alone registers and stacks). A manual pin
+    the top N is taken (a group of short subs alone is judged by their weight like measured frames, so it registers and
+    stacks). A manual pin
     stays as it was. `ranking_weights` is gone.
   - **The maximum** (`compute_group_weights`): under the PSF family a not-measured frame sets no Measure-time weight
     maximum while the group has a measured frame that is weighed; the measured frames' maximum normalizes everyone, and a
@@ -45,6 +45,13 @@ again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the
     candidate with fewer than `align::MIN_INLIERS` stars after registration's cuts and takes the next, for any frame).
     The coverage filter of the LN reference's members counts the eligible frames only, in the anchor's order
     (`run_helpers::coverage_member_mask`, used by `pick_ln_anchor_among` and `Ranking::member_mask`). No stage's bytes move.
+  - **Codex r3 and the Fable judge.** The measured preference is never stored: `MeasureFrame::measure_floored` is the
+    Measure-time weight floor alone again (as PD-18 defined it; `measure.json` carries that meaning, and `finish` recomputes
+    it at Register, so no report version moves). `pipeline::register::pick_auto` builds the pick's admissible mask (included,
+    clear of the floor, a usable star list, asked for every such frame, measured or not) and evaluates `pick_eligible` over
+    it last, so a measured frame with an unusable list or under the floor no longer blocks the not-measured frames. An empty
+    mask names the first step that emptied it (`weights::NoReference`: nothing included, every included frame under the
+    floor, no usable star list), the wording Athenaeum's run uses. No stage's bytes move.
   - The pipeline's fold records every plane that `takes_group_c()` in `folded_from` (a not-measured plane too), so a
     second finish, or a finish after `subset_measure`, restores it before it folds again.
 - **The user's strictness: an elongation cap, a per-frame judgement the plan shares, and a kept frame** (Athenaeum issue

@@ -891,23 +891,13 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             }
             None => {
                 f.included = true;
-                // The deferred floor will judge the frame after registration; the reference pick must not see it.
+                // The deferred floor will judge the frame after registration; the reference pick must not see it. Only the
+                // floor is stored: the measured preference is evaluated at each pick (issue #38, Codex r3), `register::pick_auto`.
                 f.measure_floored = defers_weight_gate(mode) && weight_gate(&weights[k], &cfg.selection).is_some();
             }
         }
         tracing::debug!(path = %f.file.display(), weight = weights[k].normalized_mean, included = f.included, "frame measured");
         f.weight = Some(weights[k].clone());
-    }
-    // A frame that did not measure (issue #38) has no FWHM: weighed and stacked, but a reference candidate only when the
-    // group has no measured frame that is (`pick_eligible`: one rule for every pick).
-    if defers_weight_gate(mode) {
-        let measured = |f: &MeasureFrame| f.measurement.as_ref().is_some_and(|m| m.is_measured());
-        let measured_candidate = out.frames.iter().any(|f| f.included && !f.measure_floored && measured(f));
-        for f in &mut out.frames {
-            if f.included && f.measurement.is_some() && !measured(f) {
-                f.measure_floored = measured_candidate || f.measure_floored;
-            }
-        }
     }
     out
 }
@@ -1179,13 +1169,13 @@ mod tests {
         assert_eq!(n(&via).tflux.to_bits(), 8.0f64.to_bits());
     }
 
-    /// Athenaeum issue #38, Codex r1: a not-measured frame is a reference candidate only when the group has no measured
-    /// frame that is (`measure_floored`), and it sets no weight maximum beside a measured frame. Three measured frames of
-    /// raw weight 1 and a not-measured frame of 0.95 whose group `c` lifts it to 1.484, under a floor of 0.8: the measured
-    /// frames stay clear of the floor and the not-measured frame is no candidate. A group of not-measured frames alone
-    /// has its candidates.
+    /// Athenaeum issue #38, Codex r1 and r3: a not-measured frame sets no weight maximum beside a measured frame, and
+    /// `measure_floored` is the weight floor alone (the measured preference is evaluated at each pick, never stored).
+    /// Three measured frames of raw weight 1 and a not-measured frame of 0.95 whose group `c` lifts it to 1.484, under a
+    /// floor of 0.8: the not-measured frame is capped at 1 and none is floored. A group of not-measured frames alone is
+    /// floored by its weight like any frame.
     #[test]
-    fn a_not_measured_frame_is_no_reference_candidate_beside_a_measured_one_and_sets_no_maximum() {
+    fn a_not_measured_frame_sets_no_maximum_and_is_floored_by_its_weight_alone() {
         let mut cfg = AlgorithmConfig::default();
         cfg.selection.min_weight_fraction = 0.8;
         let sources = FrameMap::default();
@@ -1212,7 +1202,7 @@ mod tests {
         let done = finish(&report, &cfg, &sources);
         assert!(done.frames.iter().all(|f| f.included), "{:?}", done.frames.iter().map(|f| &f.reason).collect::<Vec<_>>());
         assert!(done.frames[..3].iter().all(|f| !f.measure_floored && f.weight.as_ref().unwrap().normalized_mean == 1.0));
-        assert!(done.frames[3].measure_floored, "no reference candidate beside a measured frame");
+        assert!(!done.frames[3].measure_floored, "the preference is not stored: the floor alone");
         assert_eq!(done.frames[3].weight.as_ref().unwrap().normalized_mean, 1.0, "capped at 1");
         // a group of not-measured frames alone: they are the candidates
         let mut only = MeasureReport::new(cfg.clone(), BTreeMap::new());

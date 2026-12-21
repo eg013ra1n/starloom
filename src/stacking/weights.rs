@@ -801,6 +801,50 @@ pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], ps
         .collect()
 }
 
+/// The first step of a reference pick's admissible mask that leaves no frame (Athenaeum issue #38, Codex r3 and the Fable
+/// judge), in the mask's own order: nothing included, then every included frame under the Measure-time weight floor, then
+/// no remaining frame with a usable star list. A restriction of the pick itself (a project's WCS tier) comes after these
+/// and has its own reason. One text for Athenaeum's run and the CLI's `register`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoReference {
+    /// No frame is included.
+    NothingIncluded,
+    /// Included frames exist, and every one is under the Measure-time weight floor.
+    UnderWeightFloor,
+    /// Some included frame is clear of the floor, and none has a usable star list.
+    NoUsableList,
+}
+
+impl NoReference {
+    /// The step that empties `facts`: one `(included, under_floor, usable_list)` triple per frame.
+    pub fn first_empty_step(facts: impl IntoIterator<Item = (bool, bool, bool)>) -> NoReference {
+        let (mut included, mut clear) = (false, false);
+        for (inc, floored, _) in facts {
+            included |= inc;
+            clear |= inc && !floored;
+        }
+        if !included {
+            NoReference::NothingIncluded
+        } else if !clear {
+            NoReference::UnderWeightFloor
+        } else {
+            NoReference::NoUsableList
+        }
+    }
+
+    /// The reason the run and the CLI tell.
+    pub fn reason(self) -> String {
+        match self {
+            NoReference::NothingIncluded => "no frame is included to pick a reference from".to_string(),
+            NoReference::UnderWeightFloor => "no included frame is above the weight floor".to_string(),
+            NoReference::NoUsableList => format!(
+                "no included frame has a usable star list (at least {} stars after registration's cuts)",
+                crate::stacking::register::align::MIN_INLIERS
+            ),
+        }
+    }
+}
+
 /// The scale a frame that is no member of the frame-common star set is weighed on (Athenaeum issue #38): per channel, the
 /// median over the members of their set weight over their Measure-time weight (raw values), and the members' maximum
 /// set weight. Built by [`NotMeasuredScale::of_members`]; read by [`NotMeasuredScale::weigh`].
