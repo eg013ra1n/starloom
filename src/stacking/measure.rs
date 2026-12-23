@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, warn};
 
 use super::psf_signal::{self, StarFit};
-use crate::calibration_library::light_cal::CEILING_CARD;
+use crate::calibration_library::light_cal::{CEILING_CARD, GAIN_CARD};
 use crate::integration::plane_reader::PlaneReader;
 use crate::integration::stats::{LocationScale, ScaleEstimator};
 use crate::integration::IntegrationError;
@@ -563,8 +563,9 @@ pub struct PlaneMeasurement {
     pub clip_evidence: usize,
     /// The module's matched-filter report; `None` when no detection ran. Reported, not persisted.
     pub detection: Option<sm::DetectionReport>,
-    /// The gain the frame's fits and SNR used, e- per working ADU, and where it came from. Reported, not persisted.
-    pub gain: f64,
+    /// The gain the frame's fits and SNR used, e- per working ADU (`None` = no photon term), and where it came from.
+    /// Reported, not persisted.
+    pub gain: Option<f64>,
     /// Where `gain` came from. Reported, not persisted.
     pub gain_source: sm::GainSource,
     /// The voters' median aperture SNR (`None` = not measured). Reported, not persisted.
@@ -1125,12 +1126,12 @@ fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
 /// star-measurement module's one function on a file does ([`sm::raw::read_measurement_frame`]).
 ///
 /// - An integer format (FITS `BITPIX` 8, 16, 32) is the camera's counts, [`sm::Domain::RawAdu`]; the module's reader
-///   gives the plane (its offset rule, clip and full scale) and the header's `EGAIN` (e- per ADU), returned with the
+///   gives the plane (its clip and full scale) and the header's `EGAIN` (e- per ADU), returned with the
 ///   domain. A colour file (three planes) is read the same way, and measured on its plane 1 with Analysis's colour options.
 /// - A float format (`BITPIX` -32, -64) is [`sm::Domain::Calibrated`]: starloom writes every calibrated light as float,
 ///   so those are the frames starloom, or the host, calibrated. Its full scale is the camera's ceiling when the file
-///   states one ([`CEILING_CARD`]). Its gain is the header's `EGAIN` in the data's units
-///   (e- per ADU of the 16-bit camera times 65535 per unit) when the host states none.
+///   states one ([`CEILING_CARD`]). Its gain, when the host states none, is the header's [`GAIN_CARD`], else `EGAIN` in
+///   the data's units (e- per ADU of the 16-bit camera times 65535 per unit).
 ///
 /// The host's gain wins when given, in either domain (e- per ADU for a raw file, per calibrated unit for a float one).
 pub(crate) fn file_domain(
@@ -1141,7 +1142,7 @@ pub(crate) fn file_domain(
     use crate::integration::banded::PlaneKind;
     match reader.kind() {
         PlaneKind::F32Be { .. } | PlaneKind::F64Be { .. } | PlaneKind::F32Le => {
-            let gain_e_per_unit = gain.or_else(|| header_egain_per_unit(path));
+            let gain_e_per_unit = gain.or_else(|| header_gain_per_unit(path));
             Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None))
         }
         PlaneKind::U8 { .. } | PlaneKind::I16Be { .. } | PlaneKind::I32Be { .. } => {
@@ -1157,14 +1158,14 @@ pub(crate) fn file_domain(
     }
 }
 
-/// A float file's `EGAIN` as e- per calibrated unit (`EGAIN` x [`ADU_SCALE`]), the module's reading of a calibrated
-/// file that states no gain of its own; `None` when the header has none, is unreadable (logged) or it is not positive.
-fn header_egain_per_unit(path: &Path) -> Option<f64> {
+/// A float file's stated gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the
+/// header has neither, is unreadable (logged) or the figure is not positive.
+fn header_gain_per_unit(path: &Path) -> Option<f64> {
     match astroimage::header::read_header_key_map(path) {
-        Ok(map) => map
-            .number("EGAIN")
-            .filter(|g| g.is_finite() && *g > 0.0)
-            .map(|g| g * f64::from(ADU_SCALE)),
+        Ok(map) => {
+            let stated = |key| map.number(key).filter(|g| g.is_finite() && *g > 0.0);
+            stated(GAIN_CARD).or_else(|| stated("EGAIN").map(|g| g * f64::from(ADU_SCALE)))
+        }
         Err(e) => {
             warn!(path = %path.display(), error = %format!("{e:#}"), "measure: the header could not be read; no stated gain");
             None
@@ -1753,6 +1754,15 @@ mod tests {
             file_domain(&float, &reader, Some(7.0)).unwrap().0,
             sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }
         );
+        // `SLM_GAIN` is e- per 1.0 of the file, read before the camera's `EGAIN`.
+        let cards = ["EGAIN", "SLM_GAIN"]
+            .map(|k| crate::fits_writer::Card::new(k, crate::fits_writer::CardValue::Real(4096.0)).unwrap());
+        crate::fits_writer::write_fits_f32(&float, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+        let reader = PlaneReader::open(&float).unwrap();
+        assert_eq!(
+            file_domain(&float, &reader, None).unwrap().0,
+            sm::Domain::Calibrated { gain_e_per_unit: Some(4096.0), ceiling: None }
+        );
     }
 
     /// A calibrated file's ceiling is its `SLM_CEIL` card, in the file's unit; another program's card states nothing,
@@ -2310,7 +2320,7 @@ mod tests {
         .unwrap();
         for (p, m) in multi.iter().map(|m| &m.measurement).enumerate() {
             assert_eq!(m.shot_spread, 2.0, "plane {p}: the list's site share");
-            assert!((m.gain - gain / ADU_SCALE as f64).abs() < 1e-12, "plane {p}: {}", m.gain);
+            assert!((m.gain.unwrap() - gain / ADU_SCALE as f64).abs() < 1e-12, "plane {p}: {:?}", m.gain);
             assert!(m.fits.len() > 50, "plane {p}: {} fits", m.fits.len());
         }
         let m = &multi[1].measurement;
@@ -2321,9 +2331,9 @@ mod tests {
         let noise = sm::ApertureNoise { rho: None, shot_spread: 2.0 };
         let mut checked = 0;
         for f in m.fits.iter().filter(|f| f.snr.is_finite()).take(25) {
-            let (white, t) = sm::star_snr(&working, w, h, f, Some(m.gain), None, &noise);
+            let (white, t) = sm::star_snr(&working, w, h, f, m.gain, None, &noise);
             assert_eq!((t.shot_spread, t.kappa), (2.0, 1.0));
-            let var = t.shot_spread * t.s.max(0.0) / m.gain
+            let var = t.shot_spread * t.s.max(0.0) / m.gain.unwrap()
                 + t.n_ap as f64 * t.sigma_sky.powi(2) * (1.0 + t.n_ap as f64 / f64::from(t.n_sky));
             assert!(((t.s / var.sqrt()) / white - 1.0).abs() < 1e-9);
             assert!(f.snr > 0.0 && f.snr <= white * (1.0 + 1e-9), "correlated {} vs white {white}", f.snr);

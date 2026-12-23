@@ -9,14 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **Every frame enters by its own scale** (Athenaeum issue #70; needs rustafits' `scale` module and `MEASURE_VERSION` 14).
 `MEASURE_STAGE_VERSION` 9 (8 was never released) and `LIGHT_CAL_VERSION` 2, which now enters the calibration stage hash,
-so calibrated files are made again once. Lights and masters in 16-bit counts give the same pixel bytes as before. Lights
-in float give 0-1 output (counts were written through unscaled before); a dark or bias in another unit is converted; a
-master whose unit cannot be told is refused (`IntegrationError::Scale`). Calibrated lights of a camera written shifted
-into 16 bits state `EGAIN` per ADU of the file, and a light clipped under half scale states its ceiling (`SLM_CEIL`),
-which Measure reads. Masters state the stored number that stands for 1.0 (`SLM_FULL`). API: `LightCalInputs` loses
-`scale_divisor`, `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone, `LightCalOutcome` gains
-`scale_divisor`, `gain_shift`, `ceiling` and `apply_to_cards`, `PreloadedPlane` gains `scale`, and `integration::banded`
-gains `ScaleFeed`, `SampleScale`, `Told`, `unit_card`.
+so calibrated files are made again once. Lights and masters in 16-bit counts give the same pixel bytes as before.
+
+- Lights in float give 0-1 output (counts were written through unscaled before). A dark or bias in another unit is
+  converted; one whose scale cannot be read is refused (`IntegrationError::Scale`). A float dark or bias that states no
+  scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is
+  subtracted from.
+- A master is combined in its first frame's unit, whatever the formats of the others, and a flat's pre-calibration
+  master is brought into it. Masters state the stored number that stands for 1.0 (`SLM_FULL`).
+- A calibrated light keeps the camera's `EGAIN` and states `SLM_GAIN`, e- per 1.0 of its own values (the sensor's gain
+  over `2^shift` on a camera written shifted into 16 bits, times the light's full scale); none for a flat applied without
+  normalization. Measure reads `SLM_GAIN` first, then `EGAIN`. A light clipped under half scale states its ceiling
+  (`SLM_CEIL`), which Measure reads.
+- A frame with no gain source has no photon term (the measurement's `gain` is `Option<f64>`, rustafits' gain has no
+  fallback). A multiplicative normalization leaves a frame whose location is zero or below as it is.
+
+API: `LightCalInputs` loses `scale_divisor`, `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone,
+`LightCalOutcome` gains `scale_divisor`, `gain_factor`, `ceiling` and `apply_to_cards`, `light_cal` gains `GAIN_CARD`,
+`PreloadedPlane` gains `scale`, `FlatPrecal::MasterFrame` gains `scale`, `integration::engine` gains `frame_scale`, and
+`integration::banded` gains `ScaleFeed`, `SampleScale`, `Told`, `unit_card`.
 
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured

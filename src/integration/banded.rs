@@ -76,12 +76,15 @@ pub struct ScaleFeed {
     counts: Option<f64>,
     /// A 32-bit XISF integer, which the decode-and-spill reader shifts down by 16 bits.
     shifted_u32: bool,
+    /// The unit is told from the samples (a float without `bounds`, a 32-bit integer), not from the header.
+    unit_from_samples: bool,
     any_nonzero: bool,
 }
 
 impl ScaleFeed {
     fn new(facts: Facts, undo: f64, card: Option<f64>) -> ScaleFeed {
         ScaleFeed {
+            unit_from_samples: matches!(facts.encoding, Encoding::Integer { bits: 32 } | Encoding::Float { bounds: None }),
             acc: Accumulator::needs_samples(&facts).then(|| Accumulator::new(facts)),
             settled: (!Accumulator::needs_samples(&facts)).then(|| Accumulator::new(facts).finish()),
             undo,
@@ -144,6 +147,11 @@ impl ScaleFeed {
     /// Whether [`ScaleFeed::finish`] needs the frame's samples.
     pub fn needs_samples(&self) -> bool {
         self.acc.is_some()
+    }
+
+    /// Whether the unit of the record ([`SampleScale::full`]) needs the frame's samples; a header settles it otherwise.
+    pub fn unit_needs_samples(&self) -> bool {
+        self.acc.is_some() && self.unit_from_samples
     }
 
     /// Takes one block of the frame's samples; `first` is the index of its first sample in the plane.

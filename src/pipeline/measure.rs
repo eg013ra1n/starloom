@@ -30,6 +30,7 @@ use astroimage::BayerPattern;
 use astroimage::header::{normalize_keyword, read_header_key_map, FrameFacts, HeaderKeyMap};
 
 use crate::calibration_library::debayer::bayer_for;
+use crate::calibration_library::light_cal::GAIN_CARD;
 use crate::calibration_library::flat_cards::slm_cscl;
 use crate::geometry::header_pixel_scale_arcsec;
 use crate::integration::plane_reader::PlaneReader;
@@ -131,9 +132,8 @@ fn number_as_written(map: &HeaderKeyMap, key: &str) -> Option<f64> {
     map.number(key)
 }
 
-/// A calibrated frame's gain in e- per calibrated unit (Athenaeum's `gain_from_header`, P2-R7): `EGAIN` times
-/// `SLM_CSCL`, when both cards are present and the product is a positive number; otherwise none, and the SNR has no shot
-/// term. An unreadable header is logged and gives none.
+/// A calibrated frame's gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` times `SLM_CSCL` (P2-R7), when the
+/// cards are present and the figure is a positive number; otherwise none, and the SNR has no shot term. An unreadable header is logged and gives none.
 fn header_gain(path: &Path) -> Option<f64> {
     let map = match read_header_key_map(path) {
         Ok(map) => map,
@@ -142,9 +142,10 @@ fn header_gain(path: &Path) -> Option<f64> {
             return None;
         }
     };
-    let gain = number_as_written(&map, "EGAIN").zip(slm_cscl(&map)).map(|(egain, cscl)| egain * cscl);
+    let gain = number_as_written(&map, GAIN_CARD)
+        .or_else(|| number_as_written(&map, "EGAIN").zip(slm_cscl(&map)).map(|(egain, cscl)| egain * cscl));
     if gain.is_none() {
-        tracing::debug!(path = %path.display(), "snr: no EGAIN and SLM_CSCL in the header; the shot term is omitted");
+        tracing::debug!(path = %path.display(), "snr: no gain in the header; the shot term is omitted");
     }
     gain.filter(|g| g.is_finite() && *g > 0.0)
 }
@@ -417,8 +418,8 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 /// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in the order
 /// of P2-R10 (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
-/// `gain` is `--gain`: the e- per calibrated unit every frame is measured with. Without it a frame's gain is `EGAIN`
-/// times `SLM_CSCL` from its header (P2-R7), and a run with frames that have none says so once. `stars_csv` adds a CSV of
+/// `gain` is `--gain`: the e- per calibrated unit every frame is measured with. Without it a frame's gain is
+/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header (P2-R7), and a run with frames that have none says so once. `stars_csv` adds a CSV of
 /// every accepted star per plane.
 ///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
@@ -519,7 +520,7 @@ fn run(
         let missing = measurable.iter().filter(|&&i| members[i].gain.is_none()).count();
         if missing > 0 {
             warn(&format!(
-                "{missing} of {} frames have no gain (EGAIN and SLM_CSCL are not both in their headers), so their SNR has no \
+                "{missing} of {} frames have no gain (neither SLM_GAIN nor EGAIN with SLM_CSCL is in their headers), so their SNR has no \
                  shot term; give --gain to set one",
                 measurable.len()
             ));
@@ -1299,6 +1300,11 @@ mod tests {
         assert_eq!(host, 0.25 * 65535.0);
         let domain = crate::star_measure::Domain::Calibrated { gain_e_per_unit: Some(host), ceiling: None };
         assert_eq!(domain.gain_e_per_working_adu(), Some(0.25));
+        // the file's own `SLM_GAIN` is read before `EGAIN` x `SLM_CSCL`
+        let mut cards = cards;
+        cards.push(Card::new("SLM_GAIN", CardValue::Real(4096.0)).unwrap());
+        crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+        assert_eq!(header_gain(&path), Some(4096.0));
     }
 
     /// The host's gain on the corpus files whose gain the record read from the header (`gain_src` = `header`): the

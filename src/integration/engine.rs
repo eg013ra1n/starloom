@@ -4,13 +4,15 @@
 //! compile-time constant. Parallelism: rayon over the pixels of the current
 //! band via the shared image pool.
 
-use super::banded::{BandPlanes, BandSource};
+use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use super::combine::{self, combine_pixel, IntegrationRecipe};
 use super::io_policy::IoPolicy;
 use super::registered_source::RegisteredSource;
 use super::source::{FrameSource, RejectionBitSink, RejectionBitSource};
 use super::stats::NormalizationPair;
 use super::IntegrationError;
+use crate::calibration_library::light_cal::preload_master_plane;
+use astroimage::scale::near_zero_master_is_counts;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -169,16 +171,19 @@ pub struct EngineProgress<'a> {
 
 /// What is subtracted from each flat frame before it is normalized and combined.
 pub enum FlatPrecal {
-    /// A master bias or dark frame of the flats' size (`data` is `width * height` samples, row-major).
+    /// A master bias or dark frame of the flats' size (`data` is `width * height` samples, row-major). It is brought into
+    /// the flats' unit by its own `scale`.
     MasterFrame {
         /// The master's samples, row-major, `width * height` of them.
         data: Vec<f32>,
         /// Master width, in pixels; must equal the flats' width.
         width: usize,
         /// Master height, in pixels; must equal the flats' height.
-        height: usize
+        height: usize,
+        /// What the master's samples are worth ([`preload_master_plane`](crate::calibration_library::light_cal::preload_master_plane)).
+        scale: SampleScale,
     },
-    /// One constant, in the flats' own unit, subtracted from every pixel.
+    /// One constant, in the unit of the first flat, subtracted from every pixel.
     SyntheticBias(f32),
     /// Nothing is subtracted.
     None,
@@ -530,13 +535,44 @@ fn band_loop<S: FrameSource + ?Sized>(
     })
 }
 
-/// Shared banded-combine core (the unweighted master path). `scale[i]`/`precal`
-/// transform frame i's samples before combining: v' = (v - precal(i, pixel)) * scale[i].
+/// What the samples of the file at `path` are worth; its pixels are read only when its header does not say. Frames of
+/// one master are combined in the unit of the first one by it.
+pub fn frame_scale(path: &Path, scratch_dir: &Path, cancel: &AtomicBool) -> Result<SampleScale, IntegrationError> {
+    let feed = ScaleFeed::open(path)?;
+    let scale = if feed.unit_needs_samples() {
+        preload_master_plane(path, scratch_dir, cancel)?.scale
+    } else {
+        feed.finish()
+    };
+    scale.map_err(|reason| {
+        tracing::error!(path = %path.display(), reason = %reason, "frame scale cannot be told");
+        IntegrationError::Scale { path: path.to_path_buf(), reason }
+    })
+}
+
+/// The factor that brings each frame's samples into the unit of the first frame, and that unit's sample for 1.0. A frame
+/// already in it has a factor of exactly 1.
+fn unit_factors(paths: &[PathBuf], scratch_dir: &Path, cancel: &AtomicBool) -> Result<(Vec<f32>, f64), IntegrationError> {
+    let mut fulls = Vec::with_capacity(paths.len());
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IntegrationError::Cancelled);
+        }
+        fulls.push(frame_scale(path, scratch_dir, cancel)?.full);
+    }
+    let unit = fulls.first().copied().unwrap_or(1.0);
+    Ok((fulls.iter().map(|&full| (unit / full) as f32).collect(), unit))
+}
+
+/// Shared banded-combine core (the unweighted master path). `units[i]`/`precal`/`scales[i]` transform frame i's samples
+/// before combining: v' = (v * units[i] - precal(pixel) * precal_unit) * scales[i].
 #[allow(clippy::too_many_arguments)]
 fn run_banded<S: FrameSource + ?Sized>(
     src: &S,
+    units: &[f32],
     scales: &[f32],
     precal: Option<&FlatPrecal>,
+    precal_unit: f32,
     recipe: IntegrationRecipe,
     pool: &rayon::ThreadPool,
     cancel: &AtomicBool,
@@ -571,12 +607,12 @@ fn run_banded<S: FrameSource + ?Sized>(
                     column.clear();
                     let idx = row_in_band * width + x;
                     for i in 0..n {
-                        let mut v = planes.sample(i, idx);
+                        let mut v = planes.sample(i, idx) * units[i];
                         if let Some(p) = precal {
                             match p {
                                 FlatPrecal::MasterFrame { data, width, .. } => {
                                     let gy = y0 + row_in_band;
-                                    v -= data[gy * *width + x];
+                                    v -= data[gy * *width + x] * precal_unit;
                                 }
                                 FlatPrecal::SyntheticBias(b) => v -= *b,
                                 FlatPrecal::None => {}
@@ -675,7 +711,8 @@ fn integrate_bias_like_inner(
 ) -> Result<IntegrationOutput, IntegrationError> {
     let src = BandSource::open_with_cancel(paths, scratch_dir, io.read_concurrency, cancel)?;
     let scales = vec![1.0f32; src.frame_count()];
-    run_banded(&src, &scales, None, recipe, pool, cancel, &progress, io)
+    let (units, _) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    run_banded(&src, &units, &scales, None, 1.0, recipe, pool, cancel, &progress, io)
 }
 
 /// One frame's local-normalization row evaluator (M2, spec §5.2): given the
@@ -1798,6 +1835,22 @@ fn integrate_flat_inner(
         }
     }
 
+    // Every frame in the unit of the first one, the pre-calibration master too.
+    let (units, unit) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    let precal_unit = match precal {
+        FlatPrecal::MasterFrame { data, scale, .. } => {
+            // A float master near zero that states no scale: the first flat is the frame it is subtracted from.
+            let counts = scale.told == Told::PixelsUnit && {
+                let flat = pool.install(|| preload_master_plane(&paths[0], scratch_dir, cancel))?;
+                let flat_full = flat.scale.as_ref().map_or(unit, |s| s.full);
+                pool.install(|| near_zero_master_is_counts(data, scale.full, &flat.data, flat_full))
+            };
+            let full = if counts { scale.full * 65535.0 } else { scale.full };
+            (unit / full) as f32
+        }
+        FlatPrecal::SyntheticBias(_) | FlatPrecal::None => 1.0,
+    };
+
     // Pass 1: per-frame central-third mean AFTER precal subtraction.
     let (cy0, cy1) = (h / 3, ((2 * h) / 3).max(h / 3 + 1).min(h));
     let (cx0, cx1) = (w / 3, ((2 * w) / 3).max(w / 3 + 1).min(w));
@@ -1871,9 +1924,9 @@ fn integrate_flat_inner(
             for r in 0..rows {
                 let gy = y + r;
                 for x in cx0..cx1 {
-                    let mut v = planes.sample(i, r * w + x) as f64;
+                    let mut v = f64::from(planes.sample(i, r * w + x) * units[i]);
                     match precal {
-                        FlatPrecal::MasterFrame { data, width, .. } => v -= data[gy * *width + x] as f64,
+                        FlatPrecal::MasterFrame { data, width, .. } => v -= f64::from(data[gy * *width + x] * precal_unit),
                         FlatPrecal::SyntheticBias(b) => v -= *b as f64,
                         FlatPrecal::None => {}
                     }
@@ -1927,7 +1980,8 @@ fn integrate_flat_inner(
         (progress.on_combine)(cur, total, pass1_bytes_read + bytes_done, pass1_total_bytes + bytes_total);
     };
     let wrapped_progress = EngineProgress { on_band: &wrapped_on_band, on_combine: &wrapped_on_combine };
-    let mut out = run_banded(&src, &scales, Some(precal), recipe, pool, cancel, &wrapped_progress, io)?;
+    let mut out =
+        run_banded(&src, &units, &scales, Some(precal), precal_unit, recipe, pool, cancel, &wrapped_progress, io)?;
     out.flat_norm = Some(central_third_mean(&out.data, w, h));
     out.read_duration += pass1_read;
     out.bytes_read += pass1_bytes_read;
@@ -1948,6 +2002,10 @@ mod tests {
         rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()
     }
     fn nop() -> impl Fn(usize, usize, u64, u64) { |_, _, _, _| {} }
+    /// The scale of a float plane in 16-bit counts.
+    fn counts_scale() -> SampleScale {
+        SampleScale { full: 65535.0, counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None }
+    }
 
     /// Every engine test cares about the memory budget only; concurrency and
     /// storage class are Task 6's concern, so this fixes them to an arbitrary
@@ -2089,7 +2147,7 @@ mod tests {
             write(dir.path(), "f2.fits", w, h, |_, _| 1500.0),
             write(dir.path(), "f3.fits", w, h, |_, _| 1500.0),
         ];
-        let precal = FlatPrecal::MasterFrame { data: vec![500.0; w * h], width: w, height: h };
+        let precal = FlatPrecal::MasterFrame { data: vec![500.0; w * h], width: w, height: h, scale: counts_scale() };
         let on_band = nop();
         let out = integrate_flat(
             &paths, &precal, IntegrationRecipe::median(Rejection::None),
@@ -2099,6 +2157,79 @@ mod tests {
         ).unwrap();
         assert!(out.data.iter().all(|&v| (v - 1000.0).abs() < 0.01),
             "1500 - 500 precal = 1000 everywhere");
+    }
+
+    /// A plane of 16-bit counts written as an unsigned FITS.
+    fn write_u16(dir: &Path, name: &str, w: usize, h: usize, f: impl Fn(usize, usize) -> u16) -> PathBuf {
+        let mut header: Vec<u8> = [
+            format!("{:<8}= {:>20}", "SIMPLE", "T"),
+            format!("{:<8}= {:>20}", "BITPIX", 16),
+            format!("{:<8}= {:>20}", "NAXIS", 2),
+            format!("{:<8}= {:>20}", "NAXIS1", w),
+            format!("{:<8}= {:>20}", "NAXIS2", h),
+            format!("{:<8}= {:>20}", "BZERO", 32768),
+            "END".to_string(),
+        ]
+        .iter()
+        .flat_map(|c| format!("{c:<80}").into_bytes())
+        .collect();
+        header.resize(2880, b' ');
+        for y in 0..h {
+            for x in 0..w {
+                header.extend(((i32::from(f(x, y)) - 32768) as i16).to_be_bytes());
+            }
+        }
+        header.resize(header.len().div_ceil(2880) * 2880, 0);
+        let p = dir.join(name);
+        std::fs::write(&p, header).unwrap();
+        p
+    }
+
+    /// Athenaeum issue #70: frames of different formats within one master, and the pre-calibration master of a flat, are
+    /// combined in the first frame's unit.
+    #[test]
+    fn frames_of_different_formats_combine_in_the_first_ones_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (24, 24);
+        let level = |x: usize| 3000 + 10 * x as u16;
+        let paths = vec![
+            write_u16(dir.path(), "a.fits", w, h, |x, _| level(x)),
+            write(dir.path(), "b.fits", w, h, |x, _| f32::from(level(x)) / 65535.0),
+            write(dir.path(), "c.fits", w, h, |x, _| f32::from(level(x))),
+        ];
+        let close = |data: &[f32], want: &dyn Fn(usize) -> f32| {
+            data.iter().enumerate().for_each(|(i, &v)| assert!((v - want(i % w)).abs() < 0.01, "pixel {i}: {v}"));
+        };
+        let out = integrate_bias_like(
+            &paths, IntegrationRecipe::average(Rejection::None), &pool(), dir.path(), &AtomicBool::new(false),
+            EngineProgress { on_band: &nop(), on_combine: &nop() }, io(MIN_BUDGET_BYTES),
+        )
+        .unwrap();
+        close(&out.data, &|x| f32::from(level(x)));
+
+        // a unit-range bias under 16-bit flats is subtracted in counts
+        let bias = write(dir.path(), "bias.fits", w, h, |_, _| 500.0 / 65535.0);
+        // and so is a bias-subtracted dark flat near zero in counts, which its values alone read as the unit range
+        let near_zero = write(dir.path(), "zero.fits", w, h, |x, y| ((x + y) % 3) as f32 - 1.0);
+        let flats = vec![
+            write_u16(dir.path(), "f1.fits", w, h, |x, _| level(x)),
+            write_u16(dir.path(), "f2.fits", w, h, |x, _| level(x)),
+        ];
+        for (master, subtracted) in [(&bias, 500.0f32), (&near_zero, 0.0)] {
+            let plane = preload_master_plane(master, dir.path(), &AtomicBool::new(false)).unwrap();
+            let precal = FlatPrecal::MasterFrame {
+                data: plane.data.to_vec(), width: w, height: h, scale: plane.scale.unwrap(),
+            };
+            let out = integrate_flat(
+                &flats, &precal, IntegrationRecipe::median(Rejection::None), &pool(), dir.path(),
+                &AtomicBool::new(false), EngineProgress { on_band: &nop(), on_combine: &nop() }, io(MIN_BUDGET_BYTES),
+            )
+            .unwrap();
+            for (i, &v) in out.data.iter().enumerate() {
+                let want = f32::from(level(i % w)) - subtracted;
+                assert!((v - want).abs() < 1.5, "{subtracted}: pixel {i}: {v} != {want}");
+            }
+        }
     }
 
     #[test]
@@ -2175,7 +2306,7 @@ mod tests {
         ];
         let mut master = vec![0f32; w * h];
         for y in 0..h { for x in 0..w { master[y * w + x] = y as f32; } }
-        let precal = FlatPrecal::MasterFrame { data: master, width: w, height: h };
+        let precal = FlatPrecal::MasterFrame { data: master, width: w, height: h, scale: counts_scale() };
         let on_band = nop();
         let out = integrate_flat_inner(
             &paths, &precal, IntegrationRecipe::median(Rejection::None),

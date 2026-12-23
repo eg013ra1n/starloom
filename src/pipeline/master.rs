@@ -13,8 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use astroimage::header::{read_frame_facts, FrameFacts};
 use chrono::{DateTime, Utc};
 
@@ -22,10 +23,11 @@ use crate::calibration_library::flat_cards::{SLM_FNB, SLM_FNG, SLM_FNR, SLM_FNRM
 use crate::fits_writer::bayer::Bayer;
 use crate::fits_writer::{write_image_f32, Card, CardValue, OutputFormat, XisfBounds};
 use crate::integration::band_budget::{MAX_BUDGET_BYTES, MIN_BUDGET_BYTES};
-use crate::integration::banded::{unit_card, BandPlanes, BandSource, ScaleFeed};
+use crate::integration::banded::unit_card;
 use crate::integration::cfa::{flat_channel_norms, CfaGeometry};
 use crate::integration::combine::IntegrationRecipe;
-use crate::integration::engine::{integrate_bias_like, integrate_flat, EngineProgress, FlatPrecal};
+use crate::calibration_library::light_cal::preload_master_plane;
+use crate::integration::engine::{frame_scale, integrate_bias_like, integrate_flat, EngineProgress, FlatPrecal};
 use crate::integration::io_policy::IoPolicy;
 use crate::integration::recipe::resolve_recipe;
 use crate::pipeline::cards::{common_cards, SLM_N, SLM_REC, SLM_TMAX, SLM_TMIN};
@@ -413,16 +415,14 @@ fn measure_channel_norms(c: &Consolidated, data: &[f32], width: usize, height: u
     }
 }
 
-/// Reads the whole plane of a pre-calibration master into RAM, through the same reader the integration engine uses.
-fn load_precal_master(path: &Path, scratch: &Path) -> Result<FlatPrecal> {
-    let src = BandSource::open(&[path.to_path_buf()], scratch, 1)
+/// Reads the whole plane of a pre-calibration master into RAM, with what its samples are worth, through the same reader
+/// the integration engine uses.
+fn load_precal_master(path: &Path, scratch: &Path, cancel: &AtomicBool) -> Result<FlatPrecal> {
+    let plane = preload_master_plane(path, scratch, cancel)
         .map_err(|e| anyhow::anyhow!("pre-calibration master {} is unreadable: {e}", path.display()))?;
-    let (width, height) = (src.width(), src.height());
-    let mut planes = BandPlanes::new(&src);
-    src.read_band(0, height, &mut planes, 1).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let mut data = vec![0f32; width * height];
-    planes.decode_frame_into(0, &mut data);
-    Ok(FlatPrecal::MasterFrame { data, width, height })
+    let scale = plane.scale.map_err(|why| anyhow::anyhow!("{}: {why}", path.display()))?;
+    let data = std::sync::Arc::unwrap_or_clone(plane.data);
+    Ok(FlatPrecal::MasterFrame { data, width: plane.width, height: plane.height, scale })
 }
 
 /// Checks the frames of a master from their headers: at least [`MIN_MASTER_FRAMES`], one plane each and one size.
@@ -523,7 +523,7 @@ pub fn build_master(
     let integrated = ctx.pool.install(|| -> Result<_> {
         if kind == MasterKind::Flat {
             let precal = match precal {
-                Some(FlatPrecalSource::Master(p)) => load_precal_master(p, &scratch)?,
+                Some(FlatPrecalSource::Master(p)) => load_precal_master(p, &scratch, ctx.cancel)?,
                 Some(FlatPrecalSource::SyntheticBias(b)) => FlatPrecal::SyntheticBias(*b),
                 None => FlatPrecal::None,
             };
@@ -534,6 +534,8 @@ pub fn build_master(
         .map_err(|e| anyhow::anyhow!("integrating the {} frames failed: {e}", kind.name()))
     })?;
     ctx.check_cancelled()?;
+    // The frames are combined in the first one's unit: the master states what stored number stands for 1.0 there.
+    let full = ctx.pool.install(|| frame_scale(&frames[0], &scratch, ctx.cancel))?.full;
 
     // Undefined (non-finite) samples are dropped from the stack, never a failure; the person hears about the loss.
     let mut warnings = Vec::new();
@@ -559,10 +561,6 @@ pub fn build_master(
         None
     };
     let imagetyp = if kind == MasterKind::Dark && consolidated.dark_flat { "Master Dark Flat" } else { kind.imagetyp() };
-    // The master's numbers are its frames' own: it states what stored number stands for 1.0.
-    let mut feed = ScaleFeed::open(&frames[0])?;
-    feed.push(0, &integrated.data);
-    let full = feed.finish().map(|scale| scale.full).map_err(|why| anyhow!("{}: {why}", frames[0].display()))?;
     let mut cards = master_cards(
         imagetyp,
         &consolidated,

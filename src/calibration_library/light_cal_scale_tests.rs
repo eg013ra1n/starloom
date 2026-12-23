@@ -155,12 +155,29 @@ fn a_dark_near_zero_is_never_applied_65535_times_too_strong() {
     let data: Vec<f32> = noise.iter().map(|&v| v as f32).collect();
     write_image_f32(&dark, W, H, 1, &data, &[card], OutputFormat::Fits, XisfBounds::Unit).unwrap();
     assert!(max_error(&run(dir.path(), &light, &dark).unwrap().0) < 1.0);
-    // a spread that fits both readings (0.015 of the unit range, or 0.015 counts) is refused
-    let either: Vec<f64> = (0..W * H).map(|i| ((i % 3) as f64 - 1.0) * 0.015 * 65535.0).collect();
-    let dark = write_frame(dir.path(), "either", Format::FloatUnit, &either, &[]);
-    let err = run(dir.path(), &light, &dark).err().expect("refused");
-    assert!(matches!(err, IntegrationError::Scale { .. }), "{err}");
-    assert!(err.to_string().contains("either.fits") && err.to_string().contains("near zero"), "{err}");
+    // a scatter the old two thresholds refused is under the light's own here: the unit range, as written
+    let wide: Vec<f64> = (0..W * H).map(|i| ((i % 3) as f64 - 1.0) * 0.015 * 65535.0).collect();
+    let bright: Vec<f64> = (0..W * H).map(|i| 4000.0 + 1000.0 * (i % 40) as f64).collect();
+    let light = write_frame(dir.path(), "bright", Format::I16, &bright, &[]);
+    let dark = write_frame(dir.path(), "wide", Format::FloatUnit, &wide, &[]);
+    let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+    for (i, &v) in frame.data.iter().enumerate() {
+        assert!((f64::from(v) * 65535.0 - (bright[i] - wide[i])).abs() < 1.0, "pixel {i}: {v}");
+    }
+}
+
+/// An 8-bit light beside a float dark in counts that states no scale is calibrated, not refused.
+#[test]
+fn an_8_bit_light_takes_an_uncarded_float_dark_in_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let light = write_frame(dir.path(), "light", Format::U8, &light_counts(), &[]);
+    let d = vec![200.0; W * H];
+    let dark = write_frame(dir.path(), "dark", Format::FloatCounts, &d, &[]);
+    let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+    for (i, &v) in frame.data.iter().enumerate() {
+        let want = (light_counts()[i] - d[i]) / 65535.0;
+        assert!((f64::from(v) - want).abs() < 1e-6, "pixel {i}: {v} != {want}");
+    }
 }
 
 #[test]
@@ -174,33 +191,42 @@ fn a_frame_with_no_scale_is_refused_by_name() {
     assert!(err.to_string().contains("empty.fits") && err.to_string().contains("no finite pixel"), "{err}");
 }
 
-/// A shifted 12-bit light: `EGAIN` is brought to the file's ADU; a 14-bit unshifted clip is stated as the ceiling.
+/// A shifted light keeps the camera's `EGAIN` and states its own gain beside it; a 14-bit unshifted clip is stated as
+/// the ceiling.
 #[test]
-fn the_outcome_states_the_gain_shift_and_the_ceiling_of_the_light() {
+fn the_outcome_states_the_gain_and_the_ceiling_of_the_light() {
     let dir = tempfile::tempdir().unwrap();
     let d: Vec<f64> = vec![160.0; W * H];
     let dark = write_frame(dir.path(), "dark", Format::I16, &d, &[]);
     let cards = |outcome: &LightCalOutcome| {
         let mut cards = vec![Card::new("EGAIN", CardValue::Real(4.0)).unwrap()];
         outcome.apply_to_cards(&mut cards).unwrap();
+        assert_eq!(cards[0].value, Some(CardValue::Real(4.0)), "EGAIN is the camera's");
         cards
     };
 
-    let shifted: Vec<f64> = (0..W * H).map(|i| 16.0 * (300 + i % 50) as f64).collect();
+    // 14 bits shifted into 16: e- per file ADU is EGAIN / 4, and 65535 of them make 1.0
+    let shifted: Vec<f64> = (0..W * H).map(|i| 4.0 * (300 + i % 51) as f64).collect();
     let light = write_frame(dir.path(), "shifted", Format::I16, &shifted, &[]);
     let (_, outcome) = run(dir.path(), &light, &dark).unwrap();
-    assert_eq!((outcome.gain_shift, outcome.ceiling), (4, None));
-    assert_eq!(cards(&outcome)[0].value, Some(CardValue::Real(0.25)));
+    assert_eq!((outcome.gain_factor, outcome.ceiling), (Some(65535.0 / 4.0), None));
+    let written = cards(&outcome);
+    assert_eq!((written[1].keyword.as_str(), written[1].value.clone()), (GAIN_CARD, Some(CardValue::Real(65535.0))));
 
     let mut clipped: Vec<f64> = (0..W * H).map(|i| (3000 + i) as f64).collect();
     clipped[..8].fill(16383.0);
     let light = write_frame(dir.path(), "clipped", Format::I16, &clipped, &[]);
     let (_, outcome) = run(dir.path(), &light, &dark).unwrap();
-    assert_eq!(outcome.gain_shift, 0);
+    assert_eq!(outcome.gain_factor, Some(65535.0));
     assert_eq!(outcome.ceiling, Some((16383.0 - 160.0) / 65535.0));
-    let written = cards(&outcome);
-    assert_eq!(written[0].value, Some(CardValue::Real(4.0)));
-    assert_eq!(written[1].keyword, CEILING_CARD);
+    assert_eq!(cards(&outcome)[2].keyword, CEILING_CARD);
+
+    // a flat applied as stored leaves no unit to state a gain in
+    let flat = write_frame(dir.path(), "flat", Format::FloatUnit, &vec![65535.0; W * H], &[]);
+    let mut as_stored = inputs(dir.path(), &light, &dark);
+    (as_stored.flat_path, as_stored.flat_norm) = (Some(flat), false);
+    let (_, outcome) = calibrate_light_compute(&as_stored, &AtomicBool::new(false)).unwrap();
+    assert_eq!(cards(&outcome).len(), 1);
 }
 
 /// The record fed from a ZIP entry's header bytes and its samples is the one the file gives.

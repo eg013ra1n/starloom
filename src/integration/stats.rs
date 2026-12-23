@@ -144,6 +144,11 @@ pub fn output_pair(
         );
         return NormalizationPair::IDENTITY;
     }
+    // A calibrated frame's sky can be at or below zero: there is no ratio to scale it by.
+    if needs_location && !(frame.location > 0.0 && frame.location.is_finite()) {
+        tracing::warn!(location = frame.location, "frame statistics unusable; identity normalization");
+        return NormalizationPair::IDENTITY;
+    }
     let (m0, s0, mi, si) = (
         reference.location,
         reference.scale,
@@ -209,6 +214,19 @@ pub fn rejection_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A calibrated frame's sky can be at or below zero: a multiplicative mode leaves it as it is, never flips it.
+    #[test]
+    fn a_frame_with_no_positive_location_is_not_scaled_by_its_ratio() {
+        let reference = LocationScale { location: 0.10, scale: 0.02 };
+        for location in [-0.01, 0.0, f32::NAN] {
+            let frame = LocationScale { location, scale: 0.02 };
+            for mode in [OutputNormalization::Multiplicative, OutputNormalization::MultiplicativeWithScaling] {
+                assert_eq!(output_pair(reference, frame, mode), NormalizationPair::IDENTITY, "{location} {mode:?}");
+            }
+            assert!(output_pair(reference, frame, OutputNormalization::Additive).scale == 1.0);
+        }
+    }
 
     #[test]
     fn normalization_pairs_by_hand() {

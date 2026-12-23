@@ -42,6 +42,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use astroimage::scale::{file_gain, near_zero_master_is_counts};
+
 use crate::fits_writer::{Card, CardValue};
 use crate::integration::band_budget::MIN_BUDGET_BYTES;
 use crate::integration::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
@@ -82,19 +84,16 @@ impl FlatCardReader for NoFlatCards {
 /// name of starloom's own, so that no other program's saturation card, in a unit of its own, is read as this.
 pub const CEILING_CARD: &str = "SLM_CEIL";
 
+/// The header card of a calibrated light that states its gain: electrons per 1.0 of this file's own values, written by
+/// [`LightCalOutcome::apply_to_cards`] and read by the measurement before `EGAIN`, which stays the camera's own figure.
+pub const GAIN_CARD: &str = "SLM_GAIN";
+
 /// The largest raw sample a ceiling is stated for: half of the 16-bit scale, the largest clip a camera of 15 bits or
 /// fewer written unscaled can have. A frame clipped higher fills the scale and is judged as it always was.
 const CEILING_MAX_RAW: f64 = 32767.0;
 
-/// About so many pixels of a dark or bias are sampled for its level and spread (every pixel of a small frame).
+/// About so many pixels of a dark or bias are sampled for its level (every pixel of a small frame).
 const LEVEL_SAMPLES: usize = 65536;
-
-/// A float master that states no scale and reads as the unit range: the spread (95th percentile of the distance from
-/// the median, as unit values) under which it can only be the unit range, and over which it can only be 16-bit counts
-/// near zero. A master in counts scatters by 0.05 counts or more; a unit-range one by far less than 0.005 (330 counts).
-const UNIT_SPREAD_MAX: f64 = 0.005;
-/// See [`UNIT_SPREAD_MAX`].
-const COUNTS_SPREAD_MIN: f64 = 0.02;
 
 /// Every `stride`-th sample of a plane, the stride odd so that a mosaic's four colors are all read.
 fn sampled(data: &[f32]) -> Vec<f32> {
@@ -111,35 +110,15 @@ fn median_of(v: &mut [f32]) -> f64 {
     f64::from(*v.select_nth_unstable_by(mid, f32::total_cmp).1)
 }
 
-/// The sample of a dark or bias that stands for 1.0. A float plane near zero (its bias taken off) that states no scale
-/// reads the same in counts and in the unit range to the pixel rule, and read wrong it would be applied 65535 times too
-/// strong: its spread decides, and a spread that fits both is refused.
-fn subtrahend_full(path: &Path, scale: SampleScale, data: &[f32], light_counts: f64) -> Result<f64, IntegrationError> {
-    let refuse = |reason: &str| {
-        tracing::error!(path = %path.display(), reason, "master scale cannot be told");
-        Err(IntegrationError::Scale { path: path.to_path_buf(), reason: reason.into() })
-    };
-    // an 8-bit light and a float master that says nothing and stays within 8 bits: 8- or 16-bit counts
-    if light_counts == 255.0 && scale.told == Told::PixelsCounts && data.iter().all(|&v| v <= 255.0) {
-        return refuse("it states no scale, and its values fit both 8-bit and 16-bit counts");
-    }
-    if scale.told != Told::PixelsUnit {
-        return Ok(scale.full);
-    }
-    let mut v = sampled(data);
-    let median = median_of(&mut v) as f32;
-    v.iter_mut().for_each(|x| *x = (*x - median).abs());
-    let spread = match v.len() {
-        0 => 0.0,
-        n => f64::from(*v.select_nth_unstable_by((n - 1) * 95 / 100, f32::total_cmp).1) / scale.full,
-    };
-    if spread < UNIT_SPREAD_MAX {
-        Ok(scale.full)
-    } else if spread > COUNTS_SPREAD_MIN {
-        tracing::info!(path = %path.display(), spread, "float master near zero read as 16-bit counts");
-        Ok(scale.full * 65535.0)
+/// The sample of a dark or bias that stands for 1.0, `light` being the plane it is subtracted from and `light_full` the
+/// sample that stands for 1.0 there. A float master that states no scale and reads by its pixels as the unit range can
+/// be counts near zero (its bias taken off): `astroimage::scale::near_zero_master_is_counts` decides.
+fn subtrahend_full(path: &Path, scale: SampleScale, data: &[f32], light: &[f32], light_full: f64) -> f64 {
+    if scale.told == Told::PixelsUnit && near_zero_master_is_counts(data, scale.full, light, light_full) {
+        tracing::info!(path = %path.display(), "float master near zero read as 16-bit counts");
+        scale.full * 65535.0
     } else {
-        refuse("it is a float near zero that states no scale, and it could be either 16-bit counts or the 0-1 range")
+        scale.full
     }
 }
 
@@ -301,8 +280,10 @@ pub struct LightCalOutcome {
     /// The full scale of the light's counts, the divisor that brought the output to about 0 to 1 (the module doc). The
     /// caller's header builder records it, so the written card and the applied value are the same number.
     pub scale_divisor: f64,
-    /// The bits the raw light's values sit above the camera's (`astroimage::scale::file_gain`).
-    pub gain_shift: u8,
+    /// What the raw light's `EGAIN` (e- per sensor ADU) is multiplied by to give e- per 1.0 of the output: the divisor,
+    /// over `2^shift` for a camera written shifted into 16 bits (`astroimage::scale::file_gain`). `None` for a flat
+    /// applied without normalization (the output's unit is not the light's).
+    pub gain_factor: Option<f64>,
     /// The camera's ceiling in the output's unit (Athenaeum issue #47), when the raw light shows it
     /// (`astroimage::scale`'s pile-up at its maximum) at or under half the 16-bit scale (a camera of 15 bits or fewer
     /// written unscaled): less the dark's typical level, over the divisor, plus the pedestal; the flat is not part of it.
@@ -312,23 +293,18 @@ pub struct LightCalOutcome {
 }
 
 impl LightCalOutcome {
-    /// States the calibrated file's scale in its header `cards`, which hold the raw light's own cards: `EGAIN` becomes
-    /// e- per count of this file's kind (the header counts the sensor's ADU, a shifted camera's file holds `2^shift` of
-    /// them), so that `EGAIN` x the scale divisor is e- per calibrated unit, and [`CEILING_CARD`] is added. Call it
-    /// once, on cards copied from the raw light.
+    /// States the calibrated file's scale in its header `cards`, which hold the raw light's own cards: [`GAIN_CARD`] is
+    /// added when the light states a gain (`EGAIN`, which is left as the camera wrote it), and [`CEILING_CARD`] when it
+    /// shows a ceiling. Call it once, on cards copied from the raw light.
     pub fn apply_to_cards(&self, cards: &mut Vec<Card>) -> Result<(), crate::fits_writer::FitsWriteError> {
-        if self.gain_shift > 1 {
-            for card in cards.iter_mut().filter(|c| c.keyword == "EGAIN") {
-                let egain = match &card.value {
-                    Some(CardValue::Real(v)) => Some(*v),
-                    Some(CardValue::Integer(v)) => Some(*v as f64),
-                    Some(CardValue::Str(v)) => v.trim().parse().ok(),
-                    _ => None,
-                };
-                if let Some(egain) = egain {
-                    card.value = Some(CardValue::Real(astroimage::scale::file_gain(egain, self.gain_shift)));
-                }
-            }
+        let egain = cards.iter().find(|c| c.keyword == "EGAIN").and_then(|card| match &card.value {
+            Some(CardValue::Real(v)) => Some(*v),
+            Some(CardValue::Integer(v)) => Some(*v as f64),
+            Some(CardValue::Str(v)) => v.trim().parse().ok(),
+            _ => None,
+        });
+        if let Some(gain) = egain.zip(self.gain_factor).map(|(e, k)| e * k).filter(|g| g.is_finite() && *g > 0.0) {
+            cards.push(Card::new(GAIN_CARD, CardValue::Real(gain))?.with_comment("e- per 1.0 of this file"));
         }
         if let Some(ceiling) = self.ceiling {
             cards.push(Card::new(CEILING_CARD, CardValue::Real(ceiling))?.with_comment("camera ceiling, file units"));
@@ -628,7 +604,7 @@ fn calibrate_light_compute_inner(
     let sub_factor = match (subtrahend, sub) {
         (Some(path), Some(plane)) => {
             let scale = plane.scale.clone().map_err(|why| unknown(path, why))?;
-            to_counts(subtrahend_full(path, scale, &plane.data, counts)?)
+            to_counts(subtrahend_full(path, scale, &plane.data, &out, light.full))
         }
         _ => 1.0,
     };
@@ -714,10 +690,12 @@ fn calibrate_light_compute_inner(
         y += rows;
     }
 
+    // A flat applied as stored leaves the output in a unit of the flat's, not the light's: no gain and no ceiling.
+    let own_unit = !has_flat || inputs.flat_norm;
     // The camera's ceiling (Athenaeum issue #47), for a light in 16-bit counts whose clip leaves room above it.
     let ceiling = light
         .ceiling
-        .filter(|&c| counts == 65535.0 && c * light_factor <= CEILING_MAX_RAW && !(has_flat && !inputs.flat_norm))
+        .filter(|&c| counts == 65535.0 && c * light_factor <= CEILING_MAX_RAW && own_unit)
         .and_then(|c| {
             let dark = sub.map_or(0.0, |s| median_of(&mut sampled(&s.data)) * sub_factor);
             (c * light_factor > dark).then(|| (c * light_factor - dark) / counts + pedestal_offset)
@@ -754,7 +732,7 @@ fn calibrate_light_compute_inner(
             non_positive_pixels,
             pixels: if subtracted { (w * h) as u64 } else { 0 },
             scale_divisor: counts,
-            gain_shift: light.shift,
+            gain_factor: own_unit.then(|| file_gain(1.0, light.shift) * counts),
             ceiling,
         },
     ))
