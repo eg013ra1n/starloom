@@ -1297,7 +1297,7 @@ mod tests {
         crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
         let host = header_gain(&path).expect("EGAIN and SLM_CSCL are in the header");
         assert_eq!(host, 0.25 * 65535.0);
-        let domain = crate::star_measure::Domain::Calibrated { gain_e_per_unit: Some(host) };
+        let domain = crate::star_measure::Domain::Calibrated { gain_e_per_unit: Some(host), ceiling: None };
         assert_eq!(domain.gain_e_per_working_adu(), Some(0.25));
     }
 
@@ -1335,7 +1335,9 @@ mod tests {
             let reader = crate::integration::plane_reader::PlaneReader::open(path).unwrap();
             let (domain, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
             let host = domain.gain_e_per_working_adu();
-            let want: f64 = cells[gain].parse().unwrap();
+            // the record holds the header's `EGAIN`; a camera written shifted into 16 bits is read in the file's ADU
+            let shift = astroimage::scale::of_path(path).unwrap().scale.shift;
+            let want = astroimage::scale::file_gain(cells[gain].parse().unwrap(), shift);
             let got = host.unwrap_or_else(|| panic!("{}: the host states no gain", cells[label]));
             assert!((got - want).abs() < 5e-5, "{}: host {got}, record {want}", cells[label]);
             checked += 1;

@@ -23,21 +23,20 @@
 //! decodes a pixel runs on the context's pool (SL-9).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use astroimage::header::{header_key_map, header_text, FrameFacts, HeaderFormat};
+use astroimage::header::{header_key_map, header_text, FrameFacts};
 use rayon::prelude::*;
 
 use crate::calibration_library::cosmetic::{apply_hot_pixel_correction, hot_pixel_map_from_dark, HotPixelMapOutcome};
 use crate::calibration_library::debayer::{compute_calstat, debayer_plane, drop_mosaic_cards};
-use crate::calibration_library::flat_cards::{has_compressed_name, SlmFlatCards, SLM_CSCL};
+use crate::calibration_library::flat_cards::{SlmFlatCards, SLM_CSCL};
 use crate::calibration_library::light_cal::{
     calibrate_light_compute_resolved, calibrate_light_compute_with_cards, preload_master_plane,
-    resolve_flat_norm_divisor_with, scale_divisor_for_bitpix, BiasFallback, FlatNormDivisor, LightCalInputs,
+    resolve_flat_norm_divisor_with, BiasFallback, FlatNormDivisor, LightCalInputs,
     PreloadedMasters,
 };
 use crate::calibration_library::options::CalibratedLightOptions;
@@ -46,7 +45,6 @@ use crate::calibration_library::COPY_THROUGH_KEYWORDS;
 use crate::fits_writer::{
     write_fits_f32_with, write_image_f32_with, Card, CardValue, Durability, OutputFormat, XisfBounds,
 };
-use crate::integration::banded::probe_bitpix;
 use crate::integration::cfa::CfaGeometry;
 use crate::pipeline::cards::{
     common_cards, version_card, SLM_CBIA, SLM_CCFA, SLM_CDBM, SLM_CDRK, SLM_CFLT, SLM_CFNB, SLM_CFNG, SLM_CFNM, SLM_CFNR,
@@ -407,39 +405,6 @@ pub(crate) fn file_name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Whether the logical header of a light says what its depth is, not the physical one the direct reader probes: a
-/// compressed light (`.fz`, gzip by name or by its first bytes) or one whose image sits in an extension behind an empty
-/// primary (`NAXIS = 0`).
-fn depth_is_logical(path: &Path) -> bool {
-    if has_compressed_name(path) {
-        return true;
-    }
-    let mut block = [0u8; 2880];
-    let read = std::fs::File::open(path).and_then(|mut f| f.read(&mut block)).unwrap_or(0);
-    if read >= 2 && block[0] == 0x1f && block[1] == 0x8b {
-        return true;
-    }
-    block[..read].chunks(80).take_while(|card| !card.starts_with(b"END")).any(|card| {
-        card.starts_with(b"NAXIS   =")
-            && std::str::from_utf8(&card[9..]).ok().and_then(|v| v.split('/').next()).and_then(|v| v.trim().parse::<i64>().ok()) == Some(0)
-    })
-}
-
-/// The divisor a light's pixels are scaled by (`SLM_CSCL`). Athenaeum's rule (`light_bitpix`, then
-/// `scale_divisor_for_bitpix`): the depth `probe_bitpix` reads off a plain 2-D primary HDU, and the historic 65535 for
-/// everything it cannot read (a 3-D one-plane file, a header over 64 blocks, an XISF) whatever the real depth. A
-/// compressed or extension-HDU light is not a file Athenaeum catalogues and the direct reader cannot probe it; it
-/// takes the depth `probe_bitpix` would give the same image stored plain, its logical `BITPIX` (P2-R22).
-fn scale_divisor_of(light: &Path, facts: &FrameFacts) -> f64 {
-    let bitpix = probe_bitpix(light).or_else(|| {
-        (facts.format == HeaderFormat::Fits && depth_is_logical(light))
-            .then_some(facts.bitpix)
-            .flatten()
-            .and_then(|b| i32::try_from(b).ok())
-    });
-    scale_divisor_for_bitpix(bitpix)
-}
-
 /// What the header of one calibrated light says about how it was made.
 struct LightCardInputs<'a> {
     light: &'a Path,
@@ -632,7 +597,6 @@ fn calibrate_one(
     hot_maps: &HashMap<FrameKey, Arc<HotPixelMapOutcome>>,
 ) -> Result<Done> {
     let name = |e: &dyn std::fmt::Display| anyhow!("{}: {e}", job.light.display());
-    let scale_divisor = scale_divisor_of(job.light, job.facts);
 
     let dark_applied = masters.dark.is_some();
     let bias_applied = !dark_applied && masters.bias.is_some();
@@ -648,7 +612,6 @@ fn calibrate_one(
         flat_norm_mode: opts.flat_norm_mode,
         cfa_geometry: job.cfa,
         params: opts.params,
-        scale_divisor,
         output_path: PathBuf::new(),
         cards: Vec::new(),
         scratch_dir: scratch.to_path_buf(),
@@ -671,7 +634,7 @@ fn calibrate_one(
     ctx.check_cancelled()?;
 
     // The header up to the debayer: the same cards head the mosaic and the debayered frame.
-    let base = light_cards(&LightCardInputs {
+    let mut base = light_cards(&LightCardInputs {
         light: job.light,
         facts: job.facts,
         cfg_hash,
@@ -679,13 +642,14 @@ fn calibrate_one(
         dark: if dark_applied { masters.dark.as_deref() } else { None },
         flat: masters.flat.as_deref(),
         bias: if bias_applied { masters.bias.as_deref() } else { None },
-        scale_divisor,
+        scale_divisor: outcome.scale_divisor,
         flat_norm_divisor: outcome.flat_norm_divisor,
         flat_channel_divisors: outcome.flat_channel_divisors,
         pedestal_dn: opts.params.pedestal_dn,
         trim_fraction: (masters.flat.is_some() && opts.flat_norm && opts.flat_norm_mode == FlatNormMode::TrimmedMeanWhole)
             .then_some(opts.params.trim_fraction),
     })?;
+    outcome.apply_to_cards(&mut base)?;
     let hot_card = match hot_pixels_replaced {
         Some(n) => Some(Card::new(SLM_CHPX, CardValue::Integer(n as i64))?.with_comment("hot pixels replaced")),
         None => None,

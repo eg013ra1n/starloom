@@ -26,6 +26,13 @@ pub enum IntegrationError {
     BadInput(String),
     /// A frame file could not be decoded; carries the reason.
     Decode(String),
+    /// A frame's scale (what its stored numbers are worth) cannot be told, so nothing was calibrated with it.
+    Scale {
+        /// The frame.
+        path: std::path::PathBuf,
+        /// Why, in plain words.
+        reason: String,
+    },
     /// The caller raised its cancel flag; no output was produced.
     Cancelled,
 }
@@ -36,6 +43,7 @@ impl std::fmt::Display for IntegrationError {
             Self::Io(e) => write!(f, "io: {e}"),
             Self::BadInput(m) => write!(f, "bad input: {m}"),
             Self::Decode(m) => write!(f, "decode: {m}"),
+            Self::Scale { path, reason } => write!(f, "cannot tell the scale of {}: {reason}", path.display()),
             Self::Cancelled => write!(f, "cancelled"),
         }
     }

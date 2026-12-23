@@ -95,7 +95,7 @@ pub struct LightCalParams {
     #[serde(default = "default_trim_fraction")]
     pub trim_fraction: f64,
     /// DN added to the output AFTER the scale divide (`out += pedestal_dn /
-    /// OUTPUT_SCALE_DIVISOR`, default 0 = off), for consumers that clip
+    /// ` the light's counts, `LightCalOutcome::scale_divisor`; default 0 = off), for consumers that clip
     /// negatives. The caller always stamps the DN value on the output; the calibration status
     /// is unchanged — a pedestal is not a calibration step.
     #[serde(default)]

@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use astroimage::header::{read_frame_facts, FrameFacts};
 use chrono::{DateTime, Utc};
 
@@ -22,7 +22,7 @@ use crate::calibration_library::flat_cards::{SLM_FNB, SLM_FNG, SLM_FNR, SLM_FNRM
 use crate::fits_writer::bayer::Bayer;
 use crate::fits_writer::{write_image_f32, Card, CardValue, OutputFormat, XisfBounds};
 use crate::integration::band_budget::{MAX_BUDGET_BYTES, MIN_BUDGET_BYTES};
-use crate::integration::banded::{BandPlanes, BandSource};
+use crate::integration::banded::{unit_card, BandPlanes, BandSource, ScaleFeed};
 use crate::integration::cfa::{flat_channel_norms, CfaGeometry};
 use crate::integration::combine::IntegrationRecipe;
 use crate::integration::engine::{integrate_bias_like, integrate_flat, EngineProgress, FlatPrecal};
@@ -559,7 +559,11 @@ pub fn build_master(
         None
     };
     let imagetyp = if kind == MasterKind::Dark && consolidated.dark_flat { "Master Dark Flat" } else { kind.imagetyp() };
-    let cards = master_cards(
+    // The master's numbers are its frames' own: it states what stored number stands for 1.0.
+    let mut feed = ScaleFeed::open(&frames[0])?;
+    feed.push(0, &integrated.data);
+    let full = feed.finish().map(|scale| scale.full).map_err(|why| anyhow!("{}: {why}", frames[0].display()))?;
+    let mut cards = master_cards(
         imagetyp,
         &consolidated,
         frames.len(),
@@ -568,10 +572,12 @@ pub fn build_master(
         integrated.flat_norm,
         channel_norms,
     )?;
+    cards.push(unit_card(full)?);
+    let bounds = if full == 1.0 { XisfBounds::Unit } else { XisfBounds::Adu16 };
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    write_image_f32(out, integrated.width, integrated.height, 1, &integrated.data, &cards, format, XisfBounds::Adu16)
+    write_image_f32(out, integrated.width, integrated.height, 1, &integrated.data, &cards, format, bounds)
         .with_context(|| format!("cannot write {}", out.display()))?;
     for w in &warnings {
         warn_user(ctx, w);

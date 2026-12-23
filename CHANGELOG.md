@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Every frame enters by its own scale** (Athenaeum issue #70; needs rustafits' `scale` module and `MEASURE_VERSION` 14).
+`MEASURE_STAGE_VERSION` 9 (8 was never released) and `LIGHT_CAL_VERSION` 2, which now enters the calibration stage hash,
+so calibrated files are made again once. Lights and masters in 16-bit counts give the same pixel bytes as before. Lights
+in float give 0-1 output (counts were written through unscaled before); a dark or bias in another unit is converted; a
+master whose unit cannot be told is refused (`IntegrationError::Scale`). Calibrated lights of a camera written shifted
+into 16 bits state `EGAIN` per ADU of the file, and a light clipped under half scale states its ceiling (`SLM_CEIL`),
+which Measure reads. Masters state the stored number that stands for 1.0 (`SLM_FULL`). API: `LightCalInputs` loses
+`scale_divisor`, `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone, `LightCalOutcome` gains
+`scale_divisor`, `gain_shift`, `ceiling` and `apply_to_cards`, `PreloadedPlane` gains `scale`, and `integration::banded`
+gains `ScaleFeed`, `SampleScale`, `Told`, `unit_card`.
+
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured
 again once (OSC sets from Calibrate on, mono sets from Measure on). It needs the rustafits star measurement of

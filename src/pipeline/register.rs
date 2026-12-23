@@ -226,7 +226,7 @@ fn is_structural(key: &str) -> bool {
     matches!(
         key,
         "SIMPLE" | "BITPIX" | "EXTEND" | "BZERO" | "BSCALE" | "BLANK" | "PCOUNT" | "GCOUNT" | "XTENSION" | "END" | "COMMENT" | "HISTORY"
-            | "CONTINUE" | "DATAMIN" | "DATAMAX" | "ZIMAGE"
+            | "CONTINUE" | "DATAMIN" | "DATAMAX" | "ZIMAGE" | crate::calibration_library::light_cal::CEILING_CARD
     ) || key.starts_with("NAXIS")
 }
 

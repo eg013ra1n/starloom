@@ -8,6 +8,8 @@
 //! the same way. Callers never hold more than N × one band in RAM.
 
 use super::IntegrationError;
+use astroimage::scale::{Accumulator, Encoding, Facts, Rule, Scale};
+use astroimage::BayerPattern;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,186 @@ use std::os::unix::fs::FileExt;
 use std::os::windows::fs::FileExt;
 
 const BLOCK: u64 = 2880;
+
+/// The header card of a float file that states the stored number standing for 1.0 (65535 for a plane in 16-bit
+/// counts, 1 for a plane in the unit range). Masters built by starloom carry it, so their scale is never judged from
+/// their pixels.
+pub const UNIT_CARD: &str = "SLM_FULL";
+
+/// The [`UNIT_CARD`] of a plane whose stored number `full` stands for 1.0.
+pub fn unit_card(full: f64) -> Result<crate::fits_writer::Card, crate::fits_writer::FitsWriteError> {
+    Ok(crate::fits_writer::Card::new(UNIT_CARD, crate::fits_writer::CardValue::Real(full))?
+        .with_comment("stored value that stands for 1.0"))
+}
+
+/// How a frame's scale was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// By the file itself: its integer container, its XISF `bounds` or its [`UNIT_CARD`].
+    Stated,
+    /// A float plane that states nothing, read by its pixels as 16-bit counts.
+    PixelsCounts,
+    /// A float plane that states nothing, read by its pixels as the unit range. A plane near zero in counts looks the
+    /// same to this rule; a caller that subtracts one checks its spread.
+    PixelsUnit,
+}
+
+/// What the samples a [`BandSource`] hands out for one frame are worth (Athenaeum issue #70): the file's scale record
+/// (`astroimage::scale`) restated in the reader's own sample values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleScale {
+    /// The sample that stands for 1.0: `value01 = sample / full`.
+    pub full: f64,
+    /// The same 1.0 in the counts of the frame's own kind: 255, 65535 or 4294967295 for an integer file, 65535 for a
+    /// float one. A light calibrated from this frame is divided by it.
+    pub counts: f64,
+    /// How `full` was told.
+    pub told: Told,
+    /// The bits a 16-bit frame's values sit above the camera's (`astroimage::scale::file_gain`).
+    pub shift: u8,
+    /// The sample at which the frame clips, when it shows it.
+    pub ceiling: Option<f64>,
+}
+
+/// Builds one frame's [`SampleScale`] from the samples as they are read, so no file is read a second time for it.
+///
+/// Make one with [`ScaleFeed::open`] (any file) or [`ScaleFeed::fits`] (header facts alone, as for a ZIP entry), feed
+/// it every band with [`ScaleFeed::push`] (when [`ScaleFeed::needs_samples`]) and take [`ScaleFeed::finish`].
+pub struct ScaleFeed {
+    acc: Option<Accumulator>,
+    /// The record a header settled without samples (an XISF float with `bounds`).
+    settled: Option<Scale>,
+    /// Sample x `undo` = the file's own stored value (the decode-and-spill reader rescales some).
+    undo: f64,
+    card: Option<f64>,
+    /// The counts of the frame's kind, when the container alone does not say them.
+    counts: Option<f64>,
+    /// A 32-bit XISF integer, which the decode-and-spill reader shifts down by 16 bits.
+    shifted_u32: bool,
+    any_nonzero: bool,
+}
+
+impl ScaleFeed {
+    fn new(facts: Facts, undo: f64, card: Option<f64>) -> ScaleFeed {
+        ScaleFeed {
+            acc: Accumulator::needs_samples(&facts).then(|| Accumulator::new(facts)),
+            settled: (!Accumulator::needs_samples(&facts)).then(|| Accumulator::new(facts).finish()),
+            undo,
+            card: card.filter(|c| c.is_finite() && *c > 0.0),
+            counts: None,
+            shifted_u32: false,
+            any_nonzero: false,
+        }
+    }
+
+    /// The feed of a plain FITS plane the band reader decodes itself, from header facts alone: its [`FitsInfo`], its
+    /// mosaic pattern as `astroimage` reports it, whether it was combined from other frames
+    /// (`Facts::header_says_combined`) and its [`UNIT_CARD`].
+    pub fn fits(info: &FitsInfo, pattern: BayerPattern, combined: bool, card: Option<f64>) -> ScaleFeed {
+        let encoding = match info.bitpix {
+            8 | 16 | 32 => Encoding::Integer { bits: info.bitpix as u8 },
+            _ => Encoding::Float { bounds: None },
+        };
+        let facts = Facts { encoding, width: info.w, height: info.h, channels: 1, pattern, combined };
+        ScaleFeed::new(facts, 1.0, if info.bitpix < 0 { card } else { None })
+    }
+
+    /// The feed of the file at `path`, FITS or XISF, for the samples a [`BandSource`] over it hands out. Reads headers
+    /// only, except for an XISF float that states no `bounds` (not a conforming file), whose pixels are read here.
+    pub fn open(path: &Path) -> Result<ScaleFeed, IntegrationError> {
+        let fail = |e: anyhow::Error| {
+            tracing::error!(path = %path.display(), error = %format!("{e:#}"), "frame scale read failed");
+            IntegrationError::Decode(format!("{}: {e:#}", path.display()))
+        };
+        let header = astroimage::ImageConverter::read_header(path).map_err(fail)?;
+        let card = astroimage::header::read_header_key_map(path).map_err(fail)?.number(UNIT_CARD);
+        let direct = probe_fits(path).filter(|(_, info)| info.naxis3 == 1);
+        if let Some((_, info)) = direct {
+            let combined = Facts::header_says_combined(|key| header.get(key));
+            return Ok(ScaleFeed::fits(&info, header.bayer_pattern, combined, card));
+        }
+        let xisf = header.format == astroimage::FileFormat::Xisf;
+        let float = matches!(header.sample_type, "f32" | "f64");
+        if xisf && float {
+            let file = astroimage::scale::of_path(path).map_err(fail)?;
+            let mut feed = ScaleFeed::new(file.facts, 1.0 / 65535.0, card);
+            feed.acc = None;
+            feed.settled = Some(file.scale);
+            return Ok(feed);
+        }
+        let facts = Facts::from_header(&header, None).map_err(fail)?;
+        // The decode-and-spill reader brings every XISF integer into the 16-bit range and an 8-bit FITS x 256.
+        let (undo, counts) = match (xisf, header.sample_type) {
+            (true, "u8") => (1.0 / 257.0, None),
+            (false, "u8") => (1.0 / 256.0, None),
+            (true, "u32" | "i32") => (1.0, Some(65535.0)),
+            _ => (1.0, None),
+        };
+        let mut feed = ScaleFeed::new(facts, undo, if float { card } else { None });
+        feed.counts = counts;
+        feed.shifted_u32 = counts.is_some();
+        Ok(feed)
+    }
+
+    /// Whether [`ScaleFeed::finish`] needs the frame's samples.
+    pub fn needs_samples(&self) -> bool {
+        self.acc.is_some()
+    }
+
+    /// Takes one block of the frame's samples; `first` is the index of its first sample in the plane.
+    pub fn push(&mut self, first: usize, block: &[f32]) {
+        let Some(acc) = &mut self.acc else { return };
+        if self.shifted_u32 {
+            self.any_nonzero |= block.iter().any(|&v| v != 0.0);
+        } else if self.undo == 1.0 {
+            acc.push_f32(first, block);
+        } else {
+            let stored: Vec<f32> = block.iter().map(|&v| (f64::from(v) * self.undo) as f32).collect();
+            acc.push_f32(first, &stored);
+        }
+    }
+
+    /// The record. `Err` says in plain words why the frame's scale cannot be told.
+    pub fn finish(&self) -> Result<SampleScale, String> {
+        if self.shifted_u32 {
+            if !self.any_nonzero {
+                return Err("it is a 32-bit XISF holding 16-bit counts, which are lost when it is read".into());
+            }
+            return Ok(SampleScale { full: 65535.0, counts: 65535.0, told: Told::Stated, shift: 0, ceiling: None });
+        }
+        let scale = match (&self.acc, self.settled) {
+            (Some(acc), _) => acc.finish(),
+            (None, Some(scale)) => scale,
+            (None, None) => return Err("the file states no scale".into()),
+        };
+        let unit = scale.unit.map_err(|why| why.to_string())?;
+        // (the file's stored value that stands for 1.0, the counts of its kind, how it was told)
+        let (stored_full, counts, told) = match unit.rule {
+            Rule::Integer { bits } => {
+                let full = ((1u64 << bits) - 1) as f64;
+                (full, full, Told::Stated)
+            }
+            Rule::Counts32 => (65535.0, 65535.0, Told::Stated),
+            Rule::FloatUnitRange { .. } => (1.0, 65535.0, Told::PixelsUnit),
+            Rule::FloatCounts { .. } => (65535.0, 65535.0, Told::PixelsCounts),
+            Rule::Bounds { lo, hi } => (hi - lo, 65535.0, Told::Stated),
+        };
+        let (mut full, mut told) = (stored_full / self.undo, told);
+        if let Rule::Bounds { .. } = unit.rule {
+            // the reader has mapped the bounds onto the 16-bit range
+            full = self.card.map_or(65535.0, |card| card * 65535.0 / stored_full);
+        } else if let Some(card) = self.card {
+            (full, told) = (card / self.undo, Told::Stated);
+        }
+        Ok(SampleScale {
+            full,
+            counts: self.counts.unwrap_or(counts),
+            told,
+            shift: scale.shift,
+            ceiling: scale.ceiling.map(|c| f64::from(c) / self.undo),
+        })
+    }
+}
 
 /// For callers with no cancellation source (single-frame precal / light-cal /
 /// cosmetic reads, tests): the flag `open` and `read_band` pass on their

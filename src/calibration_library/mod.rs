@@ -5,7 +5,7 @@ pub mod params;
 
 /// The version of the light-calibration math. A change to the pixel arithmetic in `light_cal` or `cosmetic` bumps
 /// it; a dependent application watches it with a tripwire test (spec SL-19).
-pub const LIGHT_CAL_VERSION: u32 = 1;
+pub const LIGHT_CAL_VERSION: u32 = 2;
 
 /// Header keywords copied verbatim from the source LIGHT frame's own
 /// on-disk cards. Categorized per spec §7 ("WCS cards, optics, DATE-OBS,

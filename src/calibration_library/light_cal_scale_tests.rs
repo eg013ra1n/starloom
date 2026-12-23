@@ -1,0 +1,219 @@
+//! Athenaeum issue #70: a light, dark or bias of any sample format enters the calibration by its own scale.
+
+use super::*;
+use crate::fits_writer::{write_image_f32, OutputFormat, XisfBounds};
+use crate::integration::banded::{fits_info_from_reader, unit_card};
+use astroimage::BayerPattern;
+use std::sync::atomic::AtomicBool;
+
+const W: usize = 16;
+const H: usize = 16;
+
+/// A plain FITS plane of the given `bitpix` and `BZERO`, the samples as stored.
+fn write_fits(path: &Path, bitpix: i32, bzero: f64, data: Vec<u8>, extra: &[(&str, &str)]) {
+    let mut cards = vec![
+        format!("{:<8}= {:>20}", "SIMPLE", "T"),
+        format!("{:<8}= {:>20}", "BITPIX", bitpix),
+        format!("{:<8}= {:>20}", "NAXIS", 2),
+        format!("{:<8}= {:>20}", "NAXIS1", W),
+        format!("{:<8}= {:>20}", "NAXIS2", H),
+        format!("{:<8}= {:>20}", "BZERO", bzero),
+    ];
+    cards.extend(extra.iter().map(|(k, v)| format!("{k:<8}= {v:>20}")));
+    cards.push("END".into());
+    let mut bytes: Vec<u8> = cards.iter().flat_map(|c| format!("{c:<80}").into_bytes()).collect();
+    bytes.resize(bytes.len().div_ceil(2880) * 2880, b' ');
+    bytes.extend(data);
+    bytes.resize(bytes.len().div_ceil(2880) * 2880, 0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The formats of a frame, each written from the same physical level in 16-bit counts.
+#[derive(Clone, Copy, Debug)]
+enum Format {
+    U8,
+    I16,
+    I32Counts,
+    I32Full,
+    FloatCounts,
+    FloatUnit,
+    Xisf,
+}
+
+fn write_frame(dir: &Path, name: &str, format: Format, counts: &[f64], extra: &[(&str, &str)]) -> PathBuf {
+    let path = dir.join(match format {
+        Format::Xisf => format!("{name}.xisf"),
+        _ => format!("{name}.fits"),
+    });
+    let floats = |k: f64| counts.iter().map(|&c| (c / k) as f32).collect::<Vec<f32>>();
+    let be = |v: Vec<f32>| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    match format {
+        Format::U8 => write_fits(&path, 8, 0.0, counts.iter().map(|&c| (c / 257.0).round() as u8).collect(), extra),
+        Format::I16 => {
+            let data = counts.iter().flat_map(|&c| ((c - 32768.0) as i16).to_be_bytes()).collect();
+            write_fits(&path, 16, 32768.0, data, extra)
+        }
+        Format::I32Counts | Format::I32Full => {
+            let k = if matches!(format, Format::I32Full) { 65537.0 } else { 1.0 };
+            let data = counts.iter().flat_map(|&c| ((c * k) as i32).to_be_bytes()).collect();
+            write_fits(&path, 32, 0.0, data, extra)
+        }
+        Format::FloatCounts => write_fits(&path, -32, 0.0, be(floats(1.0)), extra),
+        Format::FloatUnit => write_fits(&path, -32, 0.0, be(floats(65535.0)), extra),
+        Format::Xisf => {
+            write_image_f32(&path, W, H, 1, &floats(65535.0), &[], OutputFormat::Xisf, XisfBounds::Unit).unwrap()
+        }
+    }
+    path
+}
+
+fn inputs(dir: &Path, light: &Path, dark: &Path) -> LightCalInputs {
+    LightCalInputs {
+        light_path: light.to_path_buf(),
+        dark_path: Some(dark.to_path_buf()),
+        bias_path: None,
+        flat_path: None,
+        flat_norm: true,
+        flat_norm_mode: FlatNormMode::CentralThird,
+        cfa_geometry: None,
+        params: LightCalParams::default(),
+        output_path: dir.join("out.fits"),
+        cards: Vec::new(),
+        scratch_dir: dir.to_path_buf(),
+    }
+}
+
+fn run(dir: &Path, light: &Path, dark: &Path) -> Result<(CalibratedFrame, LightCalOutcome), IntegrationError> {
+    calibrate_light_compute(&inputs(dir, light, dark), &AtomicBool::new(false))
+}
+
+/// The light's levels in 16-bit counts: multiples of 257, so that an 8-bit file holds them exactly.
+fn light_counts() -> Vec<f64> {
+    (0..W * H).map(|i| 257.0 * (20 + i % 40) as f64).collect()
+}
+
+/// The dark's: around 1000 counts.
+fn dark_counts() -> Vec<f64> {
+    (0..W * H).map(|i| 1000.0 + (i % 7) as f64).collect()
+}
+
+#[test]
+fn every_light_and_dark_format_gives_the_same_calibrated_frame() {
+    use Format::*;
+    let dir = tempfile::tempdir().unwrap();
+    let (l, d) = (light_counts(), dark_counts());
+    for light in [U8, I16, I32Counts, I32Full, FloatCounts, FloatUnit, Xisf] {
+        let light_path = write_frame(dir.path(), "light", light, &l, &[]);
+        for dark in [I16, FloatCounts, FloatUnit, Xisf] {
+            let dark_path = write_frame(dir.path(), "dark", dark, &d, &[]);
+            let (frame, outcome) = run(dir.path(), &light_path, &dark_path).unwrap();
+            let expected_divisor = match light {
+                U8 => 255.0,
+                I32Full => 4294967295.0,
+                _ => 65535.0,
+            };
+            assert_eq!(outcome.scale_divisor, expected_divisor, "{light:?} {dark:?}");
+            for (i, &v) in frame.data.iter().enumerate() {
+                let want = ((l[i] - d[i]) / 65535.0) as f32;
+                assert!((v - want).abs() < 1e-6, "{light:?} light, {dark:?} dark, pixel {i}: {v} != {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn units_that_agree_keep_the_stored_arithmetic_bit_for_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (l, d) = (light_counts(), dark_counts());
+    let light = write_frame(dir.path(), "light", Format::I16, &l, &[]);
+    let dark = write_frame(dir.path(), "dark", Format::FloatCounts, &d, &[]);
+    let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+    for (i, &v) in frame.data.iter().enumerate() {
+        assert_eq!(v.to_bits(), (((l[i] - d[i]) / 65535.0) as f32).to_bits(), "pixel {i}");
+    }
+}
+
+/// A bias-subtracted float dark sits around 0, where the pixel rule reads counts as the unit range.
+#[test]
+fn a_dark_near_zero_is_never_applied_65535_times_too_strong() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = light_counts();
+    let light = write_frame(dir.path(), "light", Format::I16, &l, &[]);
+    // noise of counts around 0: half a count each way
+    let noise: Vec<f64> = (0..W * H).map(|i| ((i % 5) as f64 - 2.0) * 0.4).collect();
+    let max_error = |frame: &CalibratedFrame| {
+        frame.data.iter().enumerate().map(|(i, &v)| (f64::from(v) * 65535.0 - l[i]).abs()).fold(0.0, f64::max)
+    };
+    for format in [Format::FloatCounts, Format::FloatUnit] {
+        let dark = write_frame(dir.path(), "dark", format, &noise, &[]);
+        let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+        assert!(max_error(&frame) < 1.0, "{format:?}: {}", max_error(&frame));
+    }
+    // a stated unit is taken as stated
+    let card = unit_card(65535.0).unwrap();
+    let dark = dir.path().join("carded.fits");
+    let data: Vec<f32> = noise.iter().map(|&v| v as f32).collect();
+    write_image_f32(&dark, W, H, 1, &data, &[card], OutputFormat::Fits, XisfBounds::Unit).unwrap();
+    assert!(max_error(&run(dir.path(), &light, &dark).unwrap().0) < 1.0);
+    // a spread that fits both readings (0.015 of the unit range, or 0.015 counts) is refused
+    let either: Vec<f64> = (0..W * H).map(|i| ((i % 3) as f64 - 1.0) * 0.015 * 65535.0).collect();
+    let dark = write_frame(dir.path(), "either", Format::FloatUnit, &either, &[]);
+    let err = run(dir.path(), &light, &dark).err().expect("refused");
+    assert!(matches!(err, IntegrationError::Scale { .. }), "{err}");
+    assert!(err.to_string().contains("either.fits") && err.to_string().contains("near zero"), "{err}");
+}
+
+#[test]
+fn a_frame_with_no_scale_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let light = write_frame(dir.path(), "light", Format::I16, &light_counts(), &[]);
+    let nan: Vec<u8> = (0..W * H).flat_map(|_| f32::NAN.to_be_bytes()).collect();
+    let dark = dir.path().join("empty.fits");
+    write_fits(&dark, -32, 0.0, nan, &[]);
+    let err = run(dir.path(), &light, &dark).err().expect("refused");
+    assert!(err.to_string().contains("empty.fits") && err.to_string().contains("no finite pixel"), "{err}");
+}
+
+/// A shifted 12-bit light: `EGAIN` is brought to the file's ADU; a 14-bit unshifted clip is stated as the ceiling.
+#[test]
+fn the_outcome_states_the_gain_shift_and_the_ceiling_of_the_light() {
+    let dir = tempfile::tempdir().unwrap();
+    let d: Vec<f64> = vec![160.0; W * H];
+    let dark = write_frame(dir.path(), "dark", Format::I16, &d, &[]);
+    let cards = |outcome: &LightCalOutcome| {
+        let mut cards = vec![Card::new("EGAIN", CardValue::Real(4.0)).unwrap()];
+        outcome.apply_to_cards(&mut cards).unwrap();
+        cards
+    };
+
+    let shifted: Vec<f64> = (0..W * H).map(|i| 16.0 * (300 + i % 50) as f64).collect();
+    let light = write_frame(dir.path(), "shifted", Format::I16, &shifted, &[]);
+    let (_, outcome) = run(dir.path(), &light, &dark).unwrap();
+    assert_eq!((outcome.gain_shift, outcome.ceiling), (4, None));
+    assert_eq!(cards(&outcome)[0].value, Some(CardValue::Real(0.25)));
+
+    let mut clipped: Vec<f64> = (0..W * H).map(|i| (3000 + i) as f64).collect();
+    clipped[..8].fill(16383.0);
+    let light = write_frame(dir.path(), "clipped", Format::I16, &clipped, &[]);
+    let (_, outcome) = run(dir.path(), &light, &dark).unwrap();
+    assert_eq!(outcome.gain_shift, 0);
+    assert_eq!(outcome.ceiling, Some((16383.0 - 160.0) / 65535.0));
+    let written = cards(&outcome);
+    assert_eq!(written[0].value, Some(CardValue::Real(4.0)));
+    assert_eq!(written[1].keyword, CEILING_CARD);
+}
+
+/// The record fed from a ZIP entry's header bytes and its samples is the one the file gives.
+#[test]
+fn a_zip_entry_and_its_file_give_one_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_frame(dir.path(), "light", Format::I16, &light_counts(), &[]);
+    let bytes = std::fs::read(&path).unwrap();
+    let info = fits_info_from_reader(&mut &bytes[..]).unwrap();
+    let plane = preload_master_plane(&path, dir.path(), &AtomicBool::new(false)).unwrap();
+    let mut entry = ScaleFeed::fits(&info, BayerPattern::None, false, None);
+    for (k, block) in plane.data.chunks(W * 3).enumerate() {
+        entry.push(k * W * 3, block);
+    }
+    assert_eq!(entry.finish(), plane.scale);
+}

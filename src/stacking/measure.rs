@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, error, warn};
 
 use super::psf_signal::{self, StarFit};
+use crate::calibration_library::light_cal::CEILING_CARD;
 use crate::integration::plane_reader::PlaneReader;
 use crate::integration::stats::{LocationScale, ScaleEstimator};
 use crate::integration::IntegrationError;
@@ -110,7 +111,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// `MEASURE_VERSION` 12, `domain::noise_by_position`): a star's window, pre-screen, fit and vote SNR read the plane's
 /// noise times the local noise shape, so the fits of a calibrated plane move (a raw plane's do not). The stages that read
 /// them move with it.
-pub const MEASURE_STAGE_VERSION: u32 = 7;
+/// 8 = never released (used by work that was dropped).
+/// 9 = a calibrated file that states its camera's ceiling (`CEILING_CARD`) is judged for clipped stars against it
+/// (Athenaeum issue #47; rustafits' `MEASURE_VERSION` 14).
+pub const MEASURE_STAGE_VERSION: u32 = 9;
 
 /// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
@@ -698,7 +702,7 @@ pub fn measure_planes_diagnosed<'a, E>(
     mosaic: Option<(&[f32], BayerPattern)>,
     plane: impl FnMut(usize) -> Result<Cow<'a, [f32]>, E>,
 ) -> Result<Vec<MeasuredPlane>, E> {
-    let domain = sm::Domain::Calibrated { gain_e_per_unit };
+    let domain = sm::Domain::Calibrated { gain_e_per_unit, ceiling: None };
     measure_planes_in_domain(n_planes, w, h, opts, pool, pixel_noise, domain, mosaic, plane)
 }
 
@@ -1124,7 +1128,8 @@ fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
 ///   gives the plane (its offset rule, clip and full scale) and the header's `EGAIN` (e- per ADU), returned with the
 ///   domain. A colour file (three planes) is read the same way, and measured on its plane 1 with Analysis's colour options.
 /// - A float format (`BITPIX` -32, -64) is [`sm::Domain::Calibrated`]: starloom writes every calibrated light as float,
-///   so those are the frames starloom, or the host, calibrated. Its gain is the header's `EGAIN` in the data's units
+///   so those are the frames starloom, or the host, calibrated. Its full scale is the camera's ceiling when the file
+///   states one ([`CEILING_CARD`]). Its gain is the header's `EGAIN` in the data's units
 ///   (e- per ADU of the 16-bit camera times 65535 per unit) when the host states none.
 ///
 /// The host's gain wins when given, in either domain (e- per ADU for a raw file, per calibrated unit for a float one).
@@ -1137,7 +1142,7 @@ pub(crate) fn file_domain(
     match reader.kind() {
         PlaneKind::F32Be { .. } | PlaneKind::F64Be { .. } | PlaneKind::F32Le => {
             let gain_e_per_unit = gain.or_else(|| header_egain_per_unit(path));
-            Ok((sm::Domain::Calibrated { gain_e_per_unit }, None))
+            Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None))
         }
         PlaneKind::U8 { .. } | PlaneKind::I16Be { .. } | PlaneKind::I32Be { .. } => {
             let mut frame = sm::raw::read_raw_frame(path).map_err(|e| {
@@ -1162,6 +1167,19 @@ fn header_egain_per_unit(path: &Path) -> Option<f64> {
             .map(|g| g * f64::from(ADU_SCALE)),
         Err(e) => {
             warn!(path = %path.display(), error = %format!("{e:#}"), "measure: the header could not be read; no stated gain");
+            None
+        }
+    }
+}
+
+/// A float file's camera ceiling, its [`CEILING_CARD`] in the file's unit; `None` when it has none, the header is
+/// unreadable (logged) or the value is no level of the unit range. Only starloom's own card is read: a `SATURATE` or
+/// `DATAMAX` of another program states a unit of its own.
+fn header_ceiling(path: &Path) -> Option<f64> {
+    match astroimage::header::read_header_key_map(path) {
+        Ok(map) => map.number(CEILING_CARD).filter(|c| c.is_finite() && *c > 0.0 && *c <= 1.0),
+        Err(e) => {
+            warn!(path = %path.display(), error = %format!("{e:#}"), "measure: the header could not be read; no stated ceiling");
             None
         }
     }
@@ -1730,11 +1748,32 @@ mod tests {
         let reader = PlaneReader::open(&float).unwrap();
         let (domain, frame) = file_domain(&float, &reader, None).unwrap();
         assert!(frame.is_none());
-        assert_eq!(domain, sm::Domain::Calibrated { gain_e_per_unit: Some(0.25 * ADU_SCALE as f64) });
+        assert_eq!(domain, sm::Domain::Calibrated { gain_e_per_unit: Some(0.25 * ADU_SCALE as f64), ceiling: None });
         assert_eq!(
             file_domain(&float, &reader, Some(7.0)).unwrap().0,
-            sm::Domain::Calibrated { gain_e_per_unit: Some(7.0) }
+            sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }
         );
+    }
+
+    /// A calibrated file's ceiling is its `SLM_CEIL` card, in the file's unit; another program's card states nothing,
+    /// nor does a value outside the unit range.
+    #[test]
+    fn a_calibrated_files_ceiling_is_read_from_its_own_card_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ceiling_of = |name: &str, key: &str, value: f64| {
+            let path = dir.path().join(name);
+            let cards = vec![crate::fits_writer::Card::new(key, crate::fits_writer::CardValue::Real(value)).unwrap()];
+            crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+            let reader = PlaneReader::open(&path).unwrap();
+            match file_domain(&path, &reader, Some(1.0)).unwrap().0 {
+                sm::Domain::Calibrated { ceiling, .. } => ceiling,
+                other => panic!("a float file is calibrated: {other:?}"),
+            }
+        };
+        assert_eq!(ceiling_of("ours.fits", "SLM_CEIL", 0.25), Some(0.25));
+        assert_eq!(ceiling_of("saturate.fits", "SATURATE", 0.25), None);
+        assert_eq!(ceiling_of("adu.fits", "SLM_CEIL", 16383.0), None);
+        assert_eq!(ceiling_of("zero.fits", "SLM_CEIL", 0.0), None);
     }
 
     /// Task 11x A3: a BITPIX 16 light measured without a gain is measured as `RawAdu`: the module's own raw read.
@@ -2334,7 +2373,7 @@ mod tests {
         let mut cfg = crate::stacking::config::AlgorithmConfig::default();
         cfg.measurement.detection_threshold = 4.5;
         let opts = cfg.measure_options();
-        let domain = sm::Domain::Calibrated { gain_e_per_unit: None };
+        let domain = sm::Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         assert_eq!(star_options(&opts, 1, sm::PixelNoise::White, domain).detection_threshold, 4.5);
         assert_eq!(
             star_options(&MeasureOptions::for_test(9_000), 1, sm::PixelNoise::White, domain).detection_threshold,

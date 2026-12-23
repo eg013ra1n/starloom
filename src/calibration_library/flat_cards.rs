@@ -22,7 +22,7 @@ pub const SLM_FNR: &str = "SLM_FNR";
 pub const SLM_FNG: &str = "SLM_FNG";
 /// The central-third mean of a master flat's blue pixels (a CFA flat only).
 pub const SLM_FNB: &str = "SLM_FNB";
-/// The divisor a calibrated light was scaled by (`scale_divisor_for_bitpix` of the raw light's bit depth).
+/// The divisor a calibrated light was scaled by ([`LightCalOutcome::scale_divisor`](crate::calibration_library::light_cal::LightCalOutcome::scale_divisor)).
 pub const SLM_CSCL: &str = "SLM_CSCL";
 
 /// Whether a file's name says its FITS is compressed (`.fz`, `.gz`): the shape Athenaeum's reader of its own cards does

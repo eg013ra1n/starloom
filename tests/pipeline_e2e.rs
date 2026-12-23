@@ -397,11 +397,11 @@ fn calibrate_uses_the_bias_only_without_a_dark() {
     let r = calibrate(&env.ctx(&work), &cfg(), &with_dark, &opts, &tmp.path().join("a"), OutputFormat::Fits).unwrap();
     assert_eq!(r.frames[0].calstat, "BD", "the dark removes the bias too");
     let (_, _, a) = read_plane(&r.frames[0].output, tmp.path());
-    assert!(a.iter().all(|v| (*v - 900.0).abs() < 1e-3), "light minus dark only");
+    assert!(a.iter().all(|v| (*v - 900.0 / 65535.0).abs() < 1e-6), "light minus dark only");
     let k = keys(&r.frames[0].output);
     assert_eq!(k["CALSTAT"], "BD");
     assert_eq!(k["IMAGETYP"], "Light Frame");
-    assert_eq!(k["SLM_CSCL"].parse::<f64>().unwrap(), 1.0, "a float light is not scaled");
+    assert_eq!(k["SLM_CSCL"].parse::<f64>().unwrap(), 65535.0, "a float light in counts is brought to 0-1");
     assert_eq!(k["SLM_LCV"], starloom::calibration_library::LIGHT_CAL_VERSION.to_string());
     assert!(!k.contains_key("SLM_CHPX"), "a dark with no spread gives no hot-pixel map, so no card");
     assert!(r.warnings.iter().any(|w| w.starts_with("Hot-pixel correction skipped")), "{:?}", r.warnings);
@@ -413,7 +413,7 @@ fn calibrate_uses_the_bias_only_without_a_dark() {
     let r = calibrate(&env.ctx(&work), &cfg(), &bias_only, &opts, &tmp.path().join("b"), OutputFormat::Fits).unwrap();
     assert_eq!(r.frames[0].calstat, "B");
     let (_, _, b) = read_plane(&r.frames[0].output, tmp.path());
-    assert!(b.iter().all(|v| (*v - 950.0).abs() < 1e-3), "light minus bias");
+    assert!(b.iter().all(|v| (*v - 950.0 / 65535.0).abs() < 1e-6), "light minus bias");
     assert!(!keys(&r.frames[0].output).contains_key("SLM_CHPX"), "no dark, no cosmetic pass");
 
     // The entry records the product and the raw light's facts.
@@ -769,17 +769,17 @@ fn a_group_with_no_calibration_frame_is_excluded_not_refused() {
 }
 
 #[test]
-fn the_scale_divisor_is_65535_for_a_light_the_direct_reader_cannot_probe() {
+fn a_float_light_in_counts_is_divided_by_65535_however_it_is_stored() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
     let dark = write_f32(&tmp.path().join("dark.fits"), W, H, &vec![100.0; W * H], &[]);
     let plane: Vec<f32> = (0..W * H).map(|i| 1000.0 + 10.0 * noise(2, i)).collect();
-    // A plain 2-D float light: probe_bitpix reads -32, so no scaling.
+    // A plain 2-D float light in counts.
     let flat2d = write_f32(&tmp.path().join("light_2d.fits"), W, H, &plane, &[]);
-    // A plain 3-D light with one plane: the direct reader's probe does not take it, whatever its BITPIX says.
+    // A plain 3-D light with one plane.
     let flat3d = write_raw_fits(&tmp.path().join("light_3d.fits"), -32, &[W, H, 1], &f32_bytes(&plane));
-    // The same float light gzipped: a compressed file is read by its logical header (P2-R22).
+    // The same float light gzipped.
     let zipped = gzip_copy(&flat2d, &tmp.path().join("light_gz.fits.gz"));
     let divisor = |light: &PathBuf| {
         let g = [group(vec![light.clone()], Some(CalSource::Master(dark.clone())), None, None)];
@@ -787,9 +787,9 @@ fn the_scale_divisor_is_65535_for_a_light_the_direct_reader_cannot_probe() {
         let r = calibrate(&env.ctx(&work), &cfg(), &g, &CalibratedLightOptions::default(), &tmp.path().join(format!("out_{name}")), OutputFormat::Fits).unwrap();
         keys(&r.frames[0].output)["SLM_CSCL"].parse::<f64>().unwrap()
     };
-    assert_eq!(divisor(&flat2d), 1.0);
-    assert_eq!(divisor(&flat3d), 65535.0, "Athenaeum keeps the historic divisor where probe_bitpix has no answer");
-    assert_eq!(divisor(&zipped), 1.0, "a gzipped float light keeps its logical depth");
+    assert_eq!(divisor(&flat2d), 65535.0);
+    assert_eq!(divisor(&flat3d), 65535.0);
+    assert_eq!(divisor(&zipped), 65535.0);
 }
 
 #[test]

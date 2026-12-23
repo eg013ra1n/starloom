@@ -320,6 +320,7 @@ impl From<IntegrationError> for DrizzleError {
             IntegrationError::Io(io) => DrizzleError::Io(io.to_string()),
             IntegrationError::BadInput(m) => DrizzleError::BadInput(m),
             IntegrationError::Decode(m) => DrizzleError::BadInput(m),
+            other @ IntegrationError::Scale { .. } => DrizzleError::BadInput(other.to_string()),
         }
     }
 }

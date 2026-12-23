@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::calibration_library::options::CalibratedLightOptions;
+use crate::calibration_library::LIGHT_CAL_VERSION;
 use crate::integration::stats::RejectionNormalization;
 use crate::resample::Interpolation;
 use crate::stacking::fits_artifact::FITS_ARTIFACT_VERSION;
@@ -451,10 +452,16 @@ pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     // recomputed under the new keys) but must never move this hash, which
     // would make every frame set recompute once. Pinned by
     // `stage_hashes_are_pinned_to_golden_literals`.
-    serde_json::json!({
+    let mut subtree = serde_json::json!({
         "calibration": calibration,
         "grouping": { "exposureToleranceSec": CALIBRATION_HASH_GROUPING_TOLERANCE_SEC },
-    })
+    });
+    // The math and the cards of a calibrated light (the light-cal version) enter only past 1, as the measure stage
+    // version does: a calibrated file made before them is made again.
+    if LIGHT_CAL_VERSION != 1 {
+        subtree["lightCalVersion"] = LIGHT_CAL_VERSION.into();
+    }
+    subtree
 }
 
 /// Stage 3 (measurement) config subtree: the measurement settings, the

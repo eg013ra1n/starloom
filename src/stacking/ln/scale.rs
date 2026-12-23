@@ -58,7 +58,7 @@ const LN_PLANE_FULL_SCALE: f64 = 1.0;
 /// The domain of every plane LN fits: a calibrated `[0, 1]` plane with no stated gain (the host's gain is not threaded
 /// into LN yet: the fit omits its shot term and the SNR says so). [`ln_fit_options`] reads it and [`LN_FIT_SCALE`] is
 /// derived from it, so the two cannot disagree.
-const LN_FIT_DOMAIN: Domain = Domain::Calibrated { gain_e_per_unit: None };
+const LN_FIT_DOMAIN: Domain = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
 
 /// The working-per-native factor of a fit made in `domain`: a calibrated plane's intensities come back `ADU_SCALE` times
 /// the native `[0, 1]` value, a raw ADU plane's are already native.
