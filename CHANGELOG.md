@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 `MEASURE_STAGE_VERSION` 9 (8 was never released) and `LIGHT_CAL_VERSION` 2, which now enters the calibration stage hash,
 so calibrated files are made again once. Lights and masters in 16-bit counts give the same pixel bytes as before.
 
+- BITPIX 16 with a `BZERO` card that states 0 is read as unsigned 16-bit, stored less 32768 (rustafits'
+  `scale::fits_bzero`); with no card the signed values are read as written.
 - Lights in float give 0-1 output (counts were written through unscaled before). A dark or bias in another unit is
   converted; one whose scale cannot be read is refused (`IntegrationError::Scale`). A float dark or bias that states no
   scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is

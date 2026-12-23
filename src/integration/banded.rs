@@ -478,7 +478,8 @@ pub struct FitsInfo {
     pub h: usize,
     /// Number of planes; 1 when the header has no third axis.
     pub naxis3: usize,
-    /// Offset added to a stored sample to get its physical value (the sample's own unit, DN for raw data).
+    /// Offset added to a stored sample to get its physical value (the sample's own unit, DN for raw data), as
+    /// `astroimage::scale::fits_bzero` reads the card.
     pub bzero: f64,
     /// Factor a stored sample is multiplied by before the offset; 1.0 when the header has none.
     pub bscale: f64,
@@ -502,6 +503,7 @@ pub fn probe_fits(path: &Path) -> Option<(File, FitsInfo)> {
 /// zip entry): [`probe_fits`]' header scan with the same cards, the same shape rules and the same `None`.
 pub fn fits_info_from_reader(f: &mut impl Read) -> Option<FitsInfo> {
     let mut info = FitsInfo { data_offset: 0, bitpix: 0, naxis: 0, w: 0, h: 0, naxis3: 1, bzero: 0.0, bscale: 1.0 };
+    let mut bzero_stated = None;
     let mut block = [0u8; BLOCK as usize];
     let mut blocks = 0u64;
     'outer: loop {
@@ -521,7 +523,7 @@ pub fn fits_info_from_reader(f: &mut impl Read) -> Option<FitsInfo> {
                 "NAXIS1" => info.w = val()? as usize,
                 "NAXIS2" => info.h = val()? as usize,
                 "NAXIS3" => info.naxis3 = val()? as usize,
-                "BZERO" => info.bzero = val()?,
+                "BZERO" => bzero_stated = Some(val()?),
                 "BSCALE" => info.bscale = val()?,
                 _ => {}
             }
@@ -529,6 +531,7 @@ pub fn fits_info_from_reader(f: &mut impl Read) -> Option<FitsInfo> {
         if blocks > 64 { return None; } // headers beyond 64 blocks: fall back
     }
     info.data_offset = blocks * BLOCK;
+    info.bzero = astroimage::scale::fits_bzero(info.bitpix, bzero_stated, info.bscale);
     let ok_bitpix = matches!(info.bitpix, 8 | 16 | 32 | -32 | -64);
     // A plain 2-D image, or a 3-D one with one or three planes (a
     // debayered calibrated light). Anything else takes the spill path.

@@ -133,6 +133,32 @@ fn units_that_agree_keep_the_stored_arithmetic_bit_for_bit() {
     }
 }
 
+/// A light, a flat and a dark stated `BZERO = 0` (stored less 32768) calibrate to the bytes of their `BZERO` 32768
+/// twins, and so does a `BZERO` 0 master beside a `BZERO` 32768 light.
+#[test]
+fn a_stated_bzero_0_calibrates_as_bzero_32768() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, zero: f64, counts: &[f64]| {
+        let path = dir.path().join(format!("{name}.fits"));
+        let data = counts.iter().flat_map(|&c| ((c - 32768.0) as i16).to_be_bytes()).collect();
+        write_fits(&path, 16, zero, data, &[]);
+        path
+    };
+    let flat: Vec<f64> = (0..W * H).map(|i| 25000.0 + 10.0 * (i % 9) as f64).collect();
+    let calibrate = |zeros: [f64; 3]| {
+        let light = write("light", zeros[0], &light_counts());
+        let dark = write("dark", zeros[1], &dark_counts());
+        let mut inputs = inputs(dir.path(), &light, &dark);
+        inputs.flat_path = Some(write("flat", zeros[2], &flat));
+        let (frame, outcome) = calibrate_light_compute(&inputs, &AtomicBool::new(false)).unwrap();
+        let bytes: Vec<u32> = frame.data.iter().map(|v| v.to_bits()).collect();
+        (bytes, outcome.scale_divisor, outcome.gain_factor)
+    };
+    let twins = calibrate([32768.0; 3]);
+    assert_eq!(calibrate([0.0; 3]), twins);
+    assert_eq!(calibrate([32768.0, 0.0, 0.0]), twins);
+}
+
 /// A bias-subtracted float dark sits around 0, where the pixel rule reads counts as the unit range.
 #[test]
 fn a_dark_near_zero_is_never_applied_65535_times_too_strong() {
