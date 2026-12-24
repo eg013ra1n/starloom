@@ -2,7 +2,8 @@
 //!
 //! This is Athenaeum's master build (`run_build`) without the catalog. The frames may be plain FITS, XISF, or
 //! compressed (`.fz`, `.fits.gz`, an extension HDU): the integration engine reads a plain 2-D FITS frame directly and
-//! spills every other file through the image reader (P2-R22). The master is raw sensor DN (`XisfBounds::Adu16`), the
+//! spills every other file through the image reader (P2-R22). The master holds its frames' stored values, an XISF bounded
+//! from 0 to their full scale (`XisfBounds::UpTo`); the
 //! header is the card set of an Athenaeum master (`build_master_cards`) with `SLM_*` cards in place of its own cards
 //! (P2-R6), carrying the values Athenaeum writes, and a flat carries its normalization constants (`SLM_FNRM`, and for
 //! a CFA flat `SLM_FNR`/`SLM_FNG`/`SLM_FNB`).
@@ -571,7 +572,7 @@ pub fn build_master(
         channel_norms,
     )?;
     cards.push(unit_card(full)?);
-    let bounds = if full == 1.0 { XisfBounds::Unit } else { XisfBounds::Adu16 };
+    let bounds = XisfBounds::UpTo(full);
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }

@@ -29,7 +29,9 @@ so calibrated files are made again once. Lights and masters in 16-bit counts giv
 API: `LightCalInputs` loses `scale_divisor`, `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone,
 `LightCalOutcome` gains `scale_divisor`, `gain_factor`, `ceiling` and `apply_to_cards`, `light_cal` gains `GAIN_CARD`,
 `PreloadedPlane` gains `scale`, `FlatPrecal::MasterFrame` gains `scale`, `integration::engine` gains `frame_scale`, and
-`integration::banded` gains `ScaleFeed`, `SampleScale`, `Told`, `unit_card`.
+`integration::banded` gains `ScaleFeed`, `SampleScale`, `Told`, `unit_card` and `refuse_int32_xisf` (a 32-bit integer
+XISF is refused), `light_cal` also `scale_cards`, `XisfBounds` gains `UpTo` (a master's own full scale; `attr` returns a
+`String`) and is no longer `Eq`.
 
 One star list per frame (issue #5) and a registration fix (issue #4). The first changes numbers and file formats: this
 is a breaking release for anyone who keeps a working folder or calls the library, and every stacking set is measured

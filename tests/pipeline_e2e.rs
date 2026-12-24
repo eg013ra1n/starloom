@@ -242,6 +242,35 @@ fn master_dark_from_raw_frames_carries_the_recipe_and_no_ath_card() {
     assert!(Manifest::load(&work).unwrap().entry(Stage::Calibrate).is_none(), "a master leaves no manifest entry");
 }
 
+/// An XISF master's `bounds` run from 0 to its own full scale: 255 for a master of 8-bit frames.
+#[test]
+fn an_xisf_master_of_8_bit_frames_is_bounded_by_255() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let raw: Vec<PathBuf> = (0..4)
+        .map(|k| {
+            let cards = [
+                format!("{:<8}= {:>20}", "SIMPLE", "T"),
+                format!("{:<8}= {:>20}", "BITPIX", 8),
+                format!("{:<8}= {:>20}", "NAXIS", 2),
+                format!("{:<8}= {:>20}", "NAXIS1", W),
+                format!("{:<8}= {:>20}", "NAXIS2", H),
+                "END".to_string(),
+            ];
+            let mut bytes: Vec<u8> = cards.iter().flat_map(|c| format!("{c:<80}").into_bytes()).collect();
+            bytes.resize(bytes.len().div_ceil(2880) * 2880, b' ');
+            bytes.extend((0..W * H).map(|i| 10 + ((i + k) % 3) as u8));
+            bytes.resize(bytes.len().div_ceil(2880) * 2880, 0);
+            let path = tmp.path().join(format!("dark_{k}.fits"));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect();
+    let out = tmp.path().join("master_dark.xisf");
+    build_master(&env.ctx(&tmp.path().join("work")), &cfg(), MasterKind::Dark, &raw, None, None, &out, OutputFormat::Xisf).unwrap();
+    assert!(String::from_utf8_lossy(&std::fs::read(&out).unwrap()).contains(r#"bounds="0:255""#));
+}
+
 #[test]
 fn master_refuses_a_bad_set_from_the_headers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -830,7 +859,7 @@ fn a_flat_master_precalibrated_with_a_master_bias_equals_the_engine_with_that_fr
     let out = tmp.path().join("flat.fits");
     let precal = FlatPrecalSource::Master(bias);
     build_master(&env.ctx(&work), &cfg(), MasterKind::Flat, &flats, Some(&precal), None, &out, OutputFormat::Fits).unwrap();
-    let scale = SampleScale { full: 65535.0, counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None };
+    let scale = SampleScale { full: 65535.0, reader_full: 65535.0, file_full: Some(65535.0), counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None };
     let precal_frame = FlatPrecal::MasterFrame { data: bias_plane, width: W, height: H, scale };
     let want = engine_flat(&env, &flats, &precal_frame, tmp.path());
     assert_eq!(bits(&read_plane(&out, tmp.path()).2), bits(&want), "the master is the engine's, pre-calibrated with the frame");

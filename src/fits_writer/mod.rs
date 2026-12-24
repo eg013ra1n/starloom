@@ -79,22 +79,25 @@ impl OutputFormat {
 /// stacking master and a calibrated light are unit-scaled (normalized), a
 /// calibration master is raw ADU. rustafits' reader normalizes by these
 /// bounds and multiplies by 65535, so both come back in the ADU domain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum XisfBounds {
     /// Declares the range `0:1`: samples are normalized (DN divided by the unit divisor), as in a stacking master or
     /// a calibrated light.
     Unit,
-    /// Declares the range `0:65535`: samples are raw sensor DN, as in a calibration master.
+    /// Declares the range `0:65535`: samples are raw sensor DN.
     Adu16,
+    /// Declares the range from 0 to the given stored value that stands for 1.0: a master's own full scale.
+    UpTo(f64),
 }
 
 impl XisfBounds {
     /// The XISF `bounds` attribute text for this range: `"0:1"` for [`XisfBounds::Unit`], `"0:65535"` for
-    /// [`XisfBounds::Adu16`].
-    pub fn attr(self) -> &'static str {
+    /// [`XisfBounds::Adu16`], `"0:<full>"` for [`XisfBounds::UpTo`].
+    pub fn attr(self) -> String {
         match self {
-            XisfBounds::Unit => "0:1",
-            XisfBounds::Adu16 => "0:65535",
+            XisfBounds::Unit => "0:1".into(),
+            XisfBounds::Adu16 => "0:65535".into(),
+            XisfBounds::UpTo(full) => format!("0:{full}"),
         }
     }
 }

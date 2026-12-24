@@ -42,9 +42,8 @@
 //! default. The declared range is now the CALLER's own knowledge, passed
 //! in as [`super::XisfBounds`] rather than assumed here: a stacking master
 //! and a calibrated light are unit-scaled (`XisfBounds::Unit`,
-//! `"0:1"`), while a built calibration master is raw ADU
-//! (`XisfBounds::Adu16`, `"0:65535"`) — the u16 domain the calibration
-//! engine and the scanner both expect back. Either way rustafits'
+//! `"0:1"`), while a built calibration master is bounded from 0 to its own
+//! full scale (`XisfBounds::UpTo`; `"0:65535"` in 16-bit counts). Either way rustafits'
 //! reader treats the declared bounds as the identity mapping the
 //! writer already applied. The range is a REPRESENTABLE range, not a
 //! clip: a saturated star core above the white point is a sample beyond

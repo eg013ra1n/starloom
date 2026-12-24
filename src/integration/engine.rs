@@ -2004,7 +2004,7 @@ mod tests {
     fn nop() -> impl Fn(usize, usize, u64, u64) { |_, _, _, _| {} }
     /// The scale of a float plane in 16-bit counts.
     fn counts_scale() -> SampleScale {
-        SampleScale { full: 65535.0, counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None }
+        SampleScale { full: 65535.0, reader_full: 65535.0, file_full: Some(65535.0), counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None }
     }
 
     /// Every engine test cares about the memory budget only; concurrency and

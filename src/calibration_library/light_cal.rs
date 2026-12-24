@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use astroimage::scale::{file_gain, near_zero_master_is_counts};
+use astroimage::scale::near_zero_master_is_counts;
 
 use crate::fits_writer::{Card, CardValue};
 use crate::integration::band_budget::MIN_BUDGET_BYTES;
@@ -88,9 +88,6 @@ pub const CEILING_CARD: &str = "SLM_CEIL";
 /// [`LightCalOutcome::apply_to_cards`] and read by the measurement before `EGAIN`, which stays the camera's own figure.
 pub const GAIN_CARD: &str = "SLM_GAIN";
 
-/// The largest raw sample a ceiling is stated for: half of the 16-bit scale, the largest clip a camera of 15 bits or
-/// fewer written unscaled can have. A frame clipped higher fills the scale and is judged as it always was.
-const CEILING_MAX_RAW: f64 = 32767.0;
 
 /// About so many pixels of a dark or bias are sampled for its level (every pixel of a small frame).
 const LEVEL_SAMPLES: usize = 65536;
@@ -303,14 +300,22 @@ impl LightCalOutcome {
             Some(CardValue::Str(v)) => v.trim().parse().ok(),
             _ => None,
         });
-        if let Some(gain) = egain.zip(self.gain_factor).map(|(e, k)| e * k).filter(|g| g.is_finite() && *g > 0.0) {
-            cards.push(Card::new(GAIN_CARD, CardValue::Real(gain))?.with_comment("e- per 1.0 of this file"));
-        }
-        if let Some(ceiling) = self.ceiling {
-            cards.push(Card::new(CEILING_CARD, CardValue::Real(ceiling))?.with_comment("camera ceiling, file units"));
-        }
+        cards.extend(scale_cards(egain.zip(self.gain_factor).map(|(e, k)| e * k), self.ceiling)?);
         Ok(())
     }
+}
+
+/// The cards that state a float file's scale: [`GAIN_CARD`] (e- per 1.0 of the file) for a finite positive `gain`, and
+/// [`CEILING_CARD`] (in the file's unit) for a `ceiling`.
+pub fn scale_cards(gain: Option<f64>, ceiling: Option<f64>) -> Result<Vec<Card>, crate::fits_writer::FitsWriteError> {
+    let mut cards = Vec::new();
+    if let Some(gain) = gain.filter(|g| g.is_finite() && *g > 0.0) {
+        cards.push(Card::new(GAIN_CARD, CardValue::Real(gain))?.with_comment("e- per 1.0 of this file"));
+    }
+    if let Some(ceiling) = ceiling {
+        cards.push(Card::new(CEILING_CARD, CardValue::Real(ceiling))?.with_comment("camera ceiling, file units"));
+    }
+    Ok(cards)
 }
 
 /// One calibrated image plane held in RAM, handed from the compute phase to the
@@ -694,8 +699,8 @@ fn calibrate_light_compute_inner(
     let own_unit = !has_flat || inputs.flat_norm;
     // The camera's ceiling (Athenaeum issue #47), for a light in 16-bit counts whose clip leaves room above it.
     let ceiling = light
-        .ceiling
-        .filter(|&c| counts == 65535.0 && c * light_factor <= CEILING_MAX_RAW && own_unit)
+        .stated_ceiling()
+        .filter(|_| own_unit)
         .and_then(|c| {
             let dark = sub.map_or(0.0, |s| median_of(&mut sampled(&s.data)) * sub_factor);
             (c * light_factor > dark).then(|| (c * light_factor - dark) / counts + pedestal_offset)
@@ -732,7 +737,7 @@ fn calibrate_light_compute_inner(
             non_positive_pixels,
             pixels: if subtracted { (w * h) as u64 } else { 0 },
             scale_divisor: counts,
-            gain_factor: own_unit.then(|| file_gain(1.0, light.shift) * counts),
+            gain_factor: own_unit.then(|| light.gain_factor()),
             ceiling,
         },
     ))

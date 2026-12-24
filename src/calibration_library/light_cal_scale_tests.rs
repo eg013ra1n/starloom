@@ -269,3 +269,74 @@ fn a_zip_entry_and_its_file_give_one_record() {
     }
     assert_eq!(entry.finish(), plane.scale);
 }
+
+/// A UInt32 XISF is refused by its sample format, by name, as light, dark or flat (Codex: 1000-count pixels and one of
+/// 65536 passed for zeros and a one).
+#[test]
+fn a_32_bit_integer_xisf_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide = dir.path().join("wide.xisf");
+    let mut data = vec![1000u32; W * H];
+    data[0] = 65536;
+    let data: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for format in ["UInt32", "Int32"] {
+        let xml = |at: usize| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0"><Image geometry="{W}:{H}:1" sampleFormat="{format}" colorSpace="Gray" location="attachment:{at:08}:{}"/></xisf>"#,
+                data.len()
+            )
+        };
+        let xml = xml(16 + xml(0).len());
+        let mut bytes = b"XISF0100".to_vec();
+        bytes.extend((xml.len() as u32).to_le_bytes());
+        bytes.extend([0u8; 4]);
+        bytes.extend(xml.as_bytes());
+        bytes.extend(&data);
+        std::fs::write(&wide, bytes).unwrap();
+
+        let good = write_frame(dir.path(), "good", Format::I16, &light_counts(), &[]);
+        let never = AtomicBool::new(false);
+        let mut with_flat = inputs(dir.path(), &good, &good);
+        with_flat.flat_path = Some(wide.clone());
+        for result in [
+            run(dir.path(), &wide, &good).map(drop),
+            run(dir.path(), &good, &wide).map(drop),
+            calibrate_light_compute(&with_flat, &never).map(drop),
+            crate::integration::engine::frame_scale(&wide, dir.path(), &never).map(drop),
+        ] {
+            let why = result.expect_err("refused").to_string();
+            assert!(why.contains("wide.xisf") && why.contains(&format[format.len() - 2..]), "{why}");
+        }
+    }
+}
+
+/// Unsigned 32-bit counts (BZERO 2^31) keep their value: the offset is applied before the f32 (Codex: 1000 and 65535
+/// arrived as 1024 and 65536, and the clipped pixels made the whole frame a full-range 32-bit one).
+#[test]
+fn unsigned_32_bit_counts_are_calibrated_as_their_16_bit_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut l: Vec<f64> = (0..W * H).map(|i| (1000 + i) as f64).collect();
+    l[..4].fill(65535.0);
+    let d = vec![200.0; W * H];
+    let dark = write_frame(dir.path(), "dark", Format::I16, &d, &[]);
+    let twin = run(dir.path(), &write_frame(dir.path(), "i16", Format::I16, &l, &[]), &dark).unwrap().0;
+    let wide = dir.path().join("u32.fits");
+    let data = l.iter().flat_map(|&c| ((c as i64 - (1 << 31)) as i32).to_be_bytes()).collect();
+    write_fits(&wide, 32, 2147483648.0, data, &[]);
+    assert_eq!(run(dir.path(), &wide, &dark).unwrap().0.data, twin.data);
+}
+
+/// An 8-bit light with no scatter leaves a normalized dark as it is.
+#[test]
+fn a_flat_8_bit_light_does_not_divide_a_dark_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut l = vec![20.0 * 257.0; W * H];
+    l[0] = 30.0 * 257.0;
+    let light = write_frame(dir.path(), "light", Format::U8, &l, &[]);
+    let d: Vec<f64> = (0..W * H).map(|i| (1000 + i % 11) as f64).collect();
+    let dark = write_frame(dir.path(), "dark", Format::FloatUnit, &d, &[]);
+    let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+    for (i, &v) in frame.data.iter().enumerate() {
+        assert!((f64::from(v) - (l[i] - d[i]) / 65535.0).abs() < 1e-6, "pixel {i}: {v}");
+    }
+}
