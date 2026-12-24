@@ -17,7 +17,7 @@ Base (no feature), `engine` (needs `rustafits`), `stack` (needs `engine` and `so
   - A MAD of exactly 0 gives no hot-pixel map; over-flagging is refused.
 - **Contracts.**
   - Every public item has a doc (`#![deny(missing_docs)]`), and a `#[doc(hidden)]` item carries its reason in a comment.
-  - One reader of stored pixel values: rustafits' `astroimage::stored` (Athenaeum issue #73). `integration::banded` and `plane_reader` parse no header and decode no sample; a `BandSource` hands out stored values (an XISF's lower bound taken off, `banded::read_samples`), never the display reader's.
+  - One reader of stored pixel values: rustafits' `astroimage::stored` (Athenaeum issue #73). `integration::banded` and `plane_reader` parse no header and decode no sample; a `BandSource` hands out stored values (an XISF float's lower bound taken off), never the display reader's.
   - SL-8: starloom writes and reads no `ATH_*` card of its own. The header facts Athenaeum owns arrive as parameters.
   - SL-9: starloom never builds a thread pool outside tests; it runs on the caller's rayon pool. The one exception is the `starloom` command: `cli` builds the single pool (`--threads`) and hands it to the pipeline in `Ctx`; the `pipeline` layer itself builds none.
   - SL-12: `Cargo.toml` is standalone: no `[workspace]` table, no `workspace = true` keys, Apache-2.0. `serde_json` enables only `float_roundtrip`; `rusqlite` is never a dependency.

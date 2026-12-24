@@ -7,12 +7,12 @@
 //! band-read the same way. Callers never hold more than N × one band in RAM.
 //!
 //! The pixels are read by `astroimage::stored`: a sample is the file's own
-//! stored value (after `BZERO` / `BSCALE` for FITS; an XISF's lower bound taken
-//! off, [`read_samples`]), whichever way it was read.
+//! stored value (after `BZERO` / `BSCALE` for FITS; an XISF float's lower bound
+//! taken off), whichever way it was read.
 
 use super::IntegrationError;
 use astroimage::scale::{Accumulator, Encoding, Facts, Rule, Scale};
-use astroimage::stored::{Image, Layout, Reader, SampleKind};
+use astroimage::stored::{read_stored, Layout, Reader, SampleKind};
 use astroimage::BayerPattern;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -230,20 +230,6 @@ impl ScaleFeed {
 /// callers' behalf. Never raised.
 static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// The samples of the file at `path` as a whole image, for the frames that are not read in rows: `astroimage`'s stored
-/// values, with an XISF's lower bound taken off so that [`SampleScale::full`] alone says what a sample is worth.
-pub fn read_samples(path: &Path) -> anyhow::Result<Image> {
-    let mut image = astroimage::stored::read_stored(path)?;
-    if let Some((lo, hi)) = image.bounds {
-        if lo != 0.0 && lo.is_finite() && hi.is_finite() && lo < hi {
-            for v in &mut image.data {
-                *v = (f64::from(*v) - lo) as f32;
-            }
-        }
-    }
-    Ok(image)
-}
-
 /// Whether a band of this kind is decoded ONCE into an f32 lane at fill
 /// time instead of once per sample on every read (Tier A Task 7, W3).
 /// `F32Be`/`F32Le` are the two kinds a real stacking run reads over and
@@ -310,7 +296,7 @@ fn spill(path: &Path, scratch_dir: &Path, idx: usize)
 
     supported_header(path)?;
 
-    let image = read_samples(path).map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?;
+    let image = read_stored(path).map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?;
     // Every consumer of this reader (master build AND light calibration) works
     // strictly per-(x,y) on a 1-channel plane, so the message must not claim to
     // be about calibration *frames* only — it surfaces verbatim to a user whose

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **rustafits reads the pixels** (Athenaeum issue #73). The band reader and `PlaneReader` take their layout, positional
 reads and sample decode from `astroimage::stored`, and a frame that is not read in rows is spilled in its stored values
-(`banded::read_samples`), not in the display reader's. Calibrated frames and masters of plain FITS and of 16-bit integer
+(`astroimage::stored`), not in the display reader's. Calibrated frames and masters of plain FITS and of 16-bit integer
 XISF are unchanged bit for bit. What moved:
 
 - A float XISF sample is exactly the stored f32 (it went through x 65535 and back); a master built from float XISF
