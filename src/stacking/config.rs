@@ -1141,6 +1141,12 @@ mod tests {
         let mut weighted = base.clone();
         weighted.measurement.weight_mode = WeightMode::PsfSnr;
         assert_eq!(measurement_subtree(&weighted), a);
+        let mut formula = base.clone();
+        formula.measurement.formula.fwhm += 1.0;
+        assert_eq!(measurement_subtree(&formula), a, "a changed formula");
+        let mut keyword = base.clone();
+        keyword.measurement.keyword.push('X');
+        assert_eq!(measurement_subtree(&keyword), a, "a changed weight keyword");
         // The detection threshold is folded: it changes the list.
         let mut sharper = base.clone();
         sharper.measurement.detection_threshold = 4.0;
