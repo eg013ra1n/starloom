@@ -15,7 +15,9 @@ XISF are unchanged bit for bit. What moved:
 - A float XISF sample is exactly the stored f32 (it went through x 65535 and back); a master built from float XISF
   frames holds their stored values and states that unit (`SLM_FULL`).
 - A master built from 8-bit XISF, or 8-bit FITS that is not read in rows (gzipped, tile-compressed, in an extension),
-  holds 0..255 counts, as one built from plain 8-bit FITS does. A synthetic bias is taken off as before.
+  holds 0..255 counts, as one built from plain 8-bit FITS does.
+- A synthetic bias (`FlatPrecal::SyntheticBias`) is stated in ADU and converted by the first flat's scale; flats in the
+  unit range as float FITS had it subtracted as it stood.
 - A 16-bit FITS that is not read in rows and carries a `BZERO` / `BSCALE` other than the usual ones is no longer clamped
   to 0..65535: it reads as its plain twin.
 

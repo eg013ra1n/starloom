@@ -359,10 +359,10 @@ fn an_xisf_in_counts_states_its_own_full_scale() {
     assert_eq!(file_full(&write_frame(dir.path(), "unit", Format::Xisf, &light_counts(), &[])), Some(1.0));
 }
 
-/// A synthetic bias is stated in DN: flats that hold their 16-bit counts as XISF floats in the unit range give the
-/// master the same flats give in counts (Athenaeum issue #73).
+/// A synthetic bias is stated in ADU: flats that hold their 16-bit counts as floats, in counts or in the unit range,
+/// give the master the same flats give as integers (Athenaeum issue #73).
 #[test]
-fn a_synthetic_bias_is_taken_off_float_xisf_flats_in_dn() {
+fn a_synthetic_bias_is_taken_off_in_adu_whatever_unit_the_flats_hold() {
     let dir = tempfile::tempdir().unwrap();
     let counts: Vec<f64> = (0..W * H).map(|i| 20000.0 + (i % 11) as f64 * 10.0).collect();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
@@ -390,8 +390,10 @@ fn a_synthetic_bias_is_taken_off_float_xisf_flats_in_dn() {
         let full = crate::integration::engine::frame_scale(&paths[0], dir.path(), &AtomicBool::new(false)).unwrap().full;
         out.data.iter().map(|&v| f64::from(v) / full).collect::<Vec<_>>()
     };
-    let (in_counts, in_xisf) = (master(Format::I16, "i"), master(Format::Xisf, "x"));
-    for (i, (a, b)) in in_counts.iter().zip(&in_xisf).enumerate() {
-        assert!((a - b).abs() < 1e-6, "pixel {i}: {a} vs {b}");
+    let integers = master(Format::I16, "i");
+    for (format, tag) in [(Format::FloatCounts, "c"), (Format::FloatUnit, "u"), (Format::Xisf, "x")] {
+        for (i, (a, b)) in integers.iter().zip(&master(format, tag)).enumerate() {
+            assert!((a - b).abs() < 1e-6, "{tag} pixel {i}: {a} vs {b}");
+        }
     }
 }

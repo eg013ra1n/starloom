@@ -4,7 +4,7 @@
 //! compile-time constant. Parallelism: rayon over the pixels of the current
 //! band via the shared image pool.
 
-use super::banded::{dn_per_sample, BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
+use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use super::combine::{self, combine_pixel, IntegrationRecipe};
 use super::io_policy::IoPolicy;
 use super::registered_source::RegisteredSource;
@@ -183,7 +183,8 @@ pub enum FlatPrecal {
         /// What the master's samples are worth ([`preload_master_plane`](crate::calibration_library::light_cal::preload_master_plane)).
         scale: SampleScale,
     },
-    /// One constant in DN, subtracted from every pixel of the flats in the first one's unit.
+    /// One constant in the counts of the first flat's own kind (ADU; a float in the unit range counts 65535 to 1.0),
+    /// subtracted from every pixel.
     SyntheticBias(f32),
     /// Nothing is subtracted.
     None,
@@ -550,18 +551,23 @@ pub fn frame_scale(path: &Path, scratch_dir: &Path, cancel: &AtomicBool) -> Resu
     })
 }
 
-/// The factor that brings each frame's samples into the unit of the first frame, and that unit's sample for 1.0. A frame
-/// already in it has a factor of exactly 1.
-fn unit_factors(paths: &[PathBuf], scratch_dir: &Path, cancel: &AtomicBool) -> Result<(Vec<f32>, f64), IntegrationError> {
-    let mut fulls = Vec::with_capacity(paths.len());
+/// The factor that brings each frame's samples into the unit of the first frame, and that frame's scale. A frame already
+/// in it has a factor of exactly 1.
+fn unit_factors(
+    paths: &[PathBuf],
+    scratch_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f32>, Option<SampleScale>), IntegrationError> {
+    let mut scales: Vec<SampleScale> = Vec::with_capacity(paths.len());
     for path in paths {
         if cancel.load(Ordering::Relaxed) {
             return Err(IntegrationError::Cancelled);
         }
-        fulls.push(frame_scale(path, scratch_dir, cancel)?.full);
+        scales.push(frame_scale(path, scratch_dir, cancel)?);
     }
-    let unit = fulls.first().copied().unwrap_or(1.0);
-    Ok((fulls.iter().map(|&full| (unit / full) as f32).collect(), unit))
+    let first = scales.first().copied();
+    let unit = first.map_or(1.0, |s| s.full);
+    Ok((scales.iter().map(|s| (unit / s.full) as f32).collect(), first))
 }
 
 /// Shared banded-combine core (the unweighted master path). `units[i]`/`precal`/`scales[i]` transform frame i's samples
@@ -614,7 +620,7 @@ fn run_banded<S: FrameSource + ?Sized>(
                                     let gy = y0 + row_in_band;
                                     v -= data[gy * *width + x] * precal_unit;
                                 }
-                                FlatPrecal::SyntheticBias(b) => v -= *b,
+                                FlatPrecal::SyntheticBias(b) => v -= *b * precal_unit,
                                 FlatPrecal::None => {}
                             }
                         }
@@ -1836,15 +1842,8 @@ fn integrate_flat_inner(
     }
 
     // Every frame in the unit of the first one, the pre-calibration master too.
-    let (units, unit) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
-    let synthetic;
-    let precal = match precal {
-        FlatPrecal::SyntheticBias(dn) => {
-            synthetic = FlatPrecal::SyntheticBias((f64::from(*dn) / pool.install(|| dn_per_sample(&paths[0]))?) as f32);
-            &synthetic
-        }
-        other => other,
-    };
+    let (units, first) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    let unit = first.map_or(1.0, |s| s.full);
     let precal_unit = match precal {
         FlatPrecal::MasterFrame { data, scale, .. } => {
             // A float master near zero that states no scale: the first flat is the frame it is subtracted from.
@@ -1860,7 +1859,9 @@ fn integrate_flat_inner(
             let full = if counts { scale.full * 65535.0 } else { scale.full };
             (unit / full) as f32
         }
-        FlatPrecal::SyntheticBias(_) | FlatPrecal::None => 1.0,
+        // stated in counts, subtracted in the first flat's samples
+        FlatPrecal::SyntheticBias(_) => first.map_or(1.0, |s| (s.full / s.counts) as f32),
+        FlatPrecal::None => 1.0,
     };
 
     // Pass 1: per-frame central-third mean AFTER precal subtraction.
@@ -1939,7 +1940,7 @@ fn integrate_flat_inner(
                     let mut v = f64::from(planes.sample(i, r * w + x) * units[i]);
                     match precal {
                         FlatPrecal::MasterFrame { data, width, .. } => v -= f64::from(data[gy * *width + x] * precal_unit),
-                        FlatPrecal::SyntheticBias(b) => v -= *b as f64,
+                        FlatPrecal::SyntheticBias(b) => v -= f64::from(*b * precal_unit),
                         FlatPrecal::None => {}
                     }
                     // Same undefined-pixel policy as the combine pass: a single

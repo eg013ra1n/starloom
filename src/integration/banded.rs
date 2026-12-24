@@ -244,28 +244,6 @@ pub fn read_samples(path: &Path) -> anyhow::Result<Image> {
     Ok(image)
 }
 
-/// How many 16-bit DN stand for one sample of the frame at `path`, for a synthetic bias, which is stated in DN: 1
-/// except for the frames whose DN are not their stored values. An 8-bit XISF holds 257 DN a step, an 8-bit FITS that is
-/// not read in rows 256, a float XISF 65535 over the width of its `bounds` (0:1 when it states none).
-pub(crate) fn dn_per_sample(path: &Path) -> Result<f64, IntegrationError> {
-    let header = supported_header(path)?;
-    let xisf = header.format == astroimage::FileFormat::Xisf;
-    Ok(match header.sample_type {
-        "u8" if xisf => 257.0,
-        "u8" if Reader::open(path).is_none() => 256.0,
-        "f32" | "f64" if xisf => {
-            let facts = astroimage::scale::of_path(path)
-                .map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?
-                .facts;
-            match facts.encoding {
-                Encoding::Float { bounds: Some((lo, hi)) } if lo < hi => 65535.0 / (hi - lo),
-                _ => 65535.0,
-            }
-        }
-        _ => 1.0,
-    })
-}
-
 /// Whether a band of this kind is decoded ONCE into an f32 lane at fill
 /// time instead of once per sample on every read (Tier A Task 7, W3).
 /// `F32Be`/`F32Le` are the two kinds a real stacking run reads over and
