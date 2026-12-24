@@ -119,9 +119,7 @@ pub struct LnReference {
 /// engine is not surfaced (a no-op is passed through internally), since a
 /// reference build is a small, second-order piece of a group's work.
 ///
-/// `empty_as_nan` (plan 6b-3 D4/D5): a pixel no member frame covers comes
-/// out NaN instead of 0.0 — set by a project's LN reference on its grid,
-/// `false` for every frame-set caller.
+/// A pixel no member frame covers comes out NaN (plan 6b-3 D4/D5), so it is never read as sky.
 ///
 /// Runs on `pool`.
 #[allow(clippy::too_many_arguments)]
@@ -136,9 +134,6 @@ pub fn build_reference(
     cancel: &AtomicBool,
     io: IoPolicy,
     on_progress: &(dyn Fn(usize, usize) + Sync),
-    // Plan 6b-3 D4/D5: a project's LN reference marks the pixels no member
-    // covers NaN, so they are never data.
-    empty_as_nan: bool,
 ) -> Result<LnReference, IntegrationError> {
     validate_group_input(input)?;
     if included.len() < 3 {
@@ -217,7 +212,7 @@ pub fn build_reference(
         write_maps,
         CoverageOptions {
             count: false,
-            empty_as_nan,
+            empty_as_nan: true,
         },
         pool,
         cancel,
@@ -716,7 +711,6 @@ mod tests {
             &cancel,
             io(20_000_000),
             &on_progress,
-            false,
         )
         .unwrap();
 
@@ -771,7 +765,6 @@ mod tests {
             &cancel,
             io(20_000_000),
             &on_progress,
-            false,
         )
         .unwrap_err();
         match err {
@@ -826,7 +819,6 @@ mod tests {
             &cancel,
             io(20_000_000),
             &on_progress,
-            false,
         )
         .unwrap_err();
         match err {
@@ -890,12 +882,10 @@ mod tests {
         assert!(back.frames_used.is_empty());
     }
 
-    /// Plan 6b-3 D5 (review of Task 4): with `empty_as_nan`, each plane of a
-    /// multi-channel reference is NaN at exactly the pixels no member covers
-    /// IN THAT PLANE, and finite on every covered one; with it off the same
-    /// pixels are 0.0 (the frame-set behaviour).
+    /// Plan 6b-3 D5 (review of Task 4): each plane of a multi-channel reference is NaN at exactly the pixels no member
+    /// covers IN THAT PLANE, and finite on every covered one. A 0 there would be read as sky (Athenaeum #72).
     #[test]
-    fn empty_as_nan_marks_each_planes_own_uncovered_pixels() {
+    fn the_reference_marks_each_planes_own_uncovered_pixels() {
         const W: usize = 96;
         const H: usize = 64;
         const C: usize = 3;
@@ -962,34 +952,20 @@ mod tests {
         let pool = pool();
         let cancel = AtomicBool::new(false);
         let included: Vec<usize> = (0..4).collect();
-        for empty_as_nan in [true, false] {
-            let r = build_reference(
-                &input,
-                &included,
-                3,
-                &pool,
-                &cancel,
-                io(20_000_000),
-                &|_, _| {},
-                empty_as_nan,
-            )
-            .unwrap();
-            assert_eq!(r.planes.len(), C);
-            for (p, plane) in r.planes.iter().enumerate() {
-                for (k, &v) in plane.iter().enumerate() {
-                    // The footprint's last column is the warp's own edge: the
-                    // bilinear kernel there reaches a NaN neighbour, so every
-                    // member is NaN at it. Deterministic, hence pinned like
-                    // the uncovered pixels (NaN when true, 0.0 when false).
-                    let covered = k % W + 1 < COVER[p];
-                    if covered {
-                        assert!(v.is_finite(), "plane {p} pixel {k} is covered, got {v}");
-                    } else if empty_as_nan {
-                        assert!(v.is_nan(), "plane {p} pixel {k} is uncovered, got {v}");
-                    } else {
-                        assert_eq!(v, 0.0, "plane {p} pixel {k}");
-                    }
-                }
+        let r = build_reference(&input, &included, 3, &pool, &cancel, io(20_000_000), &|_, _| {}).unwrap();
+        assert_eq!(r.planes.len(), C);
+        for (p, plane) in r.planes.iter().enumerate() {
+            for (k, &v) in plane.iter().enumerate() {
+                // The footprint's last column is the warp's own edge: the bilinear kernel there reaches a NaN
+                // neighbour, so every member is NaN at it.
+                let covered = k % W + 1 < COVER[p];
+                assert_eq!(v.is_finite(), covered, "plane {p} pixel {k}: {v}");
+            }
+            // the tiles over the uncovered part hold no sky of their own, and a tile it cuts reads the covered one
+            let table = TileTable::measure(plane, W, H, &CLEANING, None);
+            let sky = 0.1 + 0.05 * p as f32;
+            for t in table.tiles.iter().filter(|t| t.value.is_finite()) {
+                assert!((t.value - sky).abs() < 0.002, "plane {p} tile at {}: {} for a sky of {sky}", t.x0, t.value);
             }
         }
     }
@@ -1120,7 +1096,7 @@ mod tests {
         }
     }
 
-    /// T6 through the run's builder: the `empty_as_nan` fixture's members
+    /// T6 through the run's builder: the uncovered-pixels fixture's members
     /// are NaN past each plane's own cover, read through the same warp the
     /// reference integrates; per channel the map is NaN exactly where no
     /// member covers and the mask never sets a bit there.
@@ -1190,7 +1166,7 @@ mod tests {
             let mask = reference_saturation_mask(map, W, H, 0.0);
             for (k, &r) in map.iter().enumerate() {
                 // The bilinear edge column: see
-                // `empty_as_nan_marks_each_planes_own_uncovered_pixels`.
+                // `the_reference_marks_each_planes_own_uncovered_pixels`.
                 let covered = k % W + 1 < COVER[p];
                 let bit = mask.get((k % W) as isize, (k / W) as isize);
                 if covered {

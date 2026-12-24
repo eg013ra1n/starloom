@@ -16,7 +16,9 @@ a dark sky; dropping it lifted the background of a narrowband stack and weakened
   clip enters its tile, whose own sigma clip deals with dead pixels. `LN_MODEL_VERSION` 7, which moves the normalization
   stage hash.
 
-API: `CleaningParams::low_clip` is gone.
+- The LN reference marks the pixels no member covers NaN for every caller, never 0.
+
+API: `CleaningParams::low_clip` is gone; `build_reference` no longer takes `empty_as_nan`.
 
 **Every frame enters by its own scale** (Athenaeum issue #70; needs rustafits' `scale` module and `MEASURE_VERSION` 14).
 `MEASURE_STAGE_VERSION` 9 (8 was never released) and `LIGHT_CAL_VERSION` 2, which now enters the calibration stage hash,

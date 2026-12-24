@@ -487,7 +487,7 @@ fn build(
         IntegrationError::Cancelled => anyhow!("cancelled"),
         other => anyhow!("{what}: {other}"),
     };
-    let ln_reference: LnReference = build_reference(&input, reference_members, n, &ctx.pool, ctx.cancel, io, &|_, _| {}, false)
+    let ln_reference: LnReference = build_reference(&input, reference_members, n, &ctx.pool, ctx.cancel, io, &|_, _| {})
         .map_err(|e| integration_error("LN reference build failed", e))?;
     write_reference(&ln_reference, &part_dir.join(LN_REFERENCE_FILE), &cards)?;
     let mut maps = build_reference_saturation(&input, &ln_reference.frames_used, &ctx.pool, ctx.cancel)
