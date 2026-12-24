@@ -91,22 +91,19 @@ impl SampleScale {
     }
 }
 
-/// A 32-bit integer XISF is refused by its sample format, before a pixel is read: the image reader shifts it down by 16
-/// bits, which loses the counts it holds.
-pub fn refuse_int32_xisf(path: &Path) -> Result<(), IntegrationError> {
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xisf")) {
-        return Ok(());
-    }
+/// The header of `path`, refused by name when it is a 32-bit integer XISF, before a pixel is read: the image reader
+/// shifts one down by 16 bits, which loses the counts it holds.
+pub fn supported_header(path: &Path) -> Result<astroimage::ImageHeader, IntegrationError> {
     let header = astroimage::ImageConverter::read_header(path).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "frame header read failed");
         IntegrationError::Decode(format!("{}: {e:#}", path.display()))
     })?;
-    if matches!(header.sample_type, "u32" | "i32") {
+    if header.format == astroimage::FileFormat::Xisf && header.sample_type == "u32" {
         let reason = "it is a 32-bit integer XISF, which is not supported".to_string();
         tracing::error!(path = %path.display(), reason = %reason, "frame scale cannot be told");
         return Err(IntegrationError::Scale { path: path.to_path_buf(), reason });
     }
-    Ok(())
+    Ok(header)
 }
 
 /// Builds one frame's [`SampleScale`] from the samples as they are read, so no file is read a second time for it.
@@ -157,8 +154,7 @@ impl ScaleFeed {
             tracing::error!(path = %path.display(), error = %format!("{e:#}"), "frame scale read failed");
             IntegrationError::Decode(format!("{}: {e:#}", path.display()))
         };
-        refuse_int32_xisf(path)?;
-        let header = astroimage::ImageConverter::read_header(path).map_err(fail)?;
+        let header = supported_header(path)?;
         let card = astroimage::header::read_header_key_map(path).map_err(fail)?.number(UNIT_CARD);
         if let Some((_, info)) = probe_fits(path) {
             let combined = Facts::header_says_combined(|key| header.get(key));
@@ -224,6 +220,8 @@ impl ScaleFeed {
             Rule::FloatCounts { full_scale } => (65535.0, full_scale, 65535.0, Told::PixelsCounts),
             Rule::Bounds { lo, hi } => (hi - lo, hi - lo, 65535.0, Told::Stated),
         };
+        // the file's own value that stands for 1.0: its card, else its scale
+        let file_full = self.float.then(|| self.card.unwrap_or(stored_rung));
         let (mut full, mut reader_full, mut told) = (stored_full / self.undo, stored_rung / self.undo, told);
         if let Rule::Bounds { .. } = unit.rule {
             // the reader has mapped the bounds onto the 16-bit range
@@ -236,7 +234,7 @@ impl ScaleFeed {
         Ok(SampleScale {
             full,
             reader_full,
-            file_full: self.float.then(|| reader_full * self.undo),
+            file_full,
             counts,
             told,
             shift: scale.shift,
@@ -626,7 +624,7 @@ fn spill_via_read_raw(path: &Path, scratch_dir: &Path, idx: usize)
     #[cfg(test)]
     SPILL_THREAD_LOG.lock().unwrap().push((path.to_path_buf(), std::thread::current().id()));
 
-    refuse_int32_xisf(path)?;
+    supported_header(path)?;
 
     let (meta, pixels) = astroimage::ImageConverter::read_raw(path)
         .map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?;

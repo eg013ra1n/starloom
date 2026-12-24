@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::fits_writer::{write_image_f32, OutputFormat, XisfBounds};
-use crate::integration::banded::{fits_info_from_reader, unit_card};
+use crate::integration::banded::{fits_info_from_reader, unit_card, ScaleFeed};
 use astroimage::BayerPattern;
 use std::sync::atomic::AtomicBool;
 
@@ -275,7 +275,8 @@ fn a_zip_entry_and_its_file_give_one_record() {
 #[test]
 fn a_32_bit_integer_xisf_is_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
-    let wide = dir.path().join("wide.xisf");
+    // the format is the file's own, whatever its name says
+    let wide = dir.path().join("wide.fits");
     let mut data = vec![1000u32; W * H];
     data[0] = 65536;
     let data: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -305,7 +306,7 @@ fn a_32_bit_integer_xisf_is_refused_by_name() {
             crate::integration::engine::frame_scale(&wide, dir.path(), &never).map(drop),
         ] {
             let why = result.expect_err("refused").to_string();
-            assert!(why.contains("wide.xisf") && why.contains(&format[format.len() - 2..]), "{why}");
+            assert!(why.contains("wide.fits") && why.contains(&format[format.len() - 2..]), "{why}");
         }
     }
 }
@@ -326,17 +327,33 @@ fn unsigned_32_bit_counts_are_calibrated_as_their_16_bit_twin() {
     assert_eq!(run(dir.path(), &wide, &dark).unwrap().0.data, twin.data);
 }
 
-/// An 8-bit light with no scatter leaves a normalized dark as it is.
+/// An 8-bit light with no scatter cannot tell the unit of a float dark that states none: the dark is refused by name. One
+/// that states its scale calibrates.
 #[test]
-fn a_flat_8_bit_light_does_not_divide_a_dark_again() {
+fn a_light_with_no_scatter_refuses_a_dark_of_unstated_scale() {
     let dir = tempfile::tempdir().unwrap();
     let mut l = vec![20.0 * 257.0; W * H];
     l[0] = 30.0 * 257.0;
     let light = write_frame(dir.path(), "light", Format::U8, &l, &[]);
     let d: Vec<f64> = (0..W * H).map(|i| (1000 + i % 11) as f64).collect();
     let dark = write_frame(dir.path(), "dark", Format::FloatUnit, &d, &[]);
-    let (frame, _) = run(dir.path(), &light, &dark).unwrap();
+    let why = run(dir.path(), &light, &dark).map(drop).expect_err("refused").to_string();
+    assert!(why.contains("dark.fits") && why.contains("no noise"), "{why}");
+    let stated = write_frame(dir.path(), "stated", Format::FloatUnit, &d, &[("SLM_FULL", "1.0")]);
+    let (frame, _) = run(dir.path(), &light, &stated).unwrap();
     for (i, &v) in frame.data.iter().enumerate() {
         assert!((f64::from(v) - (l[i] - d[i]) / 65535.0).abs() < 1e-6, "pixel {i}: {v}");
     }
+}
+
+/// The file's own value that stands for 1.0 is the stored one, not the reader's: an XISF bounded 0 to 65535 is in counts.
+#[test]
+fn an_xisf_in_counts_states_its_own_full_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counts.xisf");
+    let counts: Vec<f32> = light_counts().iter().map(|&c| c as f32).collect();
+    write_image_f32(&path, W, H, 1, &counts, &[], OutputFormat::Xisf, XisfBounds::UpTo(65535.0)).unwrap();
+    let file_full = |p: &Path| ScaleFeed::open(p).unwrap().finish().unwrap().file_full;
+    assert_eq!(file_full(&path), Some(65535.0));
+    assert_eq!(file_full(&write_frame(dir.path(), "unit", Format::Xisf, &light_counts(), &[])), Some(1.0));
 }

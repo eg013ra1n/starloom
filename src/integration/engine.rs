@@ -1843,7 +1843,11 @@ fn integrate_flat_inner(
             let counts = scale.told == Told::PixelsUnit && {
                 let flat = pool.install(|| preload_master_plane(&paths[0], scratch_dir, cancel))?;
                 let flat_full = flat.scale.as_ref().map_or(unit, |s| s.full);
-                pool.install(|| near_zero_master_is_counts(data, scale.full, &flat.data, flat_full))
+                pool.install(|| near_zero_master_is_counts(data, scale.full, &flat.data, flat_full)).ok_or_else(|| {
+                    let reason = "its dark or bias states no scale, and the flat has no noise to compare it with".to_string();
+                    tracing::error!(path = %paths[0].display(), reason = %reason, "frame scale cannot be told");
+                    IntegrationError::Scale { path: paths[0].clone(), reason }
+                })?
             };
             let full = if counts { scale.full * 65535.0 } else { scale.full };
             (unit / full) as f32

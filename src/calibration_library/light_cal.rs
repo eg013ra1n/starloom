@@ -109,13 +109,19 @@ fn median_of(v: &mut [f32]) -> f64 {
 
 /// The sample of a dark or bias that stands for 1.0, `light` being the plane it is subtracted from and `light_full` the
 /// sample that stands for 1.0 there. A float master that states no scale and reads by its pixels as the unit range can
-/// be counts near zero (its bias taken off): `astroimage::scale::near_zero_master_is_counts` decides.
-fn subtrahend_full(path: &Path, scale: SampleScale, data: &[f32], light: &[f32], light_full: f64) -> f64 {
-    if scale.told == Told::PixelsUnit && near_zero_master_is_counts(data, scale.full, light, light_full) {
-        tracing::info!(path = %path.display(), "float master near zero read as 16-bit counts");
-        scale.full * 65535.0
-    } else {
-        scale.full
+/// be counts near zero (its bias taken off): `astroimage::scale::near_zero_master_is_counts` decides, or `Err` says why
+/// it cannot.
+fn subtrahend_full(path: &Path, scale: SampleScale, data: &[f32], light: &[f32], light_full: f64) -> Result<f64, String> {
+    if scale.told != Told::PixelsUnit {
+        return Ok(scale.full);
+    }
+    match near_zero_master_is_counts(data, scale.full, light, light_full) {
+        Some(false) => Ok(scale.full),
+        Some(true) => {
+            tracing::info!(path = %path.display(), "float master near zero read as 16-bit counts");
+            Ok(scale.full * 65535.0)
+        }
+        None => Err("it states no scale, and the light has no noise to compare it with".into()),
     }
 }
 
@@ -609,7 +615,7 @@ fn calibrate_light_compute_inner(
     let sub_factor = match (subtrahend, sub) {
         (Some(path), Some(plane)) => {
             let scale = plane.scale.clone().map_err(|why| unknown(path, why))?;
-            to_counts(subtrahend_full(path, scale, &plane.data, &out, light.full))
+            to_counts(subtrahend_full(path, scale, &plane.data, &out, light.full).map_err(|why| unknown(path, why))?)
         }
         _ => 1.0,
     };

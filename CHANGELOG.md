@@ -16,7 +16,7 @@ so calibrated files are made again once. Lights and masters in 16-bit counts giv
 - Lights in float give 0-1 output (counts were written through unscaled before). A dark or bias in another unit is
   converted; one whose scale cannot be read is refused (`IntegrationError::Scale`). A float dark or bias that states no
   scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is
-  subtracted from.
+  subtracted from, and refused when that frame has no scatter to compare with.
 - A master is combined in its first frame's unit, whatever the formats of the others, and a flat's pre-calibration
   master is brought into it. Masters state the stored number that stands for 1.0 (`SLM_FULL`).
 - A calibrated light keeps the camera's `EGAIN` and states `SLM_GAIN`, e- per 1.0 of its own values (the sensor's gain
