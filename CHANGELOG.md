@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**rustafits' `MEASURE_VERSION` 15** (Athenaeum issue #57). The star SNR reads the plane's noise correlation and the
+debayer's shot spreading again, on planes stated mixed or unknown. The measurement, registration and normalization stage
+hashes move with the version they fold; no stage golden checksum moved.
+
 **rustafits reads the pixels** (Athenaeum issue #73). The band reader and `PlaneReader` take their layout, positional
 reads and sample decode from `astroimage::stored`, and a frame that is not read in rows is spilled in its stored values
 (`astroimage::stored`), not in the display reader's. Calibrated frames and masters of plain FITS and of 16-bit integer
