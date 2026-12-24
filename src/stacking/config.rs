@@ -557,16 +557,14 @@ pub fn fold_registration_block(subtree: &mut serde_json::Value, cfg: &AlgorithmC
 
 /// Stage 5 (registration) config subtree, plus
 /// [`crate::star_measure::MEASURE_VERSION`] (Tier C Task 3, ruling
-/// C-6): a mono frame's registration star list can now come straight from
-/// Measure's own accepted PSF fits (`stacking::register::detect::
-/// stars_from_fits`) instead of a fresh detection, so a fitter change —
-/// which changes what those fits SAY — has to re-register every mono set
-/// exactly the way it already re-measures and re-normalizes them (the same
-/// reasoning [`measurement_subtree`]/[`normalization_subtree`] already
-/// follow). The first run after this fold-in re-registers every set once
-/// on purpose, rewriting every `registered` artifact
-/// (perf tier A Task 6a) and re-running every downstream stage that reads
-/// it (Normalize, Integrate).
+/// C-6): every frame's registration star list, mono or OSC, is Measure's
+/// own accepted PSF fits (`stacking::register::detect::stars_from_fits`;
+/// nothing else detects stars), so a fitter change — which changes what
+/// those fits SAY — has to re-register every set exactly the way it already
+/// re-measures and re-normalizes them (the same reasoning
+/// [`measurement_subtree`]/[`normalization_subtree`] already follow),
+/// rewriting every `registered` artifact (perf tier A Task 6a) and
+/// re-running every downstream stage that reads it (Normalize, Integrate).
 ///
 /// It also carries [`crate::stacking::register::align::ALIGN_VERSION`]
 /// (`alignVersion`, robust quad seed RQ-5): what `align` returns for an
@@ -614,12 +612,9 @@ pub fn registration_subtree_with_measure_version(
 
 /// Stage 6 (local normalization, M2) config subtree: the whole
 /// `normalization` block (global output/rejection choice AND the `local`
-/// block — a change to either invalidates a stored `.athln`/reference; this
-/// already covers the PSF model [`crate::stacking::ln::normalize_frame`]
-/// actually hands [`crate::stacking::ln::scale::relative_scale`], which is
-/// `normalization.local.psfModel`) plus `measurement.maxStars` — the ONE
-/// genuinely extra fold-in, since it is the star limit `relative_scale` uses
-/// for both planes but lives under `measurement`, not `normalization`. Also
+/// block — a change to either invalidates a stored `.athln`/reference) plus
+/// `measurement.maxStars` — the star limit LN uses for both planes, which
+/// lives under `measurement`, not `normalization`. Also
 /// [`crate::star_measure::MEASURE_VERSION`]: a change to what the star fit
 /// accepts silently changes every `.athln`, and no config field moves when it
 /// does (ruling R-M4a-15). It also carries
