@@ -7,7 +7,8 @@
 //! from their wings, and stars stop clipping as the seeing softens. The flux of the SAME unclipped stars in every frame
 //! follows the sky's transparency only. The anchor's isolation test reads the fits of its `.athf`, so a star whose fit was
 //! refused is not in it. [`candidates`] also reads `StarFlags::BLEND_NEIGHBOUR` (PD-36, a kept fit beside a star refused
-//! as a blend) as "not isolated"; Measure refuses no blend any more, so it writes no list with that mark.
+//! as a blend) as "not isolated", but nothing sets that mark any more, so a refused blend does not count here (Athenaeum
+//! issue #56).
 //!
 //! Pure logic, no I/O and no weights. The caller (`pipeline/weights.rs::reweigh`, and Athenaeum's run) reads one member's
 //! `.athf` fits at a time and hands the module its [`MemberFrame`]. The flux the ratios read is the list's `signal`: the
