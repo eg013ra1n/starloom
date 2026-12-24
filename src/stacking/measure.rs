@@ -2167,9 +2167,8 @@ mod tests {
         assert_eq!((old.stars_refused, old.refused_by_reason.len()), (0, 0));
     }
 
-    /// The channel build copies the plane's reported `c`, its standard error and its qualifying-star count; a plane
-    /// whose list has fewer than 5 ratios has none of the three (and is at floor), though the module still reports the
-    /// ratios it did find.
+    /// The channel build copies the plane's reported `c`, its standard error and its qualifying-star count; a plane of four
+    /// stars is under ten voters, so it is not measured (and not at floor) and has none of the three.
     #[test]
     fn the_channel_copies_the_planes_c_and_a_plane_without_one_keeps_none_of_the_three() {
         let (data, w, h) = crate::test_support::moffat_fixture_field(7, 1.0, 0.002);
@@ -2182,7 +2181,7 @@ mod tests {
         assert!(p.channel.aperture_stars.unwrap() >= 5);
         assert!(!p.channel.at_floor());
 
-        // Four isolated stars: fewer than 5 ratios, so no `c`.
+        // Four isolated stars: under ten voters, no ring is read, so no `c`.
         let stars = [(100.0, 100.0, 0.2), (300.0, 120.0, 0.25), (500.0, 300.0, 0.2), (650.0, 400.0, 0.3)];
         let mut sparse = crate::test_support::moffat_stars_field(w, h, &stars, 4.24, 4.0, 0.08);
         add_noise(&mut sparse, 0.002, 107);

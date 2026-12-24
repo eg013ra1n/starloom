@@ -2024,7 +2024,7 @@ mod tests {
         let cfg = LocalNormalizationConfig {
             enabled: true,
             scale: 256,
-            // P-13: pre-selection pin (synthetic field has no saturated star); selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin (synthetic field has no saturated star); selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             star_selection: crate::stacking::integrate::LnStarSelection::OFF,
             ..LocalNormalizationConfig::default()
         };
@@ -2287,10 +2287,10 @@ mod tests {
         }
     }
 
-    /// The half-covered fixture shared by the bias guards and the seeds
-    /// test: the reference covers x < `ref_cover`, the member x >= `from`,
-    /// truth R = 1.25*T + 0.03. `seeds` hands the member's own measured
-    /// fits in (the production path), else forced detection.
+    /// The half-covered fixture shared by the bias guards: the reference
+    /// covers x < `ref_cover`, the member x >= `from`, truth
+    /// R = 1.25*T + 0.03. The member's own measured fits are the seeds of
+    /// its scale (the production path).
     fn masked_probe(
         interpolation: crate::resample::Interpolation,
         ref_cover: usize,

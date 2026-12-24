@@ -54,9 +54,12 @@ pub struct CalibratedLightOptions {
     #[serde(default = "default_true")]
     pub debayer_osc: bool,
     /// Also keep the calibrated CFA mosaic beside the debayered output (M4d
-    /// Task 1, ruling R-M4d-1) — the stacking run sets this for an OSC group
-    /// whose drizzle deposits each colour's own samples, and nothing else
-    /// does.
+    /// Task 1, ruling R-M4d-1) — the app's stacking run sets this for every
+    /// OSC group it debayers, whatever drizzle does, and nothing else does:
+    /// Measure reads the frame's one star list on the mosaic's green sites,
+    /// and a Bayer drizzle deposits from it. This crate's own `calibrate`
+    /// stage does not read the field: it keeps the mosaic of every frame it
+    /// debayers.
     ///
     /// **Run-internal, never on the wire** (`#[serde(skip)]`, which also
     /// keeps it out of the generated TypeScript): a host command has no say

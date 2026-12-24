@@ -1847,7 +1847,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean uniformly-scaled field must match");
@@ -1918,7 +1918,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean uniformly-scaled field must match");
@@ -1932,7 +1932,7 @@ mod tests {
         );
         let via_prepared = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("the same prepared reference must match the same target");
@@ -1966,7 +1966,7 @@ mod tests {
         let t = std::time::Instant::now();
         let r = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean uniformly-scaled field must match");
@@ -2016,7 +2016,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a majority-clean field must still match");
@@ -2047,7 +2047,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect_err("a starless target cannot produce 20 matched pairs");
@@ -2146,7 +2146,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean field differing only in seeing must still match");
@@ -2252,7 +2252,7 @@ mod tests {
         }
     }
 
-    // ---- M4c ruling R-M4c-9: the barycentre second matching pass -------
+    // ---- Pairing the two lists: one window, then a pass at twice the radius (ruling C-2) -------
 
     fn present(v: &[(f64, f64)]) -> Vec<Option<(f64, f64)>> {
         v.iter().map(|&p| Some(p)).collect()
@@ -2383,7 +2383,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean uniformly-scaled field must match");
@@ -2426,7 +2426,7 @@ mod tests {
             4.0,
             0.3,
             true,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean field with a smooth scale gradient must match");
@@ -2469,7 +2469,7 @@ mod tests {
             4.0,
             0.3,
             false,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean field with a smooth scale gradient must match");
@@ -2482,7 +2482,7 @@ mod tests {
             4.0,
             0.3,
             true,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("a clean field with a smooth scale gradient must match");
@@ -2556,7 +2556,7 @@ mod tests {
                 4.0,
                 0.3,
                 true,
-                // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+                // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
                 LnStarSelection::OFF,
             )
             .expect("a uniformly-scaled field must match even at this noise level");
@@ -2612,7 +2612,7 @@ mod tests {
             4.0,
             0.3,
             true,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
         )
         .expect("24 stars still clear MIN_MATCHES");
@@ -2704,9 +2704,7 @@ mod tests {
 
     /// Ruling C-2: `choose_pairing_widened` fires its second, wider pass
     /// only when pass 1 covers less than [`LN_BARYCENTRE_PASS_THRESHOLD`] of
-    /// the mapped fits, and the larger pairing wins — the same contract
-    /// [`choose_pairing`] has for its own (barycentre) second pass, minus
-    /// the barycentre tree this path has none of.
+    /// the mapped fits, and the larger pairing wins.
     #[test]
     fn choose_pairing_widened_runs_pass_two_when_pass_one_covers_too_little() {
         let grid = grid_positions(51);
@@ -2714,8 +2712,7 @@ mod tests {
         let (ref_tree, ref_map) = tree_over(&ref_fits);
 
         // 5 px is outside the 4 px window (emptying pass 1) but well inside
-        // the widened 8 px one — same displacement the barycentre-pass test
-        // above uses, for the same reason.
+        // the widened 8 px one.
         let walked: Vec<(f64, f64)> = grid.iter().map(|&(x, y)| (x + 5.0, y)).collect();
         let tgt = present(&walked);
 
@@ -2810,31 +2807,14 @@ mod tests {
         let identity = identity_map();
         let r = relative_scale_from_seeds(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean field must match");
         assert!((r.scale - 1.0 / 1.1).abs() < 0.02, "scale {}", r.scale);
     }
 
-    /// **Ruling C-12 (Tier C Task 2 fix round 2)**, the "per-β test becomes
-    /// a 'seeds at one β' test" — this test replaces
-    /// `a_target_beta_far_from_the_references_default_is_no_longer_biased`
-    /// (ruling C-10's own pin). The diagnostics round (ruling C-11) found
-    /// C-10's per-β reference fix never closed the real ~5% residual — the
-    /// actual cause was a Moffat fit's `signal` not being warp-invariant —
-    /// so `relative_scale_from_seeds` now throws the source fits' own β
-    /// away entirely and always re-fits at the reference's DEFAULT β on
-    /// the warped plane. Two source fit lists that differ ONLY in their
-    /// own β (10.0 vs 4.0 — the exact mismatch C-10 needed a per-β
-    /// reference to fix) must therefore produce numerically IDENTICAL
-    /// results: a seed carries position only, so the source fit's β is
-    /// invisible to this function. The reference itself is prepared at a
-    /// β (10.0) that neither source list agrees with, so a leak of the
-    /// source's own β would show up as a difference between the two
-    /// results — ruling C-14's removal of C-10's per-β machinery (the
-    /// review's M2) leaves this pin as the thing that guards the property
-    /// that machinery existed for.
+    /// A frame with no fits at all is `TooFewMatches` with 0 matches.
     #[test]
     fn relative_scale_from_seeds_is_too_few_matches_on_an_empty_list() {
         let stars = star_grid(33);
@@ -2860,7 +2840,7 @@ mod tests {
             0.3,
             false,
             None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect_err("no fits at all cannot produce 20 matched pairs");
@@ -2888,13 +2868,13 @@ mod tests {
 
         let plain = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean uniformly-scaled field must match");
         let (diag_result, diag) = against_with_diag(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("the diag variant must succeed identically");
@@ -2909,13 +2889,13 @@ mod tests {
         let identity = identity_map();
         let plain_seeds = relative_scale_from_seeds(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("seeds must match");
         let (diag_seeds_result, diag_seeds) = relative_scale_from_seeds_with_diag(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("the diag variant must succeed identically");
@@ -2949,7 +2929,7 @@ mod tests {
         let identity = identity_map();
         let (plain, breakdown) = relative_scale_from_seeds_with_breakdown(
             &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
-            // P-13: pre-selection pin; selection is pinned by the_selection_runs_on_the_detection_and_the_seeds_path.
+            // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean uniformly-scaled field must match");

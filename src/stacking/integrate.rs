@@ -903,8 +903,7 @@ pub(crate) struct CoverageOptions {
 /// field FWHMs, in the grid's pixels) and uniqueness (two fits within the radius leave the star unmatched), signals
 /// divided by `ADU_SCALE` - so under the PSF weight family the set a frame was weighed on is the set the gain is read on
 /// (outside the family no frame is weighed on the set, PD-19 b: the set is still the gain's). That holds for the paired
-/// gain and the master's common PSF SNR as well: both follow the set as PD-30 widened it (D2c review m1), the rescued
-/// stars included, never D2b's narrower one.
+/// gain and the master's common PSF SNR as well: both read the voters the set reads, extended ones included.
 ///
 /// `c_stand_in` is `match_member`'s: a fit's `signal` is multiplied by it (a plane at floor (i) carries no `c` in its fits).
 /// [`common_psf_snr`] hands 1.0 (the master's own figure, each fit as stored); the paired gain hands each side the stand-in

@@ -1,7 +1,7 @@
 //! On-disk record of the star fits Measure's PSF fitter accepted for one
-//! frame PLANE (Tier C Task 1, spec §2.2.1) — a fixed-width binary sidecar
-//! Normalize (Task 2) and Register (Task 3) will read back instead of
-//! re-detecting the same stars a second time.
+//! FRAME (Tier C Task 1, spec §2.2.1) — a fixed-width binary sidecar
+//! Register, the weights' common star set and Normalize read back instead
+//! of re-detecting the same stars a second time.
 //!
 //! One [`StarFit`] per record, every field narrowed from the in-memory
 //! `f64` to a little-endian `f32` (16 × 4 bytes: the 13 fit numbers, the
@@ -18,12 +18,11 @@
 //! 0.5 % — an `f32`'s ~7 decimal digits are not the limiting precision
 //! anywhere this file is read.
 //!
-//! One file per (frame, plane): a frame's planes can carry different star
-//! counts (an OSC frame's R/G/B fits independently), and the fixed header
-//! below has no per-plane sub-count to express more than one plane in a
-//! single file — `stacking::run` writes `<stem>.p<plane>.athf` per plane
-//! and one `stacking_artifacts` row per plane (the caller's artifact kind for a frame plane's fits), keyed on
-//! the same measurement hash as the frame's `metrics` row.
+//! One file per frame, `<stem>.p0.athf`: a frame has one star list, shared by
+//! its channels (an OSC frame's is measured on its mosaic's green sites). The
+//! `.p0` is left from the time every plane had a list of its own. The app's
+//! run keeps one `stacking_artifacts` row for it, keyed on the same
+//! measurement hash as the frame's `metrics` row.
 
 use std::io::{Read, Write};
 use std::path::Path;
