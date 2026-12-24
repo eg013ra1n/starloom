@@ -1573,7 +1573,11 @@ pub(crate) fn integrate_planes<'g>(
             on_band: progress.engine.on_band,
             on_combine: progress.engine.on_combine,
         };
-        let out = integrate_stack(&src, &params, recipe, pool, cancel, engine_progress, io)?;
+        let mut out = integrate_stack(&src, &params, recipe, pool, cancel, engine_progress, io)?;
+        if !coverage.count {
+            // counted only to mark the uncovered pixels NaN: a whole plane nobody reads
+            out.coverage = None;
+        }
         outputs.push(out);
         output_pairs_out.push(output_pairs);
     }
