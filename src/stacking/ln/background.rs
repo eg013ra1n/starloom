@@ -12,9 +12,10 @@
 //! present pixels is simply not a sample, and the membrane penalty continues
 //! the surface over it.
 //!
-//! `low_clip`/`high_clip_rel` of the cleaning are the clipping thresholds of
-//! math §4.2 in the pipeline's normalized units (float32 in [0, 1], ADU /
-//! 65535). Controller ruling (2026-09-10): "0.85 relative to the maximum" is
+//! `high_clip_rel` of the cleaning is the upper clipping threshold of math
+//! §4.2 in the pipeline's normalized units (float32 in [0, 1], ADU / 65535).
+//! There is no low threshold: a dark sky stands around 0, and a tile cut there
+//! reads it high; dead pixels are left to the tile's own sigma clip. Controller ruling (2026-09-10): "0.85 relative to the maximum" is
 //! read as 0.85 of the representable maximum — near-saturation for a 16-bit
 //! camera — not of the plane's own maximum. The plane-maximum reading clips
 //! an entire flat, star-less plane (its maximum IS the background), and a
@@ -29,7 +30,7 @@
 //! item C5, ruling C-29, 2026-09-20 — do not re-propose it). `clip_and_bin`
 //! fused `clean_plane`'s two passes into a `LN_BIN = 4` reduction
 //! (clip-then-bin: the hot-pixel rescue and the `[low_clip, high_clip]`
-//! clip applied per SOURCE pixel exactly as below, then the survivors of
+//! clip of that time applied per SOURCE pixel exactly as below, then the survivors of
 //! each 4×4 block averaged) and had the cell loop gather bins instead of
 //! pixels. It is genuinely much faster — `background_ms` 83 → 15 on a 4-wide
 //! pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of
@@ -104,23 +105,20 @@ pub const MEMBRANE_PENALTY_REL: f64 = 1e-2;
 const MAD_TO_SIGMA_F64: f64 = 1.4826;
 
 /// The pixel cleaning both models share (unchanged from the cell model):
-/// the hot-pixel pass and the `[low_clip, high_clip_rel]` clip, with the
+/// the hot-pixel pass and the `high_clip_rel` clip, with the
 /// 2026-09-10 ruling that 0.85 is 0.85 of full scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CleaningParams {
     /// Radius, in pixels, of the neighbourhood the hot-pixel rescue looks at.
     pub hot_radius: usize,
-    /// Pixels below this value are clipped out of the tile, in normalized units.
-    pub low_clip: f32,
     /// Pixels above this fraction of full scale (1.0 normalized) are clipped out of the tile.
     pub high_clip_rel: f32,
 }
 
-/// The cleaning both background models use: hot-pixel radius 2 px, low clip 4.5e-5 and high clip 0.85 of full
-/// scale (normalized units).
+/// The cleaning both background models use: hot-pixel radius 2 px and high clip 0.85 of full scale (normalized
+/// units).
 pub const CLEANING: CleaningParams = CleaningParams {
     hot_radius: 2,
-    low_clip: 4.5e-5,
     high_clip_rel: 0.85,
 };
 
@@ -417,7 +415,7 @@ fn measure_tile(
                 }
             }
             max = max.max(v);
-            if v >= p.low_clip && v <= high {
+            if v <= high {
                 s.vals.push(v);
             }
         }
@@ -1339,7 +1337,7 @@ mod tests {
                             continue;
                         }
                         max = max.max(c);
-                        if c >= p.low_clip && c <= p.high_clip_rel {
+                        if c <= p.high_clip_rel {
                             vals.push(c);
                         }
                     }
@@ -1540,10 +1538,50 @@ mod tests {
     fn a_plane_with_no_present_pixel_is_refused() {
         let (w, h) = (256usize, 256usize);
         let r = BackgroundModel::fit(
-            TileTable::measure(&vec![0.0f32; w * h], w, h, &CLEANING, None),
+            TileTable::measure(&vec![f32::NAN; w * h], w, h, &CLEANING, None),
             256,
         );
         assert_eq!(r.err(), Some(BackgroundRefusal::NoSamples));
+    }
+
+    /// Athenaeum #72: a dark sky stands around 0, and every finite pixel of it
+    /// is a sample. Gaussian noise of 8 ADU about +2 ADU, one pixel in 101 dead
+    /// (far below the sky): each tile reads the level, neither lifted by a cut
+    /// at zero (which would read about +6 ADU) nor pulled down by the dead ones.
+    #[test]
+    fn a_dark_sky_around_zero_reads_its_level_in_every_tile() {
+        let (w, h) = (128usize, 96usize);
+        let adu = 1.0f32 / 65535.0;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (a, b) = (uniform(), uniform());
+                let gauss = (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos();
+                if i % 101 == 0 {
+                    -500.0 * adu
+                } else {
+                    (2.0 + 8.0 * gauss as f32) * adu
+                }
+            })
+            .collect();
+        let table = TileTable::measure(&plane, w, h, &CLEANING, None);
+        assert_eq!(table.tiles.len(), 12);
+        for tile in &table.tiles {
+            // the median of 1024 samples of sigma 8 has a sigma of 0.31 ADU
+            assert!(
+                (tile.value / adu - 2.0).abs() < 1.2,
+                "tile at {},{}: {} ADU",
+                tile.x0,
+                tile.y0,
+                tile.value / adu
+            );
+        }
     }
 
     /// L-4: a knot cell needs 8 accepted samples. Seven sample tiles in one

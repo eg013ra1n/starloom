@@ -91,7 +91,7 @@
       "method": "auto"
     },
     "minWeight": 0.005,
-    "rangeLow": 0.0,
+    "rangeLow": null,
     "rangeHigh": null,
     "writeRejectionMaps": false,
     "largeScale": {

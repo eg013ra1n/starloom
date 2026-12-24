@@ -57,7 +57,10 @@ pub struct IntegrationConfig {
     /// The weight floor (spec §6.2): a frame whose lowest per-channel
     /// normalized weight falls below this is dropped from the group.
     pub min_weight: f64,
-    /// Range rejection on the raw pixel value: reject `raw <= range_low`.
+    /// Range rejection on the raw pixel value: reject `raw <= range_low`; `None` (the default) rejects nothing for
+    /// being low. A calibrated sample below zero is noise around a dark sky, and a pixel a registered frame does not
+    /// cover is NaN, so no floor is needed. `Some(0.0)` is for frames already aligned in another program, whose black
+    /// borders are written as 0.
     pub range_low: Option<f64>,
     /// Reject `raw >= range_high`; `None` until the user turns it on.
     pub range_high: Option<f64>,
@@ -75,7 +78,7 @@ impl Default for IntegrationConfig {
             combination: Combination::Average,
             rejection: RejectionChoice::Auto,
             min_weight: 0.005,
-            range_low: Some(0.0),
+            range_low: None,
             range_high: None,
             write_rejection_maps: false,
             large_scale: LargeScaleRejection::default(),
@@ -630,8 +633,9 @@ pub const SNR_GAIN_VERSION: u32 = 3;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
-/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19).
-pub const INTEGRATE_VERSION: u32 = 2;
+/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 3 = no range floor by
+/// default: a sample at or below zero enters the combine (Athenaeum #72).
+pub const INTEGRATE_VERSION: u32 = 3;
 
 /// The `reason` of the gain's and the master figure's warns names "under 20 paired"; the count it names is the module's.
 const _: () = assert!(COMMON_MIN_STARS == 20);
@@ -2685,7 +2689,7 @@ mod tests {
         assert_eq!(d.combination, Combination::Average);
         assert_eq!(d.rejection, RejectionChoice::Auto);
         assert_eq!(d.min_weight, 0.005);
-        assert_eq!(d.range_low, Some(0.0));
+        assert_eq!(d.range_low, None);
         assert_eq!(d.range_high, None);
         assert!(!d.write_rejection_maps);
         assert_eq!(d.large_scale, LargeScaleRejection::default());

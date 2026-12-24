@@ -2260,6 +2260,80 @@ mod tests {
         assert!((v - 0.4).abs() < 1e-6, "use_rejection=false v={v}");
     }
 
+    #[test]
+    fn samples_below_zero_reach_the_drizzle_through_the_engine_bitmaps() {
+        use crate::integration::banded::BandSource;
+        use crate::integration::combine::{IntegrationRecipe, Rejection};
+        use crate::integration::engine::{integrate_stack, EngineProgress, StackParams};
+        use crate::integration::io_policy::IoPolicy;
+        use crate::integration::stats::NormalizationPair;
+        use crate::storage_class::StorageClass;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = write_mono(dir.path(), "f0.fits", W, H, &uniform(W, H, -0.002));
+        let p1 = write_mono(dir.path(), "f1.fits", W, H, &uniform(W, H, -0.004));
+        let stems = vec!["f0".to_string(), "f1".to_string()];
+        let set = RejBitmapSet::create(&dir.path().join("rej"), &stems, W, H, 1).unwrap();
+
+        // The engine's own bits, at the shipped range settings.
+        let shipped = crate::stacking::integrate::IntegrationConfig::default();
+        let source = BandSource::open(&[p0.clone(), p1.clone()], dir.path(), 1).unwrap();
+        let pairs = [NormalizationPair::IDENTITY; 2];
+        let sink = set.plane_sink(0);
+        let params = StackParams {
+            rejection: &pairs,
+            output: &pairs,
+            weights: &[1.0, 1.0],
+            range_low: shipped.range_low.map(|v| v as f32),
+            range_high: shipped.range_high.map(|v| v as f32),
+            rejection_maps: false,
+            local: None,
+            local_for_rejection: false,
+            local_for_output: false,
+            rejection_bits: Some(&sink),
+            forced_rejection: None,
+            coverage: false,
+            empty_as_nan: false,
+        };
+        let stack = integrate_stack(
+            &source,
+            &params,
+            IntegrationRecipe::average(Rejection::None),
+            &pool(),
+            &AtomicBool::new(false),
+            EngineProgress { on_band: &|_, _, _, _| {}, on_combine: &|_, _, _, _| {} },
+            IoPolicy {
+                band_budget_bytes: 1 << 20,
+                read_concurrency: 1,
+                storage: StorageClass::Local,
+                prefetch_local: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(stack.rejected_low, 0);
+
+        let map = identity_map();
+        let weight = [1.0f64];
+        let pair = identity_pair();
+        let (rej0, rej1) = (set.path(0).to_path_buf(), set.path(1).to_path_buf());
+        let frame = |path, rej| DrizzleFrame {
+            path,
+            map: &map,
+            weight: &weight,
+            output_pair: &pair,
+            ln: None,
+            rej: Some(rej),
+            cfa: None,
+        };
+        let frames = [frame(&p0, &rej0), frame(&p1, &rej1)];
+        let measure = MeasureOptions::for_test(9_000);
+        let mut input = base_input(&frames, &measure);
+        input.use_rejection = true;
+        let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
+        let v = out.data[(H * input.scale as usize / 2) * W * input.scale as usize + W * input.scale as usize / 2];
+        assert!((v + 0.003).abs() < 1e-6, "v={v}");
+    }
+
     // ── (e) sharpening: sub-pixel-dithered drizzle with a small drop
     // recovers a sharper (lower FWHM) star than the coarse drop_shrink=1.0
     // "shift-and-add" case, on the same output grid. ──

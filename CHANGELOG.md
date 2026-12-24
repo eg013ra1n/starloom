@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**No sample is dropped for being at or below zero** (Athenaeum issue #72). A calibrated sample below zero is noise around
+a dark sky; dropping it lifted the background of a narrowband stack and weakened faint signal.
+
+- `IntegrationConfig::default().range_low` is `None` (was `Some(0.0)`). Set it to 0 for frames already aligned in another
+  program, whose black borders are written as 0: without it they enter the combine. `INTEGRATE_VERSION` 3.
+- The local normalization's tile cleaning has no low clip (was 4.5e-5 of full scale): every finite pixel up to the high
+  clip enters its tile, whose own sigma clip deals with dead pixels. `LN_MODEL_VERSION` 7, which moves the normalization
+  stage hash.
+
+API: `CleaningParams::low_clip` is gone.
+
 **Every frame enters by its own scale** (Athenaeum issue #70; needs rustafits' `scale` module and `MEASURE_VERSION` 14).
 `MEASURE_STAGE_VERSION` 9 (8 was never released) and `LIGHT_CAL_VERSION` 2, which now enters the calibration stage hash,
 so calibrated files are made again once. Lights and masters in 16-bit counts give the same pixel bytes as before.
