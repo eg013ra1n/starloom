@@ -5,9 +5,8 @@
 //! channels, so the group has one set, not one per plane. Why a set: a frame's PSF-family weight reads its total
 //! starlight (`TFlux`, `TMeanFlux`). That total follows the seeing: clipped stars carry most of it and are extrapolated
 //! from their wings, and stars stop clipping as the seeing softens. The flux of the SAME unclipped stars in every frame
-//! follows the sky's transparency only. The anchor's isolation test reads the fits of its `.athf`, so a star whose fit was
-//! refused is not in it. [`candidates`] also reads `StarFlags::BLEND_NEIGHBOUR` (PD-36, a kept fit beside a star refused
-//! as a blend) as "not isolated", but nothing sets that mark any more, so a refused blend does not count here (Athenaeum
+//! follows the sky's transparency only. The anchor's isolation test reads the fits of its `.athf`. A star whose fit was
+//! refused is not in that list, a refused blend included, so it does not count as a neighbour (measured in Athenaeum
 //! issue #56).
 //!
 //! Pure logic, no I/O and no weights. The caller (`pipeline/weights.rs::reweigh`, and Athenaeum's run) reads one member's
@@ -193,9 +192,8 @@ fn flux_fit(f: &StarFit) -> bool {
 /// The anchor's candidate stars in group coordinates: a `flux_fit` of weight 1 by the stored flags (every voter of a
 /// whole list; the voters carrying `StarFlags::BLOCK` when the list is not whole or when `group_binds`, so like is
 /// compared with like: an unbound anchor counts all its voters, a bound member holds only its block at weight 1, spec
-/// 5.4), no other anchor fit (of any flag) within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the frame's `fwhm_px`, no
-/// [`crate::star_measure::StarFlags::BLEND_NEIGHBOUR`] mark (a fit the blend refusal removed from the list lay within that
-/// same radius, and Measure set the mark from the same width, PD-36), and the background-limited aperture SNR
+/// 5.4), no other anchor fit (of any flag) within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the frame's `fwhm_px`, and the
+/// background-limited aperture SNR
 /// `signal / (noise * sqrt(area))` at least [`CORRECTION_MIN_SNR`]. `group_binds` is "any member of the group is not
 /// whole". Candidates keep the anchor's fit order.
 pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate> {
@@ -227,9 +225,8 @@ pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate>
         if signal / (anchor.noise * fit.area.sqrt()) < CORRECTION_MIN_SNR {
             continue;
         }
-        // The fit itself is always within the radius: isolated means it is the only one. A fit the blend refusal removed
-        // from the list (so from this tree) counts as another one: Measure marked its neighbours (Plan D D3, PD-36).
-        if tree.within(pts[k].0, pts[k].1, isolation).len() != 1 || fit.flags.blend_neighbour() {
+        // The fit itself is always within the radius: isolated means it is the only one.
+        if tree.within(pts[k].0, pts[k].1, isolation).len() != 1 {
             continue;
         }
         let (x, y) = anchor.map.forward_exact(fit.x, fit.y);
@@ -1223,80 +1220,6 @@ mod tests {
         // A plane with no noise or no FWHM has no isolation radius or SNR to judge by: no candidates, never a panic.
         assert!(candidates(&MemberFrame { noise: 0.0, ..plane(&fits, &map, f) }, false).is_empty());
         assert!(candidates(&MemberFrame { fwhm_px: f64::NAN, ..plane(&fits, &map, f) }, false).is_empty());
-    }
-
-    /// Plan D D3 (PD-36): a candidate-worthy anchor fit that carries `BLEND_NEIGHBOUR` is not a candidate (the bit is read by
-    /// the one test in the isolation loop, not by `flux_fit`), and the same fit without it is.
-    #[test]
-    fn a_blend_neighbour_is_not_a_candidate() {
-        let f = 3.0;
-        let area = AREA_PER_FWHM2 * f * f;
-        let bright = 500.0 * NOISE * area.sqrt();
-        let map = identity();
-        let fits_with = |bit: StarFlags| {
-            vec![
-                fit_at(100.0, 100.0, bright, area, f, V),
-                fit_at(300.0, 100.0, bright, area, f, V | bit), // the one under test, alone in 6 F
-                fit_at(500.0, 100.0, bright, area, f, V),
-            ]
-        };
-        let xs = |fits: &[StarFit]| candidates(&plane(fits, &map, f), false).iter().map(|c| c.x).collect::<Vec<f64>>();
-        assert_eq!(xs(&fits_with(StarFlags::default())), vec![100.0, 300.0, 500.0]);
-        assert_eq!(xs(&fits_with(StarFlags::BLEND_NEIGHBOUR)), vec![100.0, 500.0], "marked");
-        // An extended voter is a voter; marked, it is out all the same.
-        assert_eq!(xs(&fits_with(StarFlags::BLEND_NEIGHBOUR | StarFlags::EXTENDED)), vec![100.0, 500.0], "marked and extended");
-    }
-
-    /// Plan D D3 (PD-36), the equivalence: the candidates of a D3 fit list (the Blend-refused fit absent, its neighbours
-    /// marked by Measure's `mark_blend_neighbours` at 6 x the plane's `fwhm_px`) are the candidates of the same list with the
-    /// refused fit put back and no bit (d2d's isolation, where it was a kept fit). What holds is PD-36's: the bit isolates
-    /// the refused fit's neighbours, so a kept fit within 6 F of one is no candidate in either list, and one at 6.1 F is in
-    /// both. It does not hold that every refused fit has a kept partner, so none is a candidate in d2d: the Blend's partner
-    /// is another seed, and on runB 0124 62 / 38 / 21 refused fits WERE candidates at fdafa818 (D3 removes them by design,
-    /// PD-10). The fixture gives each refused fit a kept partner 4 F away, so here it is no candidate in d2d either.
-    #[test]
-    fn candidates_of_a_d3_list_are_those_of_the_list_with_the_refused_fits_put_back() {
-        let f = 3.0;
-        let area = AREA_PER_FWHM2 * f * f;
-        let bright = 500.0 * NOISE * area.sqrt();
-        let ok = V;
-        let (mut d2d, mut d3): (Vec<StarFit>, Vec<StarFit>) = (Vec::new(), Vec::new());
-        let mut refused: Vec<(f64, f64)> = Vec::new();
-        for i in 0..4 {
-            let (x, y) = (100.0 + 400.0 * i as f64, 100.0);
-            let r = fit_at(x, y, bright, area, f, ok);
-            d2d.push(r);
-            refused.push((x, y));
-            for kept in [
-                fit_at(x + 4.0 * f, y, bright, area, f, ok), // its partner: in the contour
-                fit_at(x - 5.9 * f, y, bright, area, f, ok), // just inside the isolation radius
-                fit_at(x, y + 6.1 * f, bright, area, f, ok), // just outside
-            ] {
-                d2d.push(kept);
-                d3.push(kept);
-            }
-        }
-        // Three stars nothing refused is near: candidates in both.
-        for j in 0..3 {
-            let g = fit_at(100.0 + 300.0 * j as f64, 800.0, bright, area, f, ok);
-            d2d.push(g);
-            d3.push(g);
-        }
-        crate::star_measure::fit::mark_blend_neighbours(
-            &mut d3,
-            &refused,
-            CORRECTION_ISOLATION_PER_FIELD_FWHM * f,
-        );
-        assert_eq!(
-            d3.iter().filter(|g| g.flags.blend_neighbour()).count(),
-            8,
-            "the partner and the 5.9 F star of each"
-        );
-        let map = identity();
-        let run = |fits: &[StarFit]| candidates(&plane(fits, &map, f), false);
-        let (want, got) = (run(&d2d), run(&d3));
-        assert_eq!(want.len(), 4 + 3, "the 6.1 F stars and the free three");
-        assert_eq!(got, want);
     }
 
     #[test]

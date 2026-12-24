@@ -53,9 +53,9 @@ pub const FITS_ARTIFACT_VERSION: u16 = 4;
 /// (`ap_sum` and `snr`: NaN where the fit has none; `snr` is the vote SNR the
 /// shape voters are chosen on, `weight` the fit's weight under the star limit)
 /// — plus the flags byte ([`StarFit::flags`], bit 0 saturated, bit 1 β at its
-/// cap, bit 2 extended, bit 3 sibling point, bit 4 blend neighbour, bit 5
-/// voter, bit 6 block, bit 7 Gaussian: `StarFlags` values 1 to 128, all eight
-/// bits the build names). The byte held `0` in every file written before Plan A
+/// cap, bit 2 extended, bit 3 sibling point, bit 4 unused (was blend neighbour), bit 5
+/// voter, bit 6 block, bit 7 Gaussian: `StarFlags` values 1 to 128, of which
+/// the build names all but 16). The byte held `0` in every file written before Plan A
 /// Task 4, so such a file reads as no flags. The effective width, the screen's
 /// SNR and σ_d are not stored; a decoded fit has them `None`.
 /// Fields are written/read individually (never a `#[repr(C)]` cast), so
