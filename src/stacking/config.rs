@@ -625,6 +625,8 @@ pub fn registration_subtree_with_measure_version(
 /// does (ruling R-M4a-15). It also carries
 /// [`crate::stacking::ln::LN_MODEL_VERSION`] (`lnModelVersion`): a change in
 /// what an existing config's LN model produces moves the hashes the same way.
+/// `integration.rangeLow` / `rangeHigh` are in it when set: the LN reference is
+/// integrated within them ([`crate::stacking::ln::reference::build_reference`]).
 pub fn normalization_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     let mut subtree = normalization_subtree_with_measure_version(cfg, MEASURE_VERSION);
     fold_measure_stage_version(&mut subtree, MEASURE_STAGE_VERSION);
@@ -650,6 +652,12 @@ pub fn normalization_subtree_with_measure_version(
         "lnModelVersion": crate::stacking::ln::LN_MODEL_VERSION,
     });
     fold_registration_block(&mut subtree, cfg);
+    // the reference is integrated within the group's own range; a bound that is off adds nothing
+    for (key, bound) in [("rangeLow", cfg.integration.range_low), ("rangeHigh", cfg.integration.range_high)] {
+        if let Some(bound) = bound {
+            subtree[key] = serde_json::json!(bound);
+        }
+    }
     subtree
 }
 
@@ -901,6 +909,22 @@ mod tests {
     use super::*;
     use crate::test_support::capture_logs;
     use crate::integration::stats::ScaleEstimator;
+
+    /// The LN reference is integrated within the group's range, so a bound set after a first run (Range low 0 for
+    /// frames with black borders) must not read the reference made without it.
+    #[test]
+    fn the_range_bounds_are_on_the_normalization_hash_only_when_set() {
+        let off = AlgorithmConfig::default();
+        let (mut low, mut high) = (off.clone(), off.clone());
+        low.integration.range_low = Some(0.0);
+        high.integration.range_high = Some(0.9);
+        let base = normalization_subtree(&off);
+        assert!(base.get("rangeLow").is_none() && base.get("rangeHigh").is_none());
+        assert_eq!(normalization_subtree(&low)["rangeLow"], 0.0);
+        assert_eq!(normalization_subtree(&high)["rangeHigh"], 0.9);
+        assert_eq!(measurement_subtree(&low), measurement_subtree(&off));
+        assert_eq!(registration_subtree(&low), registration_subtree(&off));
+    }
 
     /// Task 14: `normalization.local.psfModel` (the one fit has no model choice) is accepted on decode and dropped,
     /// whatever its shape; the config reads as if it had never been there and does not write it back.

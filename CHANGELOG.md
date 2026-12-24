@@ -17,6 +17,8 @@ a dark sky; dropping it lifted the background of a narrowband stack and weakened
   stage hash.
 
 - The LN reference marks the pixels no member covers NaN for every caller, never 0.
+- `range_low` and `range_high`, when set, are on the normalization stage's key: the LN reference is integrated within
+  them, and a bound set after a first run used to read the reference made without it.
 
 API: `CleaningParams::low_clip` is gone; `build_reference` no longer takes `empty_as_nan`.
 
