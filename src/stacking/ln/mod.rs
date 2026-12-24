@@ -1513,6 +1513,28 @@ mod tests {
         );
     }
 
+    /// Athenaeum issue #58: every node of the `A` grid is the global scale plus the spline read at the node's own pixel, exactly;
+    /// the last node of an axis, which lies past the plane, is read at the last pixel. The surface slopes in x and in y, so a
+    /// node read anywhere else reads another value.
+    #[test]
+    fn a_grid_samples_the_spline_at_every_nodes_own_pixel() {
+        let (gw, gh) = LnGrid::grid_dims(GRID_W, GRID_H, GRID_STRIDE);
+        let nodes: Vec<(f64, f64)> =
+            (0..20).map(|k| (60.0 + (k % 5) as f64 * 220.0, 50.0 + (k / 5) as f64 * 220.0)).collect();
+        let dx: Vec<f64> = nodes.iter().map(|&(x, y)| linear_residual(x) + 0.02 * (y / GRID_H as f64 - 0.5)).collect();
+        let spline = ThinPlateSpline::fit(&nodes, &dx, &vec![0.0; nodes.len()], 0.0).expect("a 5x4 node grid must be fittable");
+        let (a, used) = a_grid(Some(&spline), TEST_SCALE, gw, gh, GRID_STRIDE, GRID_W, GRID_H);
+        assert!(used, "the sampled surface is well inside the safety band");
+        assert!((gw - 1) * GRID_STRIDE > GRID_W - 1 && (gh - 1) * GRID_STRIDE > GRID_H - 1, "the last nodes lie past the plane");
+        assert_eq!(a.len(), gw * gh);
+        for j in 0..gh {
+            for i in 0..gw {
+                let (x, y) = ((i * GRID_STRIDE).min(GRID_W - 1) as f64, (j * GRID_STRIDE).min(GRID_H - 1) as f64);
+                assert_eq!(a[j * gw + i], (TEST_SCALE + spline.displacement(x, y).0) as f32, "node ({i}, {j})");
+            }
+        }
+    }
+
     /// A surface that leaves the safety band is refused AS A WHOLE: the
     /// channel keeps the constant `A`, never a partially-clamped grid.
     #[test]

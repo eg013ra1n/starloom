@@ -4743,6 +4743,39 @@ mod tests {
         assert_eq!(out.stats.snr_gain[0].to_bits(), (m / s).sqrt().to_bits());
     }
 
+    /// Athenaeum issue #58: a best sub with four single-pixel defects per star (the master rejects them, the sub's registered
+    /// read keeps them) still pairs the set's stars, and its gain is the clean sub's within 5 %.
+    #[test]
+    fn a_best_sub_full_of_defects_keeps_the_clean_gain() {
+        let set = vec![Some(gain_set())];
+        let run = |best_hot_pixels: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            gain_run(&gain_frames(dir.path(), &GainSpec { best_hot_pixels, ..GainSpec::default() }), Some(&set))
+        };
+        let ((clean, _), (full, log)) = (run(0), run(4 * gain_set().len()));
+        assert!(paired_of(&log) >= COMMON_MIN_STARS, "{log}");
+        let (a, b) = (clean.stats.snr_gain[0], full.stats.snr_gain[0]);
+        assert!(a > 0.0 && (b / a - 1.0).abs() < 0.05, "gain {a} of the clean sub, {b} with the defects\n{}", measured_lines(&log));
+    }
+
+    /// Athenaeum issue #58: an undersampled field (stars Measure reads at 2.5 to 3 px) pairs the set's stars, and its gain is the
+    /// well-sampled field's within 5 %: the frames, their weights and their noise are the same, and a gain in signal-to-noise
+    /// over one set of stars does not read how wide the stars are.
+    #[test]
+    fn an_undersampled_field_pairs_and_keeps_its_gain() {
+        let set = vec![Some(gain_set())];
+        let run = |field_width: f64| {
+            let dir = tempfile::tempdir().unwrap();
+            let frames = gain_frames(dir.path(), &GainSpec { field_width, ..GainSpec::default() });
+            let (out, log) = gain_run(&frames, Some(&set));
+            (frames[GAIN_BEST].measurement.channels[0].fwhm_px.expect("Measure reads the sub"), out.stats.snr_gain[0], log)
+        };
+        let ((_, wide, _), (own, narrow, log)) = (run(1.0), run(0.6));
+        assert!(own > 2.5 && own < 3.0, "undersampled: Measure reads {own}");
+        assert!(paired_of(&log) >= COMMON_MIN_STARS, "{log}");
+        assert!(wide > 0.0 && (narrow / wide - 1.0).abs() < 0.05, "gain {wide} at 4.2 px, {narrow} at {own}\n{}", measured_lines(&log));
+    }
+
     /// Spec 5.6: `SNR_GAIN_VERSION` is 3, and a gain measured now says so.
     #[test]
     fn snr_gain_version_is_3() {

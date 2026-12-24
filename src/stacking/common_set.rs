@@ -554,6 +554,36 @@ mod tests {
         assert!(set.len() < cands.len(), "the scenario drops a star");
     }
 
+    /// Athenaeum issue #58: the set and its fluxes read the list's `signal`, never a fit's aperture sum. A group whose sums are
+    /// scaled, missing or negative gives the candidates, the matches and the outcome of the same group with every sum at the
+    /// model's signal.
+    #[test]
+    fn a_common_set_never_reads_the_aperture_sum() {
+        let world = sky(120, 23);
+        let t = [1.0, 0.9, 0.8, 1.1, 0.95, 0.7, 1.0, 0.85, 1.05, 0.9];
+        let members: Vec<_> = t
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| {
+                let shot = Shot { clip: 30.0, seed: 70 + k as u64, ..Shot::new(t, 2.5 + 0.1 * k as f64) };
+                (fits_of(&world, &shot), shot.fwhm, if k == 0 { 1.25 } else { 1.0 })
+            })
+            .collect();
+        let mut twin = members.clone();
+        for f in &mut twin[0].0 {
+            f.ap_sum *= 0.8;
+        }
+        twin[0].0[12].ap_sum = f64::NAN;
+        for f in &mut twin[3].0 {
+            f.ap_sum = -1.0;
+        }
+        twin[6].0[20].ap_sum = f64::NAN;
+        let (cands, usable, out) = run(&members, 0);
+        assert!([(0, 12), (3, 12), (6, 20)].iter().all(|&(k, j)| members[k].0[j].flags == V), "the stars touched are voters");
+        assert!(measured(&out).0.len() >= COMMON_MIN_STARS);
+        assert_eq!(run(&twin, 0), (cands, usable, out));
+    }
+
     const W: f64 = 2000.0;
     const H: f64 = 1500.0;
     const NOISE: f64 = 1e-3;

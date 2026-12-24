@@ -2191,6 +2191,72 @@ mod tests {
         assert_eq!((q.channel.aperture_correction, q.channel.aperture_se, q.channel.aperture_stars), (None, None, None));
     }
 
+    /// Athenaeum issue #58: a mono file's one channel reads the truth of its field (150 Moffat stars of FWHM 4.24 on a sky of
+    /// 0.08, noise 0.002): the size, the star count, the width, the round shape, the noise, the sky and its scale, the
+    /// background residual's N* and M*, the sums, the weights and both noise scales.
+    #[test]
+    fn a_mono_frames_channel_reads_the_truth() {
+        let (data, w, h) = crate::test_support::moffat_fixture_field(7, 1.0, 0.002);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_planes(dir.path(), "mono.fits", &[&data], w, h);
+        let (m, fits) =
+            measure_frame_full(&path, None, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false), None).unwrap();
+        assert_eq!((m.width, m.height, m.channels.len()), (w, h, 1));
+        let c = &m.channels[0];
+        assert!(fits.len() >= 120 && c.stars_fitted >= 120.0 && c.stars_detected >= fits.len(), "fitted {}", c.stars_fitted);
+        assert_eq!(m.min_stars(), fits.len());
+        let (fwhm, own) = (2.3548 * 1.8, c.fwhm_px.unwrap());
+        assert!((own - fwhm).abs() < 0.1 * fwhm, "fwhm {own}");
+        assert!(c.eccentricity.unwrap() < 0.15, "eccentricity {:?}", c.eccentricity);
+        assert_eq!(c.noise_source, NoiseSource::Mrs);
+        assert!((c.noise - 0.002).abs() < 0.1 * 0.002, "noise {}", c.noise);
+        assert!((c.median - 0.08).abs() < 0.001, "median {}", c.median);
+        assert!((c.scale - 0.002).abs() < 0.1 * 0.002, "scale {}", c.scale);
+        assert!((c.n_star - 0.002).abs() < 0.15 * 0.002, "N* {}", c.n_star);
+        assert!(c.m_star > 0.0 && c.tflux > 0.0 && c.tmean_flux > 0.0, "{c:?}");
+        assert!(c.psf_signal_weight > 0.0 && c.psf_signal_weight.is_finite(), "{}", c.psf_signal_weight);
+        assert!(c.psf_snr > 0.0 && c.snr_weight > 0.0, "{} {}", c.psf_snr, c.snr_weight);
+        assert!(c.noise_scale_low > 0.0 && c.noise_scale_high > 0.0, "{} {}", c.noise_scale_low, c.noise_scale_high);
+    }
+
+    /// Athenaeum issue #58: a higher detection threshold fits fewer stars, and the PSF Signal Weight moves with the list by less
+    /// than three times. The field's faint stars stand under 20 sigma in the matched filter and over 6.
+    #[test]
+    fn the_psf_signal_weight_barely_moves_with_the_detection_threshold() {
+        let (data, w, h) = crate::test_support::moffat_fixture_field(7, 0.08, 0.002);
+        let at = |detection_threshold: f64| {
+            let opts = MeasureOptions { detection_threshold, ..MeasureOptions::for_test(9_000) };
+            measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None).remove(0).measurement.channel
+        };
+        let (low, high) = (at(6.0), at(20.0));
+        assert!(high.stars_fitted < low.stars_fitted, "{} fits at 20, {} at 6", high.stars_fitted, low.stars_fitted);
+        let r = high.psf_signal_weight / low.psf_signal_weight;
+        assert!(r > 1.0 / 3.0 && r < 3.0, "the weight at 20 over the weight at 6: {r}");
+    }
+
+    /// Athenaeum issue #58: a measured plane (ten voters or more, a width) with fewer than 5 isolated stars is at the floor: it
+    /// reports no `c`, no error of it and no star count, in the channel and in the plane's own figures. Four isolated stars,
+    /// and eight pairs 15 px apart that no isolation test passes.
+    #[test]
+    fn a_plane_at_floor_keeps_no_c_no_error_and_no_count() {
+        let (w, h) = (768, 512);
+        let mut stars: Vec<(f64, f64, f64)> = vec![(80.3, 90.6, 0.25), (690.4, 420.2, 0.3), (400.7, 60.1, 0.22), (90.5, 430.9, 0.28)];
+        for k in 0..8 {
+            let (x, y) = (170.0 + (k % 4) as f64 * 130.0, 160.0 + (k / 4) as f64 * 150.0);
+            stars.push((x + 0.3, y + 0.6, 0.2 + 0.02 * k as f64));
+            stars.push((x + 15.3, y + 0.2, 0.18 + 0.02 * k as f64));
+        }
+        let mut data = crate::test_support::moffat_stars_field(w, h, &stars, 4.24, 4.0, 0.08);
+        add_noise(&mut data, 0.002, 99);
+        let p = measure_planes(&[&data], w, h, &MeasureOptions::for_test(9_000), sm::PixelNoise::White, None).remove(0).measurement;
+        let c = &p.channel;
+        let voters = p.fits.iter().filter(|f| f.flags.voter()).count();
+        assert!(voters >= sm::MIN_VOTERS && c.fwhm_px.is_some(), "a measured plane: {voters} voters, {:?}", c.fwhm_px);
+        assert!(c.at_floor(), "{c:?}");
+        assert_eq!((c.aperture_correction, c.aperture_se, c.aperture_stars), (None, None, None));
+        assert_eq!((p.aperture_correction, p.aperture_se, p.aperture_stars), (None, None, None));
+    }
+
     /// A plane with no star at all measures with zero weight and no figure (not 0.0).
     #[test]
     fn a_starless_plane_measures_with_zero_weight() {

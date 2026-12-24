@@ -2750,6 +2750,24 @@ mod tests {
         assert_eq!(pairs.len(), grid.len());
     }
 
+    /// Athenaeum issue #58: the coverage that keeps pass 1 is counted on the target's own fits, however many more stars the
+    /// reference has. 17 of the target's 20 stars pair in place (85 %, over the threshold) and the wider pass, which would
+    /// pair the 3 that moved 5 px, is not taken.
+    #[test]
+    fn choose_pairing_widened_counts_coverage_on_the_targets_own_fits() {
+        let grid = grid_positions(54);
+        let (ref_tree, ref_map) = tree_over(&present(&grid));
+        let mut stars: Vec<(f64, f64)> = grid[..20].to_vec();
+        for star in &mut stars[17..] {
+            star.0 += 5.0;
+        }
+        let tgt = present(&stars);
+        assert_eq!(pair_positions(&ref_tree, &ref_map, &tgt, 8.0).len(), 20, "the wider pass would pair them all");
+
+        let (pairs, pass) = choose_pairing_widened(&ref_tree, &ref_map, &tgt, 4.0);
+        assert_eq!((pass, pairs.len()), (1, 17));
+    }
+
     #[test]
     fn choose_pairing_widened_ties_keep_pass_one() {
         let grid = grid_positions(53);
@@ -3146,6 +3164,33 @@ mod tests {
         assert_eq!(with_diag, plain);
         assert_eq!(diag.len(), plain.selected);
         assert!(diag.iter().all(|d| d.ref_x < WIDTH as f64 / 2.0 + 4.0));
+    }
+
+    /// Athenaeum issue #58: through the scale call, a star above 0.75 of the plane's measured maximum is left out of the scale.
+    /// Without a selection the field's six bright stars are measured; the default one drops them all and the scale is still
+    /// the field's.
+    #[test]
+    fn a_saturated_star_is_left_out_of_the_scale() {
+        let (reference, target) = saturated_pair(41);
+        let (rn, tn) = (noise_of(&reference), noise_of(&target));
+        let prepared = PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
+        let seeds = measure_like_fits(&target, WIDTH, HEIGHT);
+        let run = |selection: LnStarSelection| {
+            let inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
+            relative_scale_from_seeds_with_diag(
+                &prepared, &seeds, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+            )
+            .expect("the field must match")
+        };
+        let bright: Vec<(f64, f64, f64)> = star_grid(41).into_iter().step_by(10).collect();
+        let bright_in = |diag: &[ScaleMatchDiag]| {
+            diag.iter().filter(|d| bright.iter().any(|b| (d.ref_x - b.0).hypot(d.ref_y - b.1) < 3.0)).count()
+        };
+        let (_, all) = run(LnStarSelection::OFF);
+        assert!(bright_in(&all) >= 5, "the bright stars are measured when nothing is selected: {}", bright_in(&all));
+        let (r, kept) = run(LnStarSelection::default());
+        assert_eq!(bright_in(&kept), 0, "relative saturation drops them");
+        assert!((r.scale - 1.25).abs() < 0.02, "scale {}", r.scale);
     }
 
     #[test]
