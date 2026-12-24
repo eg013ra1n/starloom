@@ -5,7 +5,8 @@
 
 use std::sync::atomic::AtomicBool;
 
-use super::banded::{BandPlanes, BandSource, PlaneKind};
+use super::banded::{BandPlanes, BandSource};
+use astroimage::stored::SampleKind;
 use super::IntegrationError;
 
 /// Receives one band's per-frame rejection bits from `integrate_stack` (spec
@@ -81,8 +82,8 @@ pub trait FrameSource: Sync {
     fn height(&self) -> usize;
     /// The number of frames.
     fn frame_count(&self) -> usize;
-    /// How each frame's stored bytes decode, one [`PlaneKind`] per frame.
-    fn plane_kinds(&self) -> Vec<PlaneKind>;
+    /// How each frame's stored bytes decode, one [`SampleKind`] per frame.
+    fn plane_kinds(&self) -> Vec<SampleKind>;
     /// Source bytes one row of every frame costs (drives the band budget).
     fn bytes_per_row(&self) -> usize;
     /// How many rows of every frame fit in `budget_bytes` of memory, at least one.
@@ -116,7 +117,7 @@ impl FrameSource for BandSource {
     fn frame_count(&self) -> usize {
         BandSource::frame_count(self)
     }
-    fn plane_kinds(&self) -> Vec<PlaneKind> {
+    fn plane_kinds(&self) -> Vec<SampleKind> {
         BandSource::plane_kinds(self)
     }
     fn bytes_per_row(&self) -> usize {

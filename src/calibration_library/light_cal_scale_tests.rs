@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::fits_writer::{write_image_f32, OutputFormat, XisfBounds};
-use crate::integration::banded::{fits_info_from_reader, unit_card, ScaleFeed};
+use crate::integration::banded::{unit_card, ScaleFeed};
+use astroimage::stored::Layout;
 use astroimage::BayerPattern;
 use std::sync::atomic::AtomicBool;
 
@@ -261,9 +262,9 @@ fn a_zip_entry_and_its_file_give_one_record() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_frame(dir.path(), "light", Format::I16, &light_counts(), &[]);
     let bytes = std::fs::read(&path).unwrap();
-    let info = fits_info_from_reader(&mut &bytes[..]).unwrap();
+    let layout = Layout::read(&mut &bytes[..]).unwrap();
     let plane = preload_master_plane(&path, dir.path(), &AtomicBool::new(false)).unwrap();
-    let mut entry = ScaleFeed::fits(&info, BayerPattern::None, false, None);
+    let mut entry = ScaleFeed::fits(&layout, BayerPattern::None, false, None);
     for (k, block) in plane.data.chunks(W * 3).enumerate() {
         entry.push(k * W * 3, block);
     }
@@ -356,4 +357,41 @@ fn an_xisf_in_counts_states_its_own_full_scale() {
     let file_full = |p: &Path| ScaleFeed::open(p).unwrap().finish().unwrap().file_full;
     assert_eq!(file_full(&path), Some(65535.0));
     assert_eq!(file_full(&write_frame(dir.path(), "unit", Format::Xisf, &light_counts(), &[])), Some(1.0));
+}
+
+/// A synthetic bias is stated in DN: flats that hold their 16-bit counts as XISF floats in the unit range give the
+/// master the same flats give in counts (Athenaeum issue #73).
+#[test]
+fn a_synthetic_bias_is_taken_off_float_xisf_flats_in_dn() {
+    let dir = tempfile::tempdir().unwrap();
+    let counts: Vec<f64> = (0..W * H).map(|i| 20000.0 + (i % 11) as f64 * 10.0).collect();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let master = |format: Format, tag: &str| {
+        let paths = [
+            write_frame(dir.path(), &format!("{tag}a"), format, &counts, &[]),
+            write_frame(dir.path(), &format!("{tag}b"), format, &counts, &[]),
+        ];
+        let out = crate::integration::engine::integrate_flat(
+            &paths,
+            &crate::integration::engine::FlatPrecal::SyntheticBias(500.0),
+            crate::integration::combine::IntegrationRecipe::average(crate::integration::combine::Rejection::None),
+            &pool,
+            dir.path(),
+            &AtomicBool::new(false),
+            crate::integration::engine::EngineProgress { on_band: &|_, _, _, _| {}, on_combine: &|_, _, _, _| {} },
+            crate::integration::io_policy::IoPolicy {
+                band_budget_bytes: 1 << 20,
+                read_concurrency: 1,
+                storage: crate::storage_class::StorageClass::Local,
+                prefetch_local: false,
+            },
+        )
+        .unwrap();
+        let full = crate::integration::engine::frame_scale(&paths[0], dir.path(), &AtomicBool::new(false)).unwrap().full;
+        out.data.iter().map(|&v| f64::from(v) / full).collect::<Vec<_>>()
+    };
+    let (in_counts, in_xisf) = (master(Format::I16, "i"), master(Format::Xisf, "x"));
+    for (i, (a, b)) in in_counts.iter().zip(&in_xisf).enumerate() {
+        assert!((a - b).abs() < 1e-6, "pixel {i}: {a} vs {b}");
+    }
 }

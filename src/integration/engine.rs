@@ -4,7 +4,7 @@
 //! compile-time constant. Parallelism: rayon over the pixels of the current
 //! band via the shared image pool.
 
-use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
+use super::banded::{dn_per_sample, BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use super::combine::{self, combine_pixel, IntegrationRecipe};
 use super::io_policy::IoPolicy;
 use super::registered_source::RegisteredSource;
@@ -183,7 +183,7 @@ pub enum FlatPrecal {
         /// What the master's samples are worth ([`preload_master_plane`](crate::calibration_library::light_cal::preload_master_plane)).
         scale: SampleScale,
     },
-    /// One constant, in the unit of the first flat, subtracted from every pixel.
+    /// One constant in DN, subtracted from every pixel of the flats in the first one's unit.
     SyntheticBias(f32),
     /// Nothing is subtracted.
     None,
@@ -1837,6 +1837,14 @@ fn integrate_flat_inner(
 
     // Every frame in the unit of the first one, the pre-calibration master too.
     let (units, unit) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    let synthetic;
+    let precal = match precal {
+        FlatPrecal::SyntheticBias(dn) => {
+            synthetic = FlatPrecal::SyntheticBias((f64::from(*dn) / pool.install(|| dn_per_sample(&paths[0]))?) as f32);
+            &synthetic
+        }
+        other => other,
+    };
     let precal_unit = match precal {
         FlatPrecal::MasterFrame { data, scale, .. } => {
             // A float master near zero that states no scale: the first flat is the frame it is subtracted from.
@@ -1997,7 +2005,7 @@ mod tests {
     use super::*;
     use crate::fits_writer::write_fits_f32;
     use crate::integration::band_budget::MIN_BUDGET_BYTES;
-    use crate::integration::banded::PlaneKind;
+    use astroimage::stored::SampleKind;
     use crate::integration::combine::{IntegrationRecipe, Rejection};
     use crate::integration::storage_class::StorageClass;
     use std::sync::atomic::AtomicBool;
@@ -2621,7 +2629,7 @@ mod tests {
             fn width(&self) -> usize { self.width }
             fn height(&self) -> usize { self.height }
             fn frame_count(&self) -> usize { 1 }
-            fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le] }
+            fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le] }
             fn bytes_per_row(&self) -> usize { self.width * 4 }
             fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
                 (budget_bytes / (self.width * 4).max(1)).max(1)
@@ -4412,7 +4420,7 @@ mod tests {
         fn width(&self) -> usize { self.width }
         fn height(&self) -> usize { self.height }
         fn frame_count(&self) -> usize { self.n }
-        fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le; self.n] }
+        fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le; self.n] }
         fn bytes_per_row(&self) -> usize { self.width * 4 * self.n }
         fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
             (budget_bytes / (self.width * 4 * self.n).max(1)).max(1)
@@ -4598,7 +4606,7 @@ mod tests {
             fn width(&self) -> usize { self.width }
             fn height(&self) -> usize { self.height }
             fn frame_count(&self) -> usize { 1 }
-            fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le] }
+            fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le] }
             fn bytes_per_row(&self) -> usize { self.width * 4 }
             fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
                 (budget_bytes / (self.width * 4).max(1)).max(1)

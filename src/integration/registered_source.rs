@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use tracing::{debug, warn};
 
-use super::banded::{BandPlanes, PlaneKind};
+use super::banded::BandPlanes;
+use astroimage::stored::SampleKind;
 use super::plane_reader::PlaneReader;
 use super::source::FrameSource;
 use super::IntegrationError;
@@ -484,8 +485,8 @@ impl FrameSource for RegisteredSource {
     fn frame_count(&self) -> usize {
         self.frames.len()
     }
-    fn plane_kinds(&self) -> Vec<PlaneKind> {
-        vec![PlaneKind::F32Le; self.frames.len()]
+    fn plane_kinds(&self) -> Vec<SampleKind> {
+        vec![SampleKind::F32Le; self.frames.len()]
     }
     fn bytes_per_row(&self) -> usize {
         self.frames.len() * self.width * 4
@@ -850,7 +851,7 @@ mod tests {
         assert!(src
             .plane_kinds()
             .iter()
-            .all(|k| matches!(k, PlaneKind::F32Le)));
+            .all(|k| matches!(k, SampleKind::F32Le)));
         assert!(matches!(
             src.set_plane(1),
             Err(IntegrationError::BadInput(_))

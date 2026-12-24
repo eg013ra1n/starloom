@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**rustafits reads the pixels** (Athenaeum issue #73). The band reader and `PlaneReader` take their layout, positional
+reads and sample decode from `astroimage::stored`, and a frame that is not read in rows is spilled in its stored values
+(`banded::read_samples`), not in the display reader's. Calibrated frames and masters of plain FITS and of 16-bit integer
+XISF are unchanged bit for bit. What moved:
+
+- A float XISF sample is exactly the stored f32 (it went through x 65535 and back); a master built from float XISF
+  frames holds their stored values and states that unit (`SLM_FULL`).
+- A master built from 8-bit XISF, or 8-bit FITS that is not read in rows (gzipped, tile-compressed, in an extension),
+  holds 0..255 counts, as one built from plain 8-bit FITS does. A synthetic bias is taken off as before.
+- A 16-bit FITS that is not read in rows and carries a `BZERO` / `BSCALE` other than the usual ones is no longer clamped
+  to 0..65535: it reads as its plain twin.
+
+API: `banded::PlaneKind` is `astroimage::stored::SampleKind`; `FitsInfo`, `probe_fits` and `fits_info_from_reader` are
+gone (`astroimage::stored::{Reader, Layout}`); `ScaleFeed::fits` takes a `Layout`.
+
 **No sample is dropped for being at or below zero** (Athenaeum issue #72). A calibrated sample below zero is noise around
 a dark sky; dropping it lifted the background of a narrowband stack and weakened faint signal.
 

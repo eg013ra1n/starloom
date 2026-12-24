@@ -1139,13 +1139,13 @@ pub(crate) fn file_domain(
     reader: &PlaneReader,
     gain: Option<f64>,
 ) -> Result<(sm::Domain, Option<sm::raw::RawFrame>), IntegrationError> {
-    use crate::integration::banded::PlaneKind;
+    use astroimage::stored::SampleKind;
     match reader.kind() {
-        PlaneKind::F32Be { .. } | PlaneKind::F64Be { .. } | PlaneKind::F32Le => {
+        SampleKind::F32Be { .. } | SampleKind::F64Be { .. } | SampleKind::F32Le => {
             let gain_e_per_unit = gain.or_else(|| header_gain_per_unit(path));
             Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None))
         }
-        PlaneKind::U8 { .. } | PlaneKind::I16Be { .. } | PlaneKind::I32Be { .. } => {
+        SampleKind::U8 { .. } | SampleKind::I16Be { .. } | SampleKind::I32Be { .. } => {
             let mut frame = sm::raw::read_raw_frame(path).map_err(|e| {
                 error!(path = %path.display(), error = %format!("{e:#}"), "measure: the raw frame could not be read");
                 IntegrationError::Decode(format!("{}: {e:#}", path.display()))
