@@ -52,7 +52,8 @@ const POINT_SOURCE_MATCH_PER_FIELD_FWHM: f64 = 0.5;
 
 /// The least number of stars a frame's light is read on: the least at which a median outvotes one wrong star.
 const SHARED_MIN_STARS: usize = 3;
-/// The most times the predicted-SNR set and the ratio are read again (they settle in two or three).
+/// The cap on the rounds the predicted-SNR set and the ratio are read again: a stop for a set that swaps one star back and
+/// forth, not a threshold (real lists settle in two or three).
 const SHARED_MAX_ROUNDS: usize = 5;
 
 /// One member frame, as the module reads it. Nothing is owned: the caller keeps one member's fits resident at a time.

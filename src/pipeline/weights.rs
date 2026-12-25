@@ -244,7 +244,7 @@ pub(crate) fn weigh(
     let mut report = WeightsReport::new(settings);
 
     // The members: included, measured (ten voters or more), weighed, registered. A frame under ten voters is no member of
-    // the anchor comparison (its few voters would count against the set's presence); under the PSF family it is weighed apart
+    // the anchor comparison (it has no FWHM to match at); under the PSF family it is weighed apart
     // (issue #38), as Athenaeum's reweigh does.
     let members: Vec<usize> = finished
         .frames
@@ -361,11 +361,14 @@ fn reweigh(
                     let Some(cf) = cf else {
                         m.channels.iter_mut().for_each(|ch| ch.common_stars = Some(0));
                         sparse.push(i);
-                        tracing::warn!(path = %frame.file.display(), "weights: no star shared with the anchor");
-                        warn_user(ctx, &format!(
-                            "{}: under 3 stars shared with the anchor frame; weighed as a frame that was not measured",
-                            frame.file.display()
-                        ));
+                        // With no lit member at all the group is told once, after the loop.
+                        if !shared.is_empty() {
+                            tracing::warn!(path = %frame.file.display(), "weights: no star shared with the anchor");
+                            warn_user(ctx, &format!(
+                                "{}: under 3 stars shared with the anchor frame; weighed as a frame that was not measured",
+                                frame.file.display()
+                            ));
+                        }
                         continue;
                     };
                     // The weight is read once per frame, on the list's own noise (the green sites' for an OSC frame), and
@@ -383,6 +386,10 @@ fn reweigh(
                     paired.push(cf.paired);
                 }
                 members = lit;
+                if shared.is_empty() {
+                    tracing::warn!(candidates = positions.len(), fallback = "measure_time", "weights: no frame shares stars with the anchor");
+                    warn_user(ctx, "no frame shares 3 stars with the anchor frame; the weights keep the Measure-time values");
+                }
             }
             Some(positions)
         }

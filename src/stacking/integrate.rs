@@ -732,7 +732,7 @@ pub struct GroupStats {
     pub snr_gain: Vec<f64>,
     /// Which formula [`Self::snr_gain`] was measured with:
     /// [`SNR_GAIN_VERSION`] for the paired SNR factor above (`1` = over every
-    /// star of the two images, v0.7.0; `2` = over the anchor star set;
+    /// star of the two images, v0.7.0; `2` = over the stars nine tenths of the frames had;
     /// `3` = the one yardstick: each side's own list, weight-1 voters, no width hint; `4` = the positions are the
     /// anchor's candidate stars).
     /// A stats document stored before v0.7.0 has no such key and reads `0`: its
@@ -903,9 +903,9 @@ pub(crate) struct CoverageOptions {
 /// stored flags; finite positive `signal` and `area`), else `None`. This IS [`common_set::match_member`] through an identity map - the set's own
 /// matching rule, radius (`POINT_SOURCE_MATCH_PX`, `POINT_SOURCE_MATCH_PER_FIELD_FWHM` x the larger of the two images'
 /// field FWHMs, in the grid's pixels) and uniqueness (two fits within the radius leave the star unmatched), signals
-/// divided by `ADU_SCALE` - so under the PSF weight family the set a frame was weighed on is the set the gain is read on
-/// (outside the family no frame is weighed on the set, PD-19 b: the set is still the gain's). That holds for the paired
-/// gain and the master's common PSF SNR as well: both read the voters the set reads, extended ones included.
+/// divided by `ADU_SCALE`. The frame weight reads the same candidates its own way (`common_set::member_light`: aperture
+/// sums, any unclipped matched fit), so its stars are not the gain's. The paired gain and the master's common PSF SNR both
+/// read voters, extended ones included.
 ///
 /// `c_stand_in` is `match_member`'s: a fit's `signal` is multiplied by it (a plane at floor (i) carries no `c` in its fits).
 /// [`common_psf_snr`] hands 1.0 (the master's own figure, each fit as stored); the paired gain hands each side the stand-in
@@ -1164,8 +1164,8 @@ fn registered_sub_crop(
 /// outside its footprint, and TFlux sums over the stars in the rectangle,
 /// so the areas must match.
 ///
-/// Since v2 (Plan D D1b, PD-3) each PSF SNR is read over the group's frame-common
-/// star set only ([`GroupInput::common_stars`], the grid's coordinates, minus the
+/// Since v2 (Plan D D1b, PD-3) each PSF SNR is read over the group's one star
+/// set only (since v4 the anchor's candidates) ([`GroupInput::common_stars`], the grid's coordinates, minus the
 /// crop's origin): a star counts when it is matched and usable in BOTH crops
 /// ([`paired_common_snr`]), the gain is `√` of the ratio of the two powers. A
 /// clipped star, a blend or a wider PSF's extra flux outside the set cannot move
@@ -1303,7 +1303,7 @@ fn common_positions<'a>(input: &GroupInput<'a>, p: usize) -> Option<&'a [(f64, f
         .filter(|set| !set.is_empty())
 }
 
-/// The "no positions" line of a plane without a anchor star set. The integrate side tells the two causes apart
+/// The "no positions" line of a plane without an anchor star set. The integrate side tells the two causes apart
 /// by [`GroupInput::common_stars`] itself: `None` = the group was never reweighed (no aligned member, the LN reference
 /// builder, the probes) - a configuration, not a fault, so a `debug!`; `Some` with the plane's entry
 /// `None` (or empty) = the plane fell back at the reweigh, which warned and put a run warning on it already - kept at

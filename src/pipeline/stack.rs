@@ -13,8 +13,8 @@
 //! 3. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
 //!    square root of its sky ([`pick_ln_anchor`](crate::stacking::run_helpers::pick_ln_anchor)), picked over the
 //!    members that are left;
-//! 4. the group is integrated ([`integrate_group`]) in the registration reference's grid with the frame-common star
-//!    set the reweigh found, the rejection-bitmap set Athenaeum creates for large-scale rejection (and for drizzle), and
+//! 4. the group is integrated ([`integrate_group`]) in the registration reference's grid with the anchor's stars
+//!    the reweigh found, the rejection-bitmap set Athenaeum creates for large-scale rejection (and for drizzle), and
 //!    the rejection maps when `integration.writeRejectionMaps` is set and they fit a quarter of the machine's memory;
 //! 5. the master light is written with the standard cards of Athenaeum's `build_master_light_cards` (the anchor's
 //!    copy-through cards, `NCOMBINE`, the weighted `EXPTIME`, `DATE-OBS`/`DATE-END`), the registration reference's
