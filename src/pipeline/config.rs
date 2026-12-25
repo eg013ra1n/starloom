@@ -250,7 +250,7 @@ mod tests {
 
     /// Task 6's pins (`every_preset_stage_subtree_is_pinned` in Athenaeum's core), copied: calibration, measurement,
     /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too (the
-    /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5 again 5 → 6 (Task 14) and again 7 → 8 (issue #50) and 8 → 9 (issue #77), which the subtree folds; the registration pins with
+    /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5 again 5 → 6 (Task 14) and again 7 → 8 (issue #50) and 8 → 9 (issue #77) and 9 → 10, with `starSelection.saturation` gone (issue #80), which the subtree folds; the registration pins with
     /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
     /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
     /// defaults to 6, Task 11b, fix round 11bx; the measurement, registration and normalization pins again with rustafits'
@@ -258,9 +258,9 @@ mod tests {
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "4cfc1b8eb69ae321", "8fa382765af1698f"),
-            ("FastPreview", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "cce20aea4d45cc5f", "1deb20045e7640e4"),
-            ("MaximumQuality", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "dcdf846097ce14ab", "e4c03016a31b4ee2"),
+            ("Default", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "4cfc1b8eb69ae321", "b3a3795c7c849c19"),
+            ("FastPreview", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "cce20aea4d45cc5f", "578a676dac854ba3"),
+            ("MaximumQuality", "f4aaa9659b9f1dc9", "b97ae672a0be009f", "dcdf846097ce14ab", "e73f6e250f464cd4"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Local normalization leaves out the stars the sensor clipped** (Athenaeum issue #80). Measure marks a star that hit the
+sensor's limit on the frame's own pixels; the scale fit did not read the mark. It looked for clipped stars on the
+resampled plane, at 0.75 of the plane's maximum, where most of them no longer show. A star marked in the frame's list now
+gives no pair, on every colour plane, and stays a neighbour in the other stars' fits; a star marked in the list of a frame
+the reference is integrated from gives none either. `LN_MODEL_VERSION` 10, which moves the normalization hash, so every
+`.athln` is made again once.
+
+- Gone with the old cut: `LnStarSelection::saturation` (a stored value is ignored), `SaturationMask`, the
+  reference-frames map with its file and functions (`build_reference_saturation`, `write_reference_saturation`,
+  `read_reference_saturation` and the rest), `TileStat::max` and the plane maximum of the tile table.
+- New: `ln::clipped_stars`, `PreparedReferenceChannel::mark_clipped`, `ScaleResult::saturated`;
+  `LnReferenceForDetection::build` and `build_masked` take the clipped stars' places in the reference.
+- The normalize report is version 4: `referenceSaturation` left it. Older reports are still read.
+
 **Local normalization drops disagreeing star pairs at Chauvenet's limit** (Athenaeum issue #77). The robust fit of the
 matched stars' flux ratios used a limit of 0.3, a value taken from another program; it is now `LN_RCR_LIMIT`, 0.5, the
 published criterion (Maples et al. 2018). A few more pairs are dropped (on 24 mono and 24 one-shot-colour frames 60 and

@@ -825,14 +825,6 @@ pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
         );
         sel.max_stars = clamped;
     }
-    if !(sel.saturation >= 0.5) || sel.saturation > 1.0 {
-        let clamped = if sel.saturation > 1.0 { 1.0 } else { 0.5 };
-        warn!(
-            value = sel.saturation,
-            clamped, "stacking config: LN starSelection.saturation out of range; clamped"
-        );
-        sel.saturation = clamped;
-    }
 }
 
 /// [`MeasurementConfig::detection_threshold`] into
@@ -1015,7 +1007,7 @@ mod tests {
         cfg.normalization.local.scale_mode = None;
         cfg.normalization.local.scale = 700;
         cfg.normalization.local.grid_size = 0;
-        cfg.normalization.local.star_selection.saturation = 2.0;
+        cfg.normalization.local.star_selection.max_stars = 9000;
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg.registration.tps_smoothing, MIN_TPS_SMOOTHING);
         assert_eq!(cfg.integration.large_scale.protected_layers, MAX_PROTECTED_LAYERS);
@@ -1024,7 +1016,7 @@ mod tests {
         assert_eq!(cfg.normalization.local.scale_mode, Some(crate::stacking::integrate::LnScaleMode::Fixed));
         assert_eq!(cfg.normalization.local.scale, 768, "700 px snaps to the nearest supported size");
         assert_eq!(cfg.normalization.local.grid_size, crate::stacking::ln::MIN_GRID_SIZE);
-        assert_eq!(cfg.normalization.local.star_selection.saturation, 1.0);
+        assert_eq!(cfg.normalization.local.star_selection.max_stars, 5000);
         let once = cfg.clone();
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg, once);

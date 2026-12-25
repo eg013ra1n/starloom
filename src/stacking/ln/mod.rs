@@ -65,15 +65,11 @@ pub use background::{
     shared_refit, BackgroundModel, BackgroundRefusal, CleaningParams, PairSurfaces, Surface,
     TileNoise, TileStat, TileTable, CLEANING,
 };
-pub use selection::{rank_candidates, Candidates, SaturationMask, SelectionRule, SelectionSide};
+pub use selection::{rank_candidates, Candidates, SelectionRule, SelectionSide};
 pub use grid::{LnFrameGrids, LnGrid};
-pub use reference::{
-    accumulate_reference_saturation, build_reference, build_reference_saturation, read_reference,
-    read_reference_saturation, read_reference_saturation_masks, reference_saturation_mask,
-    write_reference, write_reference_saturation, LnReference,
-};
+pub use reference::{build_reference, read_reference, write_reference, LnReference};
 pub use scale::{
-    relative_scale, relative_scale_from_seeds, relative_scale_from_seeds_with_breakdown,
+    clipped_stars, relative_scale, relative_scale_from_seeds, relative_scale_from_seeds_with_breakdown,
     relative_scale_from_seeds_with_diag, ln_fit_options, PreparedReferenceChannel, ScaleInputs, ScaleMatchDiag, ScaleResult,
     SeedFilterBreakdown, LN_BARYCENTRE_PASS_THRESHOLD, LN_LOCAL_SCALE_MIN_STARS,
     LN_LOCAL_SCALE_SMOOTHING_SIGMAS, LN_RCR_LIMIT,
@@ -93,8 +89,14 @@ pub use scale::{
 /// cleaning, every finite pixel up to the high clip enters its tile (Athenaeum
 /// #72); 8 = the target's refit stops at the pairs the scale uses, so the
 /// common aperture's FWHM is the median over those (Athenaeum #50); 9 = the matched
-/// pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`] (Athenaeum #77); bump it again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 9;
+/// pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`] (Athenaeum #77); 10 = the stars the sensor clipped, by the
+/// SATURATED flags of the frame's list and of the lists of the reference's frames, give no pair, in place of the cut at a
+/// fraction of the plane's maximum and of 4's map (Athenaeum #80); bump it again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 10;
+
+/// How far from a reference star (px) a frame's star, mapped by its registration, may lie and still be that star: the
+/// pairing's radius, and the one a clipped star of a reference frame claims its reference star with.
+pub const LN_MATCH_RADIUS_PX: f64 = 4.0;
 
 /// What [`normalize_frame`] is given to seed the relative-scale step with: the frame's ONE star list (every kept fit,
 /// sorted by flux, the list Measure stored), which every plane of the frame reads. Their positions are mapped through
@@ -541,14 +543,6 @@ pub struct LnReferenceForDetection<'a> {
     /// only: `build_masked` leaves it empty because the member's overlap is
     /// the reference side's presence there.
     pub present: Vec<FiniteMask>,
-    /// Per plane, the mask of reference pixels that saturate in at least one frame the reference integrates.
-    ///
-    /// L-23: per plane, the reference-frames saturation mask (`R >
-    /// saturation`, the float map thresholded and dropped by the caller),
-    /// read by the reference side of the star selection in both modes.
-    /// `None` when no map exists (tests, probes): the test is then the
-    /// integrated plane's alone.
-    pub ref_frames_saturation: Option<Vec<SaturationMask>>,
 }
 
 impl<'a> LnReferenceForDetection<'a> {
@@ -557,11 +551,15 @@ impl<'a> LnReferenceForDetection<'a> {
     /// `pool` (perf tier 1 Task 2 fix round 1, item 3) is threaded straight
     /// to [`scale::PreparedReferenceChannel::build`] — this runs once per
     /// group, not once per frame.
+    ///
+    /// `clipped` are the stars the sensor clipped in the frames `reference` is integrated from, in reference pixels
+    /// ([`clipped_stars`] of every one of them, one after another): they give no pair on any plane. Empty where no list
+    /// is at hand (a test, a probe).
     pub fn build(
         reference: &'a LnReference,
         measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
-        ref_frames_saturation: Option<Vec<SaturationMask>>,
+        clipped: &[(f64, f64)],
     ) -> LnReferenceForDetection<'a> {
         let mut sanitized_planes = Vec::with_capacity(reference.planes.len());
         let mut locations = Vec::with_capacity(reference.planes.len());
@@ -592,13 +590,15 @@ impl<'a> LnReferenceForDetection<'a> {
             .enumerate()
             .map(|(p, plane)| {
                 let _plane_span = tracing::debug_span!("ln_reference_plane", plane = p).entered();
-                scale::PreparedReferenceChannel::build(
+                let mut channel = scale::PreparedReferenceChannel::build(
                     plane,
                     reference.width,
                     reference.height,
                     measure,
                     pool,
-                )
+                );
+                channel.mark_clipped(clipped, LN_MATCH_RADIUS_PX);
+                channel
             })
             .collect();
         LnReferenceForDetection {
@@ -607,23 +607,20 @@ impl<'a> LnReferenceForDetection<'a> {
             prepared,
             overlap: LnOverlap::Legacy,
             present,
-            ref_frames_saturation,
         }
     }
 
     /// The `Masked` preparation (plan 6b-3 D6): non-finite reference pixels
     /// — the grid no member covers — become 0.0 for detection, never the
     /// median, and the reference's own stars within [`LN_MASK_MARGIN_PX`]
-    /// of its coverage edge are dropped before they are fitted. The
-    /// reference-frames saturation masks apply here too (their map is NaN,
-    /// never set, outside the grid's coverage).
+    /// of its coverage edge are dropped before they are fitted. `clipped` is [`Self::build`]'s.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     pub fn build_masked(
         reference: &'a LnReference,
         measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
-        ref_frames_saturation: Option<Vec<SaturationMask>>,
+        clipped: &[(f64, f64)],
     ) -> LnReferenceForDetection<'a> {
         let mut sanitized_planes = Vec::with_capacity(reference.planes.len());
         let mut locations = Vec::with_capacity(reference.planes.len());
@@ -647,14 +644,16 @@ impl<'a> LnReferenceForDetection<'a> {
                 reference.height,
                 LN_MASK_MARGIN_PX,
             );
-            prepared.push(scale::PreparedReferenceChannel::build_masked(
+            let mut channel = scale::PreparedReferenceChannel::build_masked(
                 &sanitized,
                 reference.width,
                 reference.height,
                 measure,
                 pool,
                 &allowed,
-            ));
+            );
+            channel.mark_clipped(clipped, LN_MATCH_RADIUS_PX);
+            prepared.push(channel);
             locations.push(median_of_finite(plane));
             sanitized_planes.push(sanitized);
         }
@@ -664,7 +663,6 @@ impl<'a> LnReferenceForDetection<'a> {
             prepared,
             overlap: LnOverlap::Masked,
             present: Vec::new(),
-            ref_frames_saturation,
         }
     }
 }
@@ -765,27 +763,6 @@ pub fn normalize_frame(
             reference_for_detection.present.len()
         )));
     }
-    // L-23: the masks, when present, are one per plane at the reference's size.
-    if let Some(masks) = &reference_for_detection.ref_frames_saturation {
-        let shape_ok = masks.len() == channels
-            && masks
-                .iter()
-                .all(|m| (m.width(), m.height()) == (reference.width, reference.height));
-        if !shape_ok {
-            tracing::error!(
-                frame_id = frame.frame_id,
-                count = masks.len(),
-                "ln: the reference-frames saturation masks do not match the LN reference"
-            );
-            return Err(LnError::Other(format!(
-                "{} reference-frames saturation masks for a {channels}-channel {}x{} LN reference",
-                masks.len(),
-                reference.width,
-                reference.height
-            )));
-        }
-    }
-
     let stride = (scale_px / 8).max(2) as usize;
 
     let mut grids = Vec::with_capacity(channels);
@@ -1034,16 +1011,12 @@ pub fn normalize_frame(
             aperture: cfg.aperture,
             reference_present: ref_present,
             target_present: &tgt_present,
-            // L-23: the same reference-frames mask in legacy and masked mode.
             reference: SelectionSide::from_the_one_fit(
                 &reference_for_detection.sanitized_planes[p],
                 reference.width,
                 reference.height,
                 &ref_noise,
-                reference_for_detection
-                    .ref_frames_saturation
-                    .as_ref()
-                    .map(|m| &m[p]),
+                Some(reference_for_detection.prepared[p].clipped()),
             ),
             target: SelectionSide::from_the_one_fit(&target, reference.width, reference.height, &tgt_noise, None),
         };
@@ -1065,7 +1038,7 @@ pub fn normalize_frame(
                 reference.width,
                 reference.height,
                 measure.max_stars,
-                4.0,
+                LN_MATCH_RADIUS_PX,
                 scale::LN_RCR_LIMIT,
                 cfg.local_scale,
                 pool,
@@ -1080,7 +1053,7 @@ pub fn normalize_frame(
                 reference.width,
                 reference.height,
                 measure.max_stars,
-                4.0,
+                LN_MATCH_RADIUS_PX,
                 scale::LN_RCR_LIMIT,
                 cfg.local_scale,
                 pool,
@@ -1330,7 +1303,7 @@ mod tests {
         ];
         let reference = reference_with_planes(planes);
         let for_detection =
-            LnReferenceForDetection::build(&reference, &MeasureOptions::for_test(50), None, None);
+            LnReferenceForDetection::build(&reference, &MeasureOptions::for_test(50), None, &[]);
         assert_eq!(for_detection.sanitized_planes.len(), 2);
         for (p, plane) in for_detection.sanitized_planes.iter().enumerate() {
             assert!(
@@ -1350,7 +1323,7 @@ mod tests {
         let location = median_of_finite(&plane);
 
         let for_detection =
-            LnReferenceForDetection::build(&reference, &MeasureOptions::for_test(50), None, None);
+            LnReferenceForDetection::build(&reference, &MeasureOptions::for_test(50), None, &[]);
         assert_eq!(for_detection.sanitized_planes.len(), 1);
         match &for_detection.sanitized_planes[0] {
             Cow::Owned(v) => {
@@ -1701,7 +1674,7 @@ mod tests {
             &reference,
             &measure,
             None,
-            None,
+            &[],
         );
         let ref_bg = ref_models(&reference, cfg.scale);
         let frame = StackFrame {
@@ -1800,7 +1773,7 @@ mod tests {
                 &reference,
                 &MeasureOptions::for_test(200),
                 Some(&pool),
-                None,
+                &[],
             );
         });
         let lines: Vec<&str> = logs
@@ -1866,7 +1839,7 @@ mod tests {
             &reference,
             &measure,
             None,
-            None,
+            &[],
         );
         let ref_bg = ref_models(&reference, cfg.scale);
 
@@ -2026,7 +1999,7 @@ mod tests {
         let cfg = LocalNormalizationConfig {
             enabled: true,
             scale: 256,
-            // P-13: pre-selection pin (synthetic field has no saturated star); selection is pinned by a_saturated_star_is_left_out_of_the_scale.
+            // P-13: pre-selection pin (synthetic field has no clipped star).
             star_selection: crate::stacking::integrate::LnStarSelection::OFF,
             ..LocalNormalizationConfig::default()
         };
@@ -2035,7 +2008,7 @@ mod tests {
             &reference,
             &measure,
             None,
-            None,
+            &[],
         );
         assert_eq!(for_detection.overlap, LnOverlap::Masked);
         let ref_bg = ref_models(&reference, cfg.scale);
@@ -2144,11 +2117,6 @@ mod tests {
                 stars.push((x, y, 0.10 + ((row * 10 + col) % 9) as f64 * 0.02));
             }
         }
-        // One bright star inside the overlap: a masked member's relative-saturation test reads the maximum of the
-        // overlap only (P-7), and without it the brightest third of the few pairs in the overlap sit within its 0.75
-        // of that maximum and are left out, which leaves fewer than the minimum and is not what this test is about.
-        // Its own pair is saturated and dropped.
-        stars.push((303.0, 209.0, 0.8));
         let field = synthetic_star_field(W, H, &stars, 4.2, 0.002, 11);
         // The reference covers x < 420 and y < 300; the member covers
         // x in 120..W and y >= 60, so each leaves a strip the other lacks.
@@ -2192,7 +2160,7 @@ mod tests {
             &reference,
             &measure,
             None,
-            None,
+            &[],
         );
         let ref_bg = ref_models(&reference, cfg.scale);
         let path = dir.path().join("member.fits");
@@ -2331,15 +2299,15 @@ mod tests {
             aperture,
             ramp,
             nan_cores,
-            // P-13: the probe pins coverage handling; its synthetic stars include no saturated one.
+            // P-13: the probe pins coverage handling; its synthetic stars include no clipped one.
             crate::stacking::integrate::LnStarSelection::OFF,
-            None,
+            &[],
         )
         .expect("the probe member normalizes")
     }
 
-    /// [`masked_probe_with`] with the star selection and the reference-frames
-    /// saturation masks (L-23) chosen, returning `normalize_frame`'s result.
+    /// [`masked_probe_with`] with the star selection and the clipped stars of
+    /// the reference's frames chosen, returning `normalize_frame`'s result.
     #[allow(clippy::too_many_arguments)]
     fn masked_probe_try(
         interpolation: crate::resample::Interpolation,
@@ -2351,7 +2319,7 @@ mod tests {
         ramp: f32,
         nan_cores: bool,
         star_selection: crate::stacking::integrate::LnStarSelection,
-        ref_frames_saturation: Option<Vec<SaturationMask>>,
+        clipped: &[(f64, f64)],
     ) -> Result<(LnFrameOutcome, LnFrameGrids), LnError> {
         masked_probe_fwhm(
             interpolation,
@@ -2363,7 +2331,7 @@ mod tests {
             ramp,
             nan_cores,
             star_selection,
-            ref_frames_saturation,
+            clipped,
             4.2,
         )
     }
@@ -2381,7 +2349,7 @@ mod tests {
         ramp: f32,
         nan_cores: bool,
         star_selection: crate::stacking::integrate::LnStarSelection,
-        ref_frames_saturation: Option<Vec<SaturationMask>>,
+        clipped: &[(f64, f64)],
         fwhm: f64,
     ) -> Result<(LnFrameOutcome, LnFrameGrids), LnError> {
         use crate::fits_writer::write_fits_f32;
@@ -2463,13 +2431,13 @@ mod tests {
                 &reference,
                 &MeasureOptions::for_test(200),
                 None,
-                ref_frames_saturation,
+                clipped,
             ),
             LnOverlap::Legacy => LnReferenceForDetection::build(
                 &reference,
                 &MeasureOptions::for_test(200),
                 None,
-                ref_frames_saturation,
+                clipped,
             ),
         };
         let ref_bg = ref_models(&reference, cfg.scale);
@@ -2479,6 +2447,8 @@ mod tests {
         let fits = crate::stacking::measure::measure_frame_with_fits(&path, &measure, None, &cancel)
             .expect("measuring the member's own fits")
             .1;
+        // no star of the field is clipped; Measure flags the brightest Gaussian one of the wide arm all the same
+        let fits: Vec<StarFit> = fits.into_iter().map(|f| StarFit { flags: Default::default(), ..f }).collect();
         let frame = StackFrame {
             path,
             map: PixelMap::linear(Linear::identity()).unwrap(),
@@ -2558,11 +2528,6 @@ mod tests {
         truth: &[f64],
         lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
     ) -> Result<LnFrameOutcome, LnError> {
-        use crate::fits_writer::write_fits_f32;
-        use crate::geometry::{Linear, PixelMap};
-        use crate::stacking::measure::FrameMeasurement;
-        use crate::stacking::weights::FrameWeight;
-
         let planes = truth.len();
         let fields: Vec<Vec<f32>> =
             (0..planes).map(|k| moffat_star_field(FX_W, FX_H, stars, 4.2, 0.002, 11 + k as u64)).collect();
@@ -2571,6 +2536,23 @@ mod tests {
             .zip(truth)
             .map(|(f, &t)| f.iter().map(|&v| (v - 0.03) / t as f32).collect())
             .collect();
+        run_pair(fields, targets, &[], lists)
+    }
+
+    /// `normalize_frame` on the given reference and member planes. The member's list is the one measured on its plane 0,
+    /// handed on by `lists`; `clipped` are the stars the reference's members have clipped, in reference pixels.
+    fn run_pair(
+        fields: Vec<Vec<f32>>,
+        targets: Vec<Vec<f32>>,
+        clipped: &[(f64, f64)],
+        lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
+    ) -> Result<LnFrameOutcome, LnError> {
+        use crate::fits_writer::write_fits_f32;
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::FrameMeasurement;
+        use crate::stacking::weights::FrameWeight;
+
+        let planes = targets.len();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("member.fits");
         write_fits_f32(&path, FX_W, FX_H, planes, &targets.concat(), &[]).unwrap();
@@ -2586,7 +2568,7 @@ mod tests {
 
         let reference = LnReference { width: FX_W, height: FX_H, planes: fields, frames_used: Vec::new() };
         let cfg = LocalNormalizationConfig { enabled: true, scale: 256, ..LocalNormalizationConfig::default() };
-        let for_detection = LnReferenceForDetection::build(&reference, &measure, None, None);
+        let for_detection = LnReferenceForDetection::build(&reference, &measure, None, clipped);
         let ref_bg = ref_models(&reference, cfg.scale);
         let frame = StackFrame {
             path,
@@ -2624,6 +2606,70 @@ mod tests {
             None,
             &cancel,
         )
+    }
+
+    /// Athenaeum issue #80's field: three stars in five are bright and clipped in one frame (they have lost 5 to 15 % of
+    /// their light there), the others are not, and one unclipped star five times brighter than any of them sets the plane's
+    /// maximum. `[0]` the stars as they are, `[1]` as the clipping frame shows them, `[2]` the clipped ones alone.
+    fn clipped_field() -> [Vec<(f64, f64, f64)>; 3] {
+        let clips = |i: usize| i % 5 < 3;
+        let mut sky: Vec<(f64, f64, f64)> = fixture_stars()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y, _))| (x, y, if clips(i) { 0.16 } else { 0.10 } + 0.0003 * i as f64))
+            .collect();
+        let clipped: Vec<_> = sky.iter().copied().enumerate().filter(|&(i, _)| clips(i)).map(|(_, s)| s).collect();
+        let mut shown = sky.clone();
+        for (i, s) in shown.iter_mut().enumerate().filter(|&(i, _)| clips(i)) {
+            s.2 *= 0.95 - 0.1 * (i % 7) as f64 / 6.0;
+        }
+        for v in [&mut sky, &mut shown] {
+            v.push((500.0, 368.0, 0.85));
+        }
+        [sky, shown, clipped]
+    }
+
+    fn flagged(list: Vec<StarFit>, at: &[(f64, f64, f64)]) -> Vec<StarFit> {
+        list.into_iter()
+            .map(|mut f| {
+                if at.iter().any(|s| (f.x - s.0).hypot(f.y - s.1) < 3.0) {
+                    f.flags |= crate::star_measure::StarFlags::SATURATED;
+                }
+                f
+            })
+            .collect()
+    }
+
+    fn planes_of(stars: &[(f64, f64, f64)], truth: &[f64], seed: u64) -> Vec<Vec<f32>> {
+        truth
+            .iter()
+            .enumerate()
+            .map(|(k, &t)| {
+                let f = moffat_star_field(FX_W, FX_H, stars, 4.2, 0.0005, seed + k as u64);
+                f.iter().map(|&v| (v - 0.03) / t as f32).collect()
+            })
+            .collect()
+    }
+
+    /// Athenaeum issue #80: the frame's clipped stars, known by its one list, leave the scale of every plane alone, mono
+    /// and colour, though every one of their peaks is far under the plane's maximum.
+    #[test]
+    fn a_frames_clipped_stars_do_not_move_the_scale_of_any_plane() {
+        let [sky, shown, clipped] = clipped_field();
+        for truth in [vec![1.25], vec![1.25, 1.5, 1.8]] {
+            let run = |flag: bool| {
+                let reference = planes_of(&sky, &vec![1.0; truth.len()], 21);
+                run_pair(reference, planes_of(&shown, &truth, 31), &[], |fx| {
+                    vec![if flag { flagged(fx.list, &clipped) } else { fx.list }]
+                })
+                .expect("the field normalizes")
+                .channel_scales
+            };
+            for (k, ((off, on), want)) in run(false).into_iter().zip(run(true)).zip(&truth).enumerate() {
+                assert!(off / want > 1.02, "premise: unflagged they move plane {k}: {off} for {want}");
+                assert!((on / want - 1.0).abs() < 0.01, "plane {k}: scale {on}, truth {want}");
+            }
+        }
     }
 
     /// Task 14: the frame's one list seeds EVERY plane. A 3-plane frame whose planes carry different scales is handed
@@ -2690,8 +2736,7 @@ mod tests {
     /// Ruling Z2 where production sets it: `normalize_frame`'s sides carry the one fit's working-per-native factor,
     /// so the default selection's peak signal-to-noise cut (40) reads the one fit's working-unit intensities against
     /// the native noise in one unit system. A field of 40 bright stars (peak signal-to-noise 50 and up) and 20 faint
-    /// ones (about 15) selects at most the bright ones (the scale call's `ln_selected`: no more than half of the 60 matches); with the factor left at 1.0 the
-    /// cut would pass every star.
+    /// ones (about 15) fits and selects at most the bright ones; with the factor left at 1.0 the cut would pass every star.
     #[test]
     fn normalize_frame_cuts_the_faint_stars_in_one_unit_system() {
         let stars: Vec<(f64, f64, f64)> = fixture_stars()
@@ -2707,38 +2752,27 @@ mod tests {
             .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("no ln_selected in the logs: {logs}"));
-        assert!(outcome.matches >= 55, "the fit finds the faint stars too: {} matches", outcome.matches);
-        // Measured: 20 selected with the factor, 37 without it (the aperture rules drop the rest of the 60 either way).
-        assert!(
-            selected * 2 <= outcome.matches,
-            "the faint stars are cut, so at most the 40 bright ones are selected: {selected} selected of {} matches",
-            outcome.matches
-        );
+        // The walk names the stars the reference side's cut passes, so the faint ones are not even fitted. With the factor
+        // left out all 60 would be.
+        assert_eq!(outcome.matches, 40, "the 40 bright stars are fitted");
+        assert!((scale::MIN_MATCHES..=40).contains(&selected), "{selected} selected");
     }
 
-    /// The model version is 9, and the normalization hash folds it.
+    /// The model version is 10, and the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_9() {
-        assert_eq!(LN_MODEL_VERSION, 9);
+    fn ln_model_version_is_10() {
+        assert_eq!(LN_MODEL_VERSION, 10);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(9));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(10));
     }
 
-    /// L-23 through `normalize_frame`: the reference-frames masks reach the
-    /// reference side of the selection in legacy AND masked mode. A mask
-    /// with every bit set leaves no pair (the too-few outcome); an empty mask changes nothing against no mask; a mask list
-    /// that does not match the reference's planes is refused.
+    /// Athenaeum issue #80 through `normalize_frame`, in legacy AND masked mode: with every reference star marked clipped no
+    /// pair is left (the too-few outcome), and marks that meet no reference star change nothing.
     #[test]
-    fn the_reference_frames_masks_reach_the_selection_in_both_modes() {
+    fn the_marks_of_the_references_frames_reach_the_selection_in_both_modes() {
         use crate::resample::Interpolation;
         use crate::stacking::integrate::{LnAperture, LnFluxEstimator, LnStarSelection};
-        // A finite selection that cuts nothing else on these synthetic stars.
-        let sel = LnStarSelection {
-            min_peak_snr: 5.0,
-            max_stars: 5000,
-            saturation: 1.0,
-        };
-        let run = |mode, masks| {
+        let run = |mode, clipped: &[(f64, f64)]| {
             masked_probe_try(
                 Interpolation::Bilinear,
                 512,
@@ -2748,33 +2782,66 @@ mod tests {
                 LnAperture::Fwhm3,
                 0.0,
                 false,
-                sel,
-                masks,
+                LnStarSelection::OFF,
+                clipped,
             )
         };
+        let every: Vec<(f64, f64)> = fixture_stars().iter().map(|s| (s.0, s.1)).collect();
         for mode in [LnOverlap::Legacy, LnOverlap::Masked] {
-            let full = run(mode, Some(vec![SaturationMask::from_fn(512, 384, |_| true)]));
+            let all = run(mode, &every);
             assert!(
-                matches!(
-                    full,
-                    Err(LnError::TooFewMatches { .. } | LnError::CommonApertureShortfall { .. })
-                ),
+                matches!(all, Err(LnError::TooFewMatches { .. } | LnError::CommonApertureShortfall { .. })),
                 "{mode:?}: {:?}",
-                full.map(|(o, _)| o.scale)
+                all.map(|(o, _)| o.scale)
             );
-            let (none, _) = run(mode, None).expect("no mask normalizes");
-            let (empty, _) = run(mode, Some(vec![SaturationMask::empty(512, 384)])).expect("an empty mask normalizes");
-            assert_eq!(empty.channel_scales, none.channel_scales, "{mode:?}");
+            let (none, _) = run(mode, &[]).expect("no mark normalizes");
+            let (far, _) = run(mode, &[(-90.0, 5.0), (f64::NAN, 1.0), (49.0, 53.0)]).expect("marks off every star normalize");
+            assert_eq!(far.channel_scales, none.channel_scales, "{mode:?}");
         }
-        let two = run(
-            LnOverlap::Legacy,
-            Some(vec![SaturationMask::empty(512, 384), SaturationMask::empty(512, 384)]),
-        );
-        assert!(
-            matches!(&two, Err(LnError::Other(m)) if m.contains("saturation masks")),
-            "{:?}",
-            two.map(|(o, _)| o.scale)
-        );
+    }
+
+    /// Athenaeum issue #80: a star clipped in one frame the reference is made of has lost light in the reference and in no
+    /// other frame. That frame's list, mapped by its registration, takes it out of the pairs of every plane, mono and
+    /// colour; without it the scale is wrong. A single frame's reference reads its own flags.
+    #[test]
+    fn a_star_clipped_in_one_frame_of_the_reference_does_not_move_the_scale() {
+        use crate::geometry::{Linear, LinearKind, PixelMap};
+        let [sky, shown, clipped] = clipped_field();
+        // the clipping frame lies 7 px left and 3 px up of the reference's grid
+        let (dx, dy) = (7.0, 3.0);
+        let shift = PixelMap::linear(Linear { kind: LinearKind::Similarity, m: [[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]] })
+            .expect("a shift inverts");
+        let own = |v: &[(f64, f64, f64)]| v.iter().map(|&(x, y, a)| (x - dx, y - dy, a)).collect::<Vec<_>>();
+        let member = moffat_star_field(FX_W, FX_H, &own(&shown), 4.2, 0.0005, 41);
+        let member_list =
+            crate::stacking::measure::measure_plane_detailed(&member, FX_W, FX_H, &MeasureOptions::for_test(200), None).fits;
+        assert!(clipped_stars(&member_list, &shift).is_empty(), "no flag, no mark");
+        let marks = clipped_stars(&flagged(member_list, &own(&clipped)), &shift);
+        assert!(marks.len() >= 30, "{} marks", marks.len());
+        for truth in [vec![1.25], vec![1.25, 1.5, 1.8]] {
+            for members in [1usize, 2] {
+                // the reference: that frame alone, or its mean with one that does not clip
+                let reference: Vec<Vec<f32>> = (0..truth.len() as u64)
+                    .map(|k| {
+                        let a = moffat_star_field(FX_W, FX_H, &shown, 4.2, 0.0005, 51 + k);
+                        if members == 1 {
+                            return a;
+                        }
+                        let b = moffat_star_field(FX_W, FX_H, &sky, 4.2, 0.0005, 61 + k);
+                        a.iter().zip(&b).map(|(a, b)| 0.5 * (a + b)).collect()
+                    })
+                    .collect();
+                let run = |marks: &[(f64, f64)]| {
+                    run_pair(reference.clone(), planes_of(&sky, &truth, 71), marks, |fx| vec![fx.list])
+                        .expect("the field normalizes")
+                        .channel_scales
+                };
+                for (k, ((off, on), want)) in run(&[]).into_iter().zip(run(&marks)).zip(&truth).enumerate() {
+                    assert!(off / want < 0.985, "premise: unmarked they move plane {k}: {off} for {want}");
+                    assert!((on / want - 1.0).abs() < 0.01, "{members} members, plane {k}: scale {on}, truth {want}");
+                }
+            }
+        }
     }
 
     /// Bias guard (a): at full coverage Masked is a bit-exact no-op against
@@ -2913,7 +2980,7 @@ mod tests {
             0.0,
             false,
             LnStarSelection::OFF,
-            None,
+            &[],
             10.0,
         );
         let (outcome, _) = r.expect("a wide-FWHM masked member normalizes");

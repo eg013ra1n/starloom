@@ -2423,7 +2423,7 @@ fn normalize_writes_one_athln_per_frame_that_reads_back() {
     assert_eq!(report.status, NormalizeStatus::Ran);
     assert_eq!(report.frames.len(), 6);
     let dir = ln_dir(&work);
-    assert!(dir.join("reference.fits").is_file() && dir.join("reference-saturation.fits").is_file() && dir.join("normalize.json").is_file());
+    assert!(dir.join("reference.fits").is_file() && dir.join("normalize.json").is_file());
     assert!(!tmp.path().join("work").join("ln.part").exists());
     assert!(report.anchor.is_some());
     // Star amplitudes carry the gains and the sky does not, so the global normalization leaves them alone and the LN
@@ -2450,7 +2450,7 @@ fn normalize_writes_one_athln_per_frame_that_reads_back() {
     let manifest = Manifest::load(&work).unwrap();
     let entry = manifest.entry(Stage::Normalize).unwrap();
     assert_eq!(entry.inputs.len(), 6);
-    assert_eq!(entry.products.len(), 2 + 6 + 1);
+    assert_eq!(entry.products.len(), 1 + 6 + 1, "the reference, a grid per frame, the report");
     assert!(entry.products.iter().all(|p| p.exists()));
 }
 
@@ -2579,7 +2579,7 @@ fn an_off_outcome_replaces_an_earlier_runs_sidecars_and_stack_then_stacks_on_the
     let off = normalize(&env.ctx(&work), &frames, &measured, &registered, &few).unwrap();
     assert_eq!(off.status, NormalizeStatus::Off);
     assert!(frames.iter().all(|f| !athln_path(&work, f).exists()), "an earlier run's sidecar is left");
-    assert!(!ln_dir(&work).join("reference.fits").exists() && !ln_dir(&work).join("reference-saturation.fits").exists());
+    assert!(!ln_dir(&work).join("reference.fits").exists());
     assert_only_the_off_report(&work);
 
     // `stack` reads the report from the folder and stacks the whole group on the global normalization, rather than

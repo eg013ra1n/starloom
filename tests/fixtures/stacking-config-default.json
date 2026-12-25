@@ -78,8 +78,7 @@
       "localScale": false,
       "starSelection": {
         "minPeakSnr": 40.0,
-        "maxStars": 500,
-        "saturation": 0.75
+        "maxStars": 500
       },
       "fluxEstimator": "commonAperture",
       "aperture": "growthCurve"
