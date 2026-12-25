@@ -119,8 +119,6 @@ fn frame_outcome(
 ) -> Result<FrameOutcome> {
     let channel_of = |k: usize| frames[members[k]].measurement.as_ref()?.channels.first();
     let missing = |k: usize| FrameOutcome::Fallback(Fallback::MissingFits(members[k]));
-    // When any member binds (its list is not whole), the candidates are the anchor's block.
-    let group_binds = (0..members.len()).any(|k| channel_of(k).is_some_and(|ch| !ch.whole));
 
     let cands = {
         let Some(ch) = channel_of(anchor) else {
@@ -132,7 +130,7 @@ fn frame_outcome(
         let Some(frame) = member_frame(ch, &fits, maps[anchor]) else {
             return Ok(FrameOutcome::Fallback(Fallback::NoAnchor));
         };
-        common_set::candidates(&frame, group_binds)
+        common_set::candidates(&frame)
     };
     let mut light = Vec::with_capacity(members.len());
     for k in 0..members.len() {

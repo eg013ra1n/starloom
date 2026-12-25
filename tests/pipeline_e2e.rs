@@ -2107,48 +2107,6 @@ fn doctor_fits(work: &Path, frame: &Path) {
     starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
 }
 
-/// Task 13x (review r1 finding 3): the reweigh passes "any member of the group is not whole" to the anchor's candidates.
-/// Frame 0 is the anchor (the sharpest, with the most stars); its stored list carries the block bit on its 100 brightest
-/// fits alone. With every member whole the candidates are all its voters; with frame 3 not whole (its measurement says so)
-/// they are the block's 100, so the set cannot grow past them.
-#[test]
-fn a_bound_member_gives_the_common_set_the_anchors_block() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = shifted_frames(&tmp.path().join("cal"));
-    let c = cfg();
-    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
-    // Frame 0 is the anchor: the most unsaturated stars, the sharpest.
-    let mut group = measured.clone();
-    for (k, f) in group.frames.iter_mut().enumerate() {
-        let ch = &mut f.measurement.as_mut().unwrap().channels[0];
-        if k == 0 {
-            ch.stars_unsaturated = 1.0e6;
-        } else {
-            ch.fwhm_px = ch.fwhm_px.map(|w| w + 5.0);
-        }
-    }
-    // The anchor's list: the block bit on the 100 brightest fits only (a list is stored brightest first).
-    let path = athf_path(&work, &frames[0], 0);
-    let mut artifact = read_fits(&path).unwrap();
-    assert!(artifact.fits.len() > 120, "{} fits", artifact.fits.len());
-    for f in artifact.fits.iter_mut().skip(100) {
-        f.flags = starloom::star_measure::StarFlags(f.flags.0 & !starloom::star_measure::StarFlags::BLOCK.0);
-    }
-    starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
-
-    let whole_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
-    let unbound = whole_group.common_stars[0].as_ref().unwrap().len();
-    assert!(unbound > 100, "every member whole: the anchor's voters are the candidates, the set holds {unbound}");
-
-    group.frames[3].measurement.as_mut().unwrap().channels[0].whole = false;
-    let bound_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
-    let bound = bound_group.common_stars[0].as_ref().unwrap().len();
-    assert!((20..=100).contains(&bound), "one member not whole: the anchor's block is the candidates, the set holds {bound}");
-}
-
 #[test]
 fn registration_reads_every_frames_stored_list_whatever_the_plane_count() {
     let tmp = tempfile::tempdir().unwrap();

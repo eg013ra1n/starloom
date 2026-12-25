@@ -167,20 +167,16 @@ fn nearest_other(tree: &KdTree2, p: (f64, f64), clear: f64) -> f64 {
     f64::INFINITY
 }
 
-/// The anchor's candidate stars in group coordinates: a `flux_fit` of weight 1 by the stored flags (every voter of a
-/// whole list; the voters carrying `StarFlags::BLOCK` when the list is not whole or when `group_binds`, so like is
-/// compared with like: an unbound anchor counts all its voters, a bound member holds only its block at weight 1, spec
-/// 5.4), no other anchor fit (of any flag) within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the frame's `fwhm_px`, and the
-/// background-limited aperture SNR
-/// `signal / (noise * sqrt(area))` at least [`CORRECTION_MIN_SNR`]. `group_binds` is "any member of the group is not
-/// whole". Candidates keep the anchor's fit order.
-pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate> {
+/// The anchor's candidate stars in group coordinates: every `flux_fit` of its list with no other anchor fit (of any flag)
+/// within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the frame's `fwhm_px` and the background-limited aperture SNR
+/// `signal / (noise * sqrt(area))` at least [`CORRECTION_MIN_SNR`]. A list cut by the star limit offers its rest fits too:
+/// a star is compared with itself, so its list weight plays no part. Candidates keep the anchor's fit order.
+pub fn candidates(anchor: &MemberFrame<'_>) -> Vec<Candidate> {
     let f = anchor.fwhm_px;
     if !(f.is_finite() && f > 0.0) || !(anchor.noise.is_finite() && anchor.noise > 0.0) {
         return Vec::new();
     }
     let c = c_factor(anchor.c_stand_in);
-    let block_only = group_binds || !anchor.whole;
     // Isolation reads every fit with a position, flagged or not: a clipped neighbour contaminates a star's wings.
     let mut at: Vec<usize> = Vec::with_capacity(anchor.fits.len());
     let mut pts: Vec<(f64, f64)> = Vec::with_capacity(anchor.fits.len());
@@ -196,7 +192,7 @@ pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate>
     let mut out = Vec::new();
     for (k, &i) in at.iter().enumerate() {
         let fit = &anchor.fits[i];
-        if !flux_fit(fit) || (block_only && !fit.flags.block()) {
+        if !flux_fit(fit) {
             continue;
         }
         let signal = fit.signal / adu;
@@ -399,29 +395,28 @@ mod tests {
             fit_at(1300.0, 100.0, bright, area, f, StarFlags::SATURATED | StarFlags::BLOCK),
         ];
         let map = identity();
-        let xs: Vec<f64> = candidates(&plane(&fits, &map, f), false).iter().map(|c| c.x).collect();
+        let xs: Vec<f64> = candidates(&plane(&fits, &map, f)).iter().map(|c| c.x).collect();
         assert_eq!(xs, vec![100.0, 300.0, 500.0]);
         // The member side reads the same rule.
-        let cands = candidates(&plane(&fits, &map, f), false);
+        let cands = candidates(&plane(&fits, &map, f));
         let got = match_member(&cands, &plane(&fits, &map, f));
         assert!(got.iter().all(Option::is_some));
-        // a list that is not whole reads BLOCK voters only: the flagged fit with BLOCK is still no candidate, and no
-        // candidate matches it (a candidate sitting at its position gets no usable fit)
+        // in a list cut by the star limit the flagged fit with BLOCK is still no candidate, and the gain's pairing does not
+        // match it (a candidate sitting at its position gets no usable fit)
         let mut block_fits = fits.clone();
         // (`V` carries BLOCK: the two extended voters become rest fits)
         block_fits[1].flags = StarFlags::VOTER | StarFlags::EXTENDED;
         block_fits[2].flags = StarFlags::VOTER | StarFlags::EXTENDED | StarFlags::SIBLING_POINT;
         let bound = MemberFrame { whole: false, ..plane(&block_fits, &map, f) };
-        let bound_xs: Vec<f64> = candidates(&bound, false).iter().map(|c| c.x).collect();
-        assert_eq!(bound_xs, vec![100.0], "a bound anchor offers its BLOCK voters, not a BLOCK fit that does not vote");
+        let bound_xs: Vec<f64> = candidates(&bound).iter().map(|c| c.x).collect();
+        assert_eq!(bound_xs, vec![100.0, 300.0, 500.0], "every voter, not a BLOCK fit that does not vote");
         let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: 1.0, alone_px: f64::INFINITY, anchor_fwhm_px: f }];
         assert!(match_member(&at_flagged, &bound).iter().all(Option::is_none), "a BLOCK fit that does not vote is not matched");
     }
 
-    /// Task 13 (spec 5.4, S3): a whole anchor offers every voter; once any member of the group binds, the candidates are the
-    /// anchor's block (the voters carrying `BLOCK`), and a list that is not whole offers its block alone whatever the group.
+    /// Athenaeum issue #82: a list cut by the star limit offers every voter, its block and its rest, as a whole list does.
     #[test]
-    fn a_bound_member_makes_the_common_set_use_the_anchors_block() {
+    fn a_list_under_the_star_limit_offers_every_voter() {
         let f = 3.0;
         let area = AREA_PER_FWHM2 * f * f;
         let bright = 500.0 * NOISE * area.sqrt();
@@ -434,12 +429,11 @@ mod tests {
             fit_at(500.0, 100.0, bright, area, f, voter),
             fit_at(700.0, 100.0, bright, area, f, voter),
         ];
-        let xs = |frame: &MemberFrame<'_>, binds: bool| candidates(frame, binds).iter().map(|c| c.x).collect::<Vec<f64>>();
+        let xs = |frame: &MemberFrame<'_>| candidates(frame).iter().map(|c| c.x).collect::<Vec<f64>>();
         let whole = plane(&fits, &map, f);
-        assert_eq!(xs(&whole, false), vec![100.0, 300.0, 500.0, 700.0], "an unbound group reads every voter of a whole anchor");
-        assert_eq!(xs(&whole, true), vec![100.0, 300.0], "a bound member in the group: the anchor's block");
+        assert_eq!(xs(&whole), vec![100.0, 300.0, 500.0, 700.0]);
         let bound = MemberFrame { whole: false, ..plane(&fits, &map, f) };
-        assert_eq!(xs(&bound, false), vec![100.0, 300.0], "a bound anchor offers its block");
+        assert_eq!(xs(&bound), xs(&whole));
     }
 
     const W: f64 = 2000.0;
@@ -599,7 +593,7 @@ mod tests {
         let map = identity();
         let frames: Vec<MemberFrame<'_>> =
             members.iter().map(|(fits, fwhm, c)| MemberFrame { c_stand_in: *c, ..plane(fits, &map, *fwhm) }).collect();
-        let cands = candidates(&frames[anchor], false);
+        let cands = candidates(&frames[anchor]);
         let light = frames.iter().map(|p| member_light(&cands, p)).collect();
         (cands, light)
     }
@@ -651,7 +645,7 @@ mod tests {
         member[8].x += 1.2;
         member[9].x += 2.0;
         let map = identity();
-        let cands = candidates(&plane(&anchor, &map, 3.0), false);
+        let cands = candidates(&plane(&anchor, &map, 3.0));
         assert_eq!(cands.len(), 40);
         let got = match_member(&cands, &plane(&member, &map, 3.0));
         assert!(got[7].is_none(), "two fits in the radius: unmatched");
@@ -668,7 +662,7 @@ mod tests {
         let world = sky(40, 16);
         let anchor = fits_of(&world, &Shot::new(1.0, 3.0));
         let map = identity();
-        let cands = candidates(&plane(&anchor, &map, 3.0), false);
+        let cands = candidates(&plane(&anchor, &map, 3.0));
         // A fit 2.4 px off: outside max(1.5, 0.5 x 3) = 1.5, inside max(1.5, 0.5 x 6) = 3 (member FWHM 6).
         let mut member = fits_of(&world, &Shot::new(1.0, 6.0));
         member[3].x += 2.4;
@@ -683,7 +677,7 @@ mod tests {
         let world = sky(200, 20);
         let anchor_fits = fits_of(&world, &Shot::new(1.0, 3.0));
         let ident = identity();
-        let cands = candidates(&plane(&anchor_fits, &ident, 3.0), false);
+        let cands = candidates(&plane(&anchor_fits, &ident, 3.0));
         assert_eq!(cands.len(), 200);
         // The member was shot rotated by 180 degrees about the field centre and shifted by (17.3, -8.6): a star at
         // group (x, y) sits at (2 cx - x + 17.3, 2 cy - y - 8.6) in its pixels. Its map takes them back.
@@ -774,13 +768,7 @@ mod tests {
             fit(1700.0, 100.0, bright, V), // 11: ordinary: in
         ];
         let map = identity();
-        let cands = candidates(
-            &MemberFrame {
-                c_stand_in: 1.2,
-                ..plane(&fits, &map, f)
-            },
-            false,
-        );
+        let cands = candidates(&MemberFrame { c_stand_in: 1.2, ..plane(&fits, &map, f) });
         let xs: Vec<f64> = cands.iter().map(|c| c.x).collect();
         assert_eq!(xs, vec![100.0, 300.0, 700.0, 700.0 + 6.1 * f, 1100.0, 1700.0]);
         // The stand-in c is in the candidate's flux; the SNR proxy reads the fit without it.
@@ -788,8 +776,8 @@ mod tests {
         assert_eq!(cands[0].ap, bright, "the aperture sum carries no c");
         assert_eq!(cands[0].anchor_fwhm_px, f);
         // A plane with no noise or no FWHM has no isolation radius or SNR to judge by: no candidates, never a panic.
-        assert!(candidates(&MemberFrame { noise: 0.0, ..plane(&fits, &map, f) }, false).is_empty());
-        assert!(candidates(&MemberFrame { fwhm_px: f64::NAN, ..plane(&fits, &map, f) }, false).is_empty());
+        assert!(candidates(&MemberFrame { noise: 0.0, ..plane(&fits, &map, f) }).is_empty());
+        assert!(candidates(&MemberFrame { fwhm_px: f64::NAN, ..plane(&fits, &map, f) }).is_empty());
     }
 
     #[test]
@@ -810,7 +798,7 @@ mod tests {
             ..f
         });
         let map = identity();
-        let cands = candidates(&plane(&anchor, &map, 3.0), false);
+        let cands = candidates(&plane(&anchor, &map, 3.0));
         assert_eq!(cands.len(), 40);
         let got = match_member(&cands, &plane(&member, &map, 3.0));
         assert!(
@@ -827,7 +815,7 @@ mod tests {
         let world = sky(40, 24);
         let anchor = fits_of(&world, &Shot::new(1.0, 6.0));
         let map = identity();
-        let cands = candidates(&plane(&anchor, &map, 6.0), false);
+        let cands = candidates(&plane(&anchor, &map, 6.0));
         assert_eq!(cands.len(), 40);
         assert!(cands.iter().all(|c| c.anchor_fwhm_px == 6.0));
         let mut member = fits_of(&world, &Shot::new(1.0, 3.0));
@@ -835,7 +823,7 @@ mod tests {
         let got = match_member(&cands, &plane(&member, &map, 3.0));
         assert!(got[3].is_some(), "2.4 px off, anchor F 6: paired");
         // The same fit against an anchor of F 3 and a member of F 3 is outside max(1.5, 1.5).
-        let narrow = candidates(&plane(&fits_of(&world, &Shot::new(1.0, 3.0)), &map, 3.0), false);
+        let narrow = candidates(&plane(&fits_of(&world, &Shot::new(1.0, 3.0)), &map, 3.0));
         assert!(match_member(&narrow, &plane(&member, &map, 3.0))[3].is_none());
     }
 
@@ -994,7 +982,7 @@ mod tests {
         let mut member = anchor.clone();
         member[29].flags = StarFlags::VOTER;
         let map = identity();
-        let cands = candidates(&plane(&anchor, &map, 3.0), true);
+        let cands = candidates(&plane(&anchor, &map, 3.0));
         let bound = MemberFrame { whole: false, ..plane(&member, &map, 3.0) };
         assert!(match_member(&cands, &bound)[29].is_none());
         assert_eq!(member_light(&cands, &bound).unwrap().paired, 30);
