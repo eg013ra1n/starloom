@@ -215,6 +215,30 @@ fn snr_passes(side: &SelectionSide<'_>, f: &StarFit, sel: &LnStarSelection) -> b
     signal / sigma >= sel.min_peak_snr
 }
 
+/// What the cuts [`rank_candidates`] makes on one side say of that side's star.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SideVerdict {
+    /// Every cut of the side lets it through.
+    Passes,
+    /// The plane's own saturation test passed and the reference-frames mask flags it (L-23).
+    FramesSaturated,
+    /// Saturated on the plane, or under the peak signal-to-noise cut.
+    Cut,
+}
+
+/// One side's cuts, in [`rank_candidates`]' order.
+pub(super) fn side_verdict(side: &SelectionSide<'_>, f: &StarFit, sel: &LnStarSelection) -> SideVerdict {
+    if plane_saturated(side, f, sel) {
+        SideVerdict::Cut
+    } else if frames_saturated(side, f, sel) {
+        SideVerdict::FramesSaturated
+    } else if snr_passes(side, f, sel) {
+        SideVerdict::Passes
+    } else {
+        SideVerdict::Cut
+    }
+}
+
 /// Ranks the matched reference/target star pairs for the LN scale: drops pairs saturated on either plane (or
 /// in the reference's frames), keeps those passing the peak signal-to-noise cut ranked by the reference
 /// star's flux, and falls back to the brightest quarter when fewer than the minimum pass. Errors with

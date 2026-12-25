@@ -91,8 +91,9 @@ pub use scale::{
 /// every plane, the reference's seeds come from the one measure path, there is
 /// no detection fallback and no seeds calibration); 7 = no low clip in the tile
 /// cleaning, every finite pixel up to the high clip enters its tile (Athenaeum
-/// #72); bump it again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 7;
+/// #72); 8 = the target's refit stops at the pairs the scale uses, so the
+/// common aperture's FWHM is the median over those (Athenaeum #50); bump it again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 8;
 
 /// What [`normalize_frame`] is given to seed the relative-scale step with: the frame's ONE star list (every kept fit,
 /// sorted by flux, the list Measure stored), which every plane of the frame reads. Their positions are mapped through
@@ -2714,12 +2715,12 @@ mod tests {
         );
     }
 
-    /// The model version is 7, and the normalization hash folds it.
+    /// The model version is 8, and the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_7() {
-        assert_eq!(LN_MODEL_VERSION, 7);
+    fn ln_model_version_is_8() {
+        assert_eq!(LN_MODEL_VERSION, 8);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(7));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(8));
     }
 
     /// L-23 through `normalize_frame`: the reference-frames masks reach the

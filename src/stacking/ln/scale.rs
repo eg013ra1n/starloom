@@ -39,7 +39,7 @@ use crate::geometry::{
 use crate::stacking::groups::median_f64;
 use crate::stacking::integrate::{LnAperture, LnFluxEstimator, LnStarSelection};
 use crate::stacking::psf_signal::{FitOutcome, Seed, StarFit};
-use crate::star_measure::{correct_at_ring, fit_stars_at, Domain, FitStarsOptions, PixelNoise};
+use crate::star_measure::{correct_at_ring, fit_stars_at, fit_stars_in_rounds, Domain, FitStarsOptions, PixelNoise};
 use crate::stacking::measure::{measure_plane_detailed, measure_planes_diagnosed, MeasureOptions, ADU_SCALE};
 use crate::stacking::register::detect::SATURATION;
 
@@ -295,7 +295,9 @@ pub struct ScaleResult {
     /// RCR dispersion of the same sample.
     pub sigma: f64,
     /// Valid PSF-signal pairs before the star selection and before RCR
-    /// rejection (`ln_matches`, P-15).
+    /// rejection (`ln_matches`, P-15), of the stars the refit fitted: it stops
+    /// at the selection's quota (Athenaeum issue #50), so not of every star
+    /// the two planes share.
     pub matches: usize,
     /// Of the selected pairs, how many RCR flagged as outliers.
     pub rejected: usize,
@@ -305,10 +307,11 @@ pub struct ScaleResult {
     pub selected: usize,
     /// Which selection rule produced the sample (`ln_selection`, P-15).
     pub selection: SelectionRule,
-    /// Pairs dropped only by the reference-frames saturation mask.
+    /// Stars dropped only by the reference-frames saturation mask.
     ///
-    /// L-23: pairs only the reference-frames saturation mask dropped (they
-    /// passed both planes' own test) — `ln_ref_frames_saturated`.
+    /// L-23: the target's seeds whose reference star only that mask drops (it
+    /// passed the reference plane's own test) — `ln_ref_frames_saturated`.
+    /// Counted before the refit, which leaves them out (Athenaeum issue #50).
     pub ref_frames_saturated: usize,
     /// Which matching pass the sample above came from (ruling R-M4c-9):
     /// `1` = the fitted centroids within the match radius, `2` = the same query at twice the radius. A tie keeps
@@ -516,7 +519,6 @@ struct MeasuredSample {
     sample: RatioSample,
     matches: usize,
     rule: SelectionRule,
-    ref_frames_saturated: usize,
     aperture_px: Option<f64>,
     common_fwhm_px: Option<f64>,
     growth_factor: Option<f64>,
@@ -524,16 +526,111 @@ struct MeasuredSample {
     annulus_crowding: Option<f64>,
 }
 
+/// What [`circle_sample`] returns: the flux ratios before the growth curve, and the pairs behind them with both circle
+/// fluxes (`(reference fit, target fit, reference flux, target flux)`; empty under `PsfSignal`).
+struct CircleSample {
+    sample: RatioSample,
+    matches: usize,
+    rule: SelectionRule,
+    aperture_px: Option<f64>,
+    common_fwhm_px: Option<f64>,
+    annulus_crowding: Option<f64>,
+    kept_pairs: Vec<(usize, usize, f64, f64)>,
+}
+
+/// The two planes the common aperture reads, reference first.
+fn aperture_sides<'a>(inputs: &ScaleInputs<'a>) -> (ApertureSide<'a>, ApertureSide<'a>) {
+    (
+        ApertureSide { plane: inputs.reference.plane, present: inputs.reference_present },
+        ApertureSide { plane: inputs.target.plane, present: inputs.target_present },
+    )
+}
+
+/// The target seeds in the order the selection would use their stars: the seeds whose reference star (the nearest one
+/// within `radius`) passes the reference side's own cuts, that star's flux deciding, brightest first. A seed left out
+/// here could only give a pair [`selection::rank_candidates`] drops. Also the count of the seeds that only the
+/// reference-frames mask left out (`ln_ref_frames_saturated`).
+fn seeds_in_selection_order(
+    prepared: &PreparedReferenceChannel,
+    seeds: &[Seed],
+    radius: f64,
+    inputs: &ScaleInputs<'_>,
+) -> (Vec<usize>, usize) {
+    let mut order: Vec<(f64, usize)> = Vec::with_capacity(seeds.len());
+    let mut frames_saturated = 0;
+    for (i, s) in seeds.iter().enumerate() {
+        let Some((point, _)) = prepared.tree.nearest_within(s.x, s.y, radius) else {
+            continue;
+        };
+        let star = &prepared.outcome.fits[prepared.fit_of_point[point]];
+        match selection::side_verdict(&inputs.reference, star, &inputs.selection) {
+            selection::SideVerdict::Passes => order.push((star.signal, i)),
+            selection::SideVerdict::FramesSaturated => frames_saturated += 1,
+            selection::SideVerdict::Cut => {}
+        }
+    }
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    (order.into_iter().map(|(_, i)| i).collect(), frames_saturated)
+}
+
+/// The target's fits, no more of them than the selection uses (Athenaeum issue #50): the seeds are fitted in
+/// [`seeds_in_selection_order`], in rounds of as many as are still missing, until [`circle_sample`] keeps the quota
+/// (`LnStarSelection::max_stars`). When the order ends with fewer than [`MIN_MATCHES`] pairs over the signal-to-noise
+/// cut, every other seed is fitted too: the bright-quarter rule ranks all the pairs there are. Every seed is a neighbour
+/// in every fit, so a star's fit is the one it has when all are fitted. The count is [`seeds_in_selection_order`]'s.
+#[allow(clippy::too_many_arguments)]
+fn fit_until_the_quota(
+    prepared: &PreparedReferenceChannel,
+    target_plane: &[f32],
+    width: usize,
+    height: usize,
+    seeds: &[Seed],
+    radius: f64,
+    allowed: Option<&[bool]>,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    inputs: &ScaleInputs<'_>,
+) -> (FitOutcome, usize) {
+    let quota = inputs.selection.max_stars as usize;
+    let (order, frames_saturated) = seeds_in_selection_order(prepared, seeds, radius, inputs);
+    let mut order = order.into_iter();
+    let mut whole = false;
+    let mut next = |fits: &[StarFit]| -> Vec<usize> {
+        if whole {
+            return Vec::new();
+        }
+        // the pairs over the signal-to-noise cut this far; under the other rule there are not enough of them yet
+        let kept = if fits.is_empty() {
+            None
+        } else {
+            let at: Vec<Option<(f64, f64)>> = fits.iter().map(|f| Some((f.x, f.y))).collect();
+            let (pairs, _) = choose_pairing_widened(&prepared.tree, &prepared.fit_of_point, &at, radius);
+            circle_sample(&prepared.outcome.fits, fits, &pairs, inputs)
+                .ok()
+                .filter(|s| s.rule == SelectionRule::Snr)
+                .map(|s| s.sample.ratios.len())
+        };
+        let missing = quota.saturating_sub(kept.unwrap_or(0));
+        let round: Vec<usize> = order.by_ref().take(missing).collect();
+        if round.is_empty() && kept.is_none() {
+            whole = true;
+            return (0..seeds.len()).collect();
+        }
+        round
+    };
+    let out = fit_stars_in_rounds(target_plane, width, height, seeds, &ln_fit_options(allowed), pool, &mut next);
+    (out, frames_saturated)
+}
+
 /// Selection, then the flux ratios of the kept pairs (spec §3, L-11).
 /// `matches` keeps its meaning — valid PSF-signal pairs BEFORE selection
 /// (P-15); the sample is the selected pairs in rank order. The ratios are
 /// the PSF signals' or, under `CommonAperture`, the circle fluxes' (§4.1).
-fn measured_sample(
+fn circle_sample(
     ref_fits: &[StarFit],
     tgt_fits: &[StarFit],
     pairs: &[(usize, usize)],
     inputs: &ScaleInputs<'_>,
-) -> Result<MeasuredSample, LnError> {
+) -> Result<CircleSample, LnError> {
     let valid = |r: usize, t: usize| ref_fits[r].signal > 0.0 && tgt_fits[t].signal > 0.0;
     let matches = pairs.iter().filter(|&&(r, t)| valid(r, t)).count();
     let c = selection::rank_candidates(
@@ -545,9 +642,9 @@ fn measured_sample(
         &inputs.selection,
     )?;
     let mut sample = RatioSample::default();
-    let (mut aperture_px, mut common_fwhm_px, mut growth_factor) = (None, None, None);
-    let mut growth_pairs = None;
+    let (mut aperture_px, mut common_fwhm_px) = (None, None);
     let mut annulus_crowding = None;
+    let mut kept_pairs = Vec::new();
     match inputs.estimator {
         LnFluxEstimator::PsfSignal => {
             for &(r, t) in &c.ranked {
@@ -594,16 +691,8 @@ fn measured_sample(
             }
             let radius = aperture::aperture_multiple(inputs.aperture) * f;
             let (sky_in, sky_out) = (aperture::SKY_INNER_FWHM * f, aperture::SKY_OUTER_FWHM * f);
-            let rs = ApertureSide {
-                plane: inputs.reference.plane,
-                present: inputs.reference_present,
-            };
-            let ts = ApertureSide {
-                plane: inputs.target.plane,
-                present: inputs.target_present,
-            };
+            let (rs, ts) = aperture_sides(inputs);
             let mut scratch = Vec::new();
-            let mut kept_pairs = Vec::new();
             let mut crowding: Vec<f64> = Vec::new();
             for &(r, t) in &c.ranked {
                 if sample.ratios.len() >= c.quota {
@@ -645,72 +734,6 @@ fn measured_sample(
                 sample.tgt_fwhm.push(tf.fwhm());
                 kept_pairs.push((r, t, fr, ft));
             }
-            if inputs.aperture == LnAperture::GrowthCurve {
-                // L-13, P-10: the light beyond 2F, from the first pairs whose
-                // 5F circle is valid on both frames; median of the ratio of
-                // the 5F-to-2F flux ratios. RCR is scale-equivariant, so
-                // multiplying every ratio by c equals c times its location.
-                //
-                // M-7 (final review): "the first 100 valid pairs" is read as
-                // the first 100 QUALIFYING pairs — the walk goes past a pair
-                // whose 5F circle is invalid on either frame instead of
-                // counting it. That is the intended reading of spec §4.1.
-                let outer = aperture::GROWTH_OUTER_FWHM * f;
-                let mut cs: Vec<f64> = Vec::new();
-                for &(r, t, fr, ft) in &kept_pairs {
-                    if cs.len() >= aperture::GROWTH_PAIRS {
-                        break;
-                    }
-                    let (rf, tf) = (&ref_fits[r], &tgt_fits[t]);
-                    if let (Some(f5r), Some(f5t)) = (
-                        aperture::circle_flux(
-                            &rs,
-                            rf.x,
-                            rf.y,
-                            outer,
-                            sky_in,
-                            sky_out,
-                            &mut scratch,
-                        ),
-                        aperture::circle_flux(
-                            &ts,
-                            tf.x,
-                            tf.y,
-                            outer,
-                            sky_in,
-                            sky_out,
-                            &mut scratch,
-                        ),
-                    ) {
-                        cs.push((f5r / fr) / (f5t / ft));
-                    }
-                }
-                // I-2: the sample size is logged; `c` is NOT changed below
-                // the floor (whether to fall back to 1 is the owner's call).
-                let n_growth = cs.len();
-                if n_growth > 0 && n_growth < GROWTH_PAIRS_WARN_BELOW {
-                    warn!(
-                        ln_growth_pairs = n_growth,
-                        ln_growth_factor = median_f64(&mut cs.clone()),
-                        ln_common_fwhm_px = f,
-                        "ln growth curve: few pairs have their outer circle on both frames; the correction rests on them"
-                    );
-                }
-                growth_pairs = Some(n_growth);
-                let growth = if cs.is_empty() {
-                    warn!(
-                        ln_common_fwhm_px = f,
-                        "ln growth curve: no pair has its outer circle on both frames; the 2 x FWHM ratio is kept"
-                    );
-                    1.0
-                } else {
-                    median_f64(&mut cs)
-                };
-                for z in sample.ratios.iter_mut() {
-                    *z *= growth;
-                }
-                growth_factor = Some(growth);
-            }
             aperture_px = Some(radius);
             common_fwhm_px = Some(f);
             annulus_crowding = Some(if crowding.is_empty() {
@@ -719,6 +742,103 @@ fn measured_sample(
                 median_f64(&mut crowding)
             });
         }
+    }
+    Ok(CircleSample {
+        sample,
+        matches,
+        rule: c.rule,
+        aperture_px,
+        common_fwhm_px,
+        annulus_crowding,
+        kept_pairs,
+    })
+}
+
+/// [`circle_sample`], then the growth curve over its first pairs and the least number of pairs a scale is read from.
+fn measured_sample(
+    ref_fits: &[StarFit],
+    tgt_fits: &[StarFit],
+    pairs: &[(usize, usize)],
+    inputs: &ScaleInputs<'_>,
+) -> Result<MeasuredSample, LnError> {
+    let CircleSample {
+        mut sample,
+        matches,
+        rule,
+        aperture_px,
+        common_fwhm_px,
+        annulus_crowding,
+        kept_pairs,
+    } = circle_sample(ref_fits, tgt_fits, pairs, inputs)?;
+    let (mut growth_factor, mut growth_pairs) = (None, None);
+    if let (LnAperture::GrowthCurve, Some(f)) = (inputs.aperture, common_fwhm_px) {
+        let (rs, ts) = aperture_sides(inputs);
+        let (sky_in, sky_out) = (aperture::SKY_INNER_FWHM * f, aperture::SKY_OUTER_FWHM * f);
+        let mut scratch = Vec::new();
+        // L-13, P-10: the light beyond 2F, from the first pairs whose
+        // 5F circle is valid on both frames; median of the ratio of
+        // the 5F-to-2F flux ratios. RCR is scale-equivariant, so
+        // multiplying every ratio by c equals c times its location.
+        //
+        // M-7 (final review): "the first 100 valid pairs" is read as
+        // the first 100 QUALIFYING pairs — the walk goes past a pair
+        // whose 5F circle is invalid on either frame instead of
+        // counting it. That is the intended reading of spec §4.1.
+        let outer = aperture::GROWTH_OUTER_FWHM * f;
+        let mut cs: Vec<f64> = Vec::new();
+        for &(r, t, fr, ft) in &kept_pairs {
+            if cs.len() >= aperture::GROWTH_PAIRS {
+                break;
+            }
+            let (rf, tf) = (&ref_fits[r], &tgt_fits[t]);
+            if let (Some(f5r), Some(f5t)) = (
+                aperture::circle_flux(
+                    &rs,
+                    rf.x,
+                    rf.y,
+                    outer,
+                    sky_in,
+                    sky_out,
+                    &mut scratch,
+                ),
+                aperture::circle_flux(
+                    &ts,
+                    tf.x,
+                    tf.y,
+                    outer,
+                    sky_in,
+                    sky_out,
+                    &mut scratch,
+                ),
+            ) {
+                cs.push((f5r / fr) / (f5t / ft));
+            }
+        }
+        // I-2: the sample size is logged; `c` is NOT changed below
+        // the floor (whether to fall back to 1 is the owner's call).
+        let n_growth = cs.len();
+        if n_growth > 0 && n_growth < GROWTH_PAIRS_WARN_BELOW {
+            warn!(
+                ln_growth_pairs = n_growth,
+                ln_growth_factor = median_f64(&mut cs.clone()),
+                ln_common_fwhm_px = f,
+                "ln growth curve: few pairs have their outer circle on both frames; the correction rests on them"
+            );
+        }
+        growth_pairs = Some(n_growth);
+        let growth = if cs.is_empty() {
+            warn!(
+                ln_common_fwhm_px = f,
+                "ln growth curve: no pair has its outer circle on both frames; the 2 x FWHM ratio is kept"
+            );
+            1.0
+        } else {
+            median_f64(&mut cs)
+        };
+        for z in sample.ratios.iter_mut() {
+            *z *= growth;
+        }
+        growth_factor = Some(growth);
     }
     if sample.ratios.len() < MIN_MATCHES {
         if inputs.estimator == LnFluxEstimator::CommonAperture {
@@ -742,8 +862,7 @@ fn measured_sample(
     Ok(MeasuredSample {
         sample,
         matches,
-        rule: c.rule,
-        ref_frames_saturated: c.ref_frames_saturated,
+        rule,
         aperture_px,
         common_fwhm_px,
         growth_factor,
@@ -1506,13 +1625,16 @@ fn relative_scale_from_seeds_core(
     let t = Instant::now();
     // F-5 round 4: the one fit with LN's full scale and `allowed`
     // as the aperture correction's footprint (`ln_fit_options`).
-    let mut tgt_outcome = fit_stars_at(
+    let (mut tgt_outcome, ref_frames_saturated) = fit_until_the_quota(
+        prepared,
         target_plane,
         ref_width,
         ref_height,
         &seeds,
-        &ln_fit_options(allowed),
+        match_radius_px,
+        allowed,
         pool,
+        inputs,
     );
     // Task 10b, ruling B3: the pair's ring geometry (per-side: as fitted).
     let ref_fits = ring_matched_reference(
@@ -1542,7 +1664,6 @@ fn relative_scale_from_seeds_core(
         sample,
         matches,
         rule,
-        ref_frames_saturated,
         aperture_px,
         common_fwhm_px,
         growth_factor,
@@ -3118,6 +3239,72 @@ mod tests {
         assert!((r.scale - 1.25).abs() < 0.02, "scale {}", r.scale);
     }
 
+    /// Athenaeum issue #50, through the seeds the scale call makes: the walk stops at the quota, keeps the stars the
+    /// selection keeps when every seed is fitted, each with that very fit, and does not depend on the thread count. Stars
+    /// the target does not show cost a second round, not a pair. Under the least number of pairs every seed is fitted.
+    #[test]
+    fn the_refit_stops_at_the_quota_and_keeps_the_same_stars_and_fits() {
+        let mut stars = star_grid(50);
+        // a companion 9 px off every third star: a neighbour, fitted or not
+        let near: Vec<(f64, f64, f64)> = stars.iter().step_by(3).map(|&(x, y, a)| (x + 9.0, y + 2.0, 0.5 * a)).collect();
+        stars.extend(near);
+        let anchor = (500.0, 368.0, 0.90);
+        let brightest = {
+            let mut by: Vec<usize> = (0..stars.len()).collect();
+            by.sort_by(|&a, &b| stars[b].2.total_cmp(&stars[a].2));
+            by[..3].to_vec()
+        };
+        let mut seen = scale_stars(&stars, 0.8);
+        for &i in &brightest {
+            seen[i].2 = 0.012; // six sigma in the target: under the cut of 40
+        }
+        stars.push(anchor);
+        seen.push(anchor);
+        let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 51);
+        let target = synthetic_star_field(WIDTH, HEIGHT, &seen, FWHM, NOISE, 52);
+        let (rn, tn) = (noise_of(&reference), noise_of(&target));
+        let prepared =
+            PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
+        let mut seeds: Vec<Seed> =
+            stars.iter().map(|&(x, y, a)| Seed { x, y, peak: a, flux: a }).collect();
+        seeds.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+        let inputs = |max_stars: u32, min_peak_snr: f64| ScaleInputs {
+            estimator: LnFluxEstimator::CommonAperture,
+            ..measured_inputs(&reference, &target, &rn, &tn, LnStarSelection { max_stars, min_peak_snr, ..Default::default() })
+        };
+        let walk = |inp: &ScaleInputs<'_>, pool: Option<&Arc<rayon::ThreadPool>>| {
+            fit_until_the_quota(&prepared, &target, WIDTH, HEIGHT, &seeds, 4.0, None, pool, inp).0
+        };
+        let all = fit_stars_at(&target, WIDTH, HEIGHT, &seeds, &ln_fit_options(None), None);
+        let kept = |out: &FitOutcome, inp: &ScaleInputs<'_>| {
+            let at: Vec<Option<(f64, f64)>> = out.fits.iter().map(|f| Some((f.x, f.y))).collect();
+            let (pairs, _) = choose_pairing_widened(&prepared.tree, &prepared.fit_of_point, &at, 4.0);
+            let s = circle_sample(&prepared.outcome.fits, &out.fits, &pairs, inp).expect("a sample");
+            let own = |t: usize| {
+                let f = &out.fits[t];
+                [f.x, f.y, f.amplitude, f.background, f.fwhm_x, f.fwhm_y, f.peak5].map(f64::to_bits)
+            };
+            (s.rule, s.kept_pairs.iter().map(|&(r, t, _, _)| (r, own(t))).collect::<Vec<_>>())
+        };
+
+        let cut = inputs(25, 40.0);
+        let some = walk(&cut, None);
+        assert!(some.seeds > 25 && some.seeds < 40, "a second round for the missing pairs only: {}", some.seeds);
+        let (rule, stars_kept) = kept(&some, &cut);
+        assert_eq!((rule, stars_kept.len()), (SelectionRule::Snr, 25));
+        assert_eq!(stars_kept, kept(&all, &cut).1);
+        for threads in [1, 4] {
+            let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap());
+            assert_eq!(format!("{:?}", walk(&cut, Some(&pool))), format!("{some:?}"), "{threads} threads");
+        }
+
+        // no star over the cut on either side: the bright-quarter rule, on every seed
+        let none = inputs(25, 1e6);
+        let whole = walk(&none, None);
+        assert_eq!(format!("{whole:?}"), format!("{all:?}"));
+        assert_eq!(kept(&whole, &none).0, SelectionRule::BrightQuarter);
+    }
+
     /// The masked diag wrapper is the masked call plus the diag: on the
     /// selection fixture, restricted to its left half, both give one result.
     #[test]
@@ -3198,7 +3385,9 @@ mod tests {
             ..LnStarSelection::OFF
         });
         assert_eq!(capped.selected, 25);
-        assert_eq!(capped.matches, off.matches);
+        // Athenaeum issue #50: the refit stops at the quota, so only its pairs are there to count
+        assert_eq!(capped.matches, 25);
+        assert!(off.matches > 40, "{}", off.matches);
     }
 
     /// The point of F1, end to end: a target with broader seeing, scaled by
