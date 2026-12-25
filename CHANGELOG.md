@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Fields nothing used are gone from `stacking::measure`** (Athenaeum issue #75): `MeasureOptions::min_snr`, which no
+measurement read, and `MeasureTimings`' `background_ms`, `noise_ms`, `detect_ms` and `fit_ms`, which were always 0
+(`read_ms` stays). Neither is in a stage hash or a stored measurement, so nothing is measured again. A stored measurement
+whose `refusedByReason` names one of the six reasons rustafits removed still opens.
+
 **The frame-common star set no longer reads a blend-neighbour mark** (Athenaeum issue #56). rustafits removed
 `StarFlags::BLEND_NEIGHBOUR`. Nothing had set it, so no set and no weight moves.
 

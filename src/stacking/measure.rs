@@ -62,8 +62,6 @@ pub struct MeasureOptions {
     pub block_floor: sm::BlockFloor,
     /// The scale (dispersion) estimator behind the plane's normalization location and scale (`location`, `scale`).
     pub scale_estimator: ScaleEstimator,
-    /// Kept for the stored config's shape; the one path reads no flux-SNR floor (its screen is `star_measure`'s own).
-    pub min_snr: f32,
     /// The detection threshold: the matched filter's, in σ of the filtered plane's noise (default
     /// [`DEFAULT_DETECTION_THRESHOLD`] = [`sm::DEFAULT_THRESHOLD`], 6). The measurement hands it to the module's detection as is.
     pub detection_threshold: f64,
@@ -78,7 +76,6 @@ impl MeasureOptions {
             max_stars,
             block_floor: sm::BlockFloor::NONE,
             scale_estimator: ScaleEstimator::Bwmv,
-            min_snr: 5.0,
             detection_threshold: DEFAULT_DETECTION_THRESHOLD,
         }
     }
@@ -116,21 +113,13 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// (Athenaeum issue #47; rustafits' `MEASURE_VERSION` 14).
 pub const MEASURE_STAGE_VERSION: u32 = 9;
 
-/// Per-phase wall time of one plane's measurement (perf tier 1 Task 0).
+/// Wall time of one plane's read (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
 /// shape, and a timing is not a measurement.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MeasureTimings {
     /// Milliseconds spent reading the plane.
     pub read_ms: u64,
-    /// Milliseconds spent building the large-scale background model.
-    pub background_ms: u64,
-    /// Milliseconds spent estimating the noise.
-    pub noise_ms: u64,
-    /// Milliseconds spent detecting seeds.
-    pub detect_ms: u64,
-    /// Milliseconds spent on the profile fits.
-    pub fit_ms: u64,
 }
 
 /// One channel's measurement, in native `[0, 1]` units.
@@ -299,7 +288,7 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
-    /// Per-phase wall time of this plane's measurement (perf tier 1 Task 0).
+    /// Wall time of this plane's read (perf tier 1 Task 0).
     /// Not part of the cached `metrics` artifact payload — a timing, not a measurement.
     #[serde(skip)]
     pub timings: MeasureTimings,
@@ -741,8 +730,7 @@ fn measure_planes_in_domain<'a, E>(
         list_ms,
         "frame star list measured"
     );
-    // The list's time is on the plane that measured it: the list plane, or plane 0 for a mosaic's green sites. The
-    // module no longer reports the background and noise phase times, so `timings` keeps them at 0.
+    // The list's time is on the plane that measured it: the list plane, or plane 0 for a mosaic's green sites.
     let list_owner = if mosaic.is_some() { 0 } else { list_p };
     let fits: Vec<StarFit> = m.accepted().map(|s| s.fit.clone()).collect();
     let ht = ht_sums(&fits);
@@ -1975,6 +1963,18 @@ mod tests {
             assert!(!json.contains(key), "{key} in {json}");
         }
         assert_eq!(json, PLAIN_CHANNEL_JSON);
+    }
+
+    /// A payload whose refusals name the six reasons rustafits removed (Athenaeum issue #75) still opens and keeps their
+    /// counts: the reasons are strings on the wire.
+    #[test]
+    fn a_payload_that_names_a_removed_refusal_reason_still_opens() {
+        let named = "\"refusedByReason\":{\"betaBound\":1,\"defocused\":2,\"fitFailed\":3,\"nonFinite\":4,\"quality\":5,\"residualTooLarge\":6,\"trailed\":7}";
+        let json = PLAIN_CHANNEL_JSON.replace("\"refusedByReason\":{}", named).replace("\"starsRefused\":0", "\"starsRefused\":28");
+        let c: ChannelMeasurement = serde_json::from_str(&json).unwrap();
+        assert_eq!((c.stars_detected, c.stars_refused, c.refused_by_reason.len()), (5, 28, 7));
+        assert_eq!(c.refused_by_reason.values().sum::<usize>(), 28);
+        assert_eq!(serde_json::to_string(&c).unwrap(), json, "it is written back as it was read");
     }
 
     /// The bytes of [`a_plain_channel_writes_none_of_the_optional_keys`]'s channel on the 11a wire.

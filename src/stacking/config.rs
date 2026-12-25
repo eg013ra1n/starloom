@@ -17,9 +17,6 @@ use crate::stacking::register::{DistortionChoice, RegistrationConfig};
 use crate::stacking::weights::{FormulaWeights, SelectionConfig, WeightMode};
 use crate::star_measure::MEASURE_VERSION;
 
-/// The detector sensitivity stored with [`MeasureOptions::min_snr`]; the one path reads none (Task 11a ruling b).
-const MIN_SNR_SHAPE: f32 = 5.0;
-
 /// The measurement settings of a stacking run, chosen once per run: how frames are weighted, the star limit and the
 /// detection threshold (spec §9.2 `measurement:`). A stored document may still carry the keys the one yardstick
 /// removed (`psfModel`, `seedSource`, `seedDetector`, `seedPrefilter`, `fitStars`, and the old peak detector's level
@@ -376,14 +373,12 @@ impl AlgorithmConfig {
     /// detection threshold reach the measurement as they are, the scale estimator is `normalization.scaleEstimator` (the
     /// two are stored separately because normalization's estimator also drives stage 5, which never measures a frame),
     /// and the star limit's block floor is [`Self::block_floor`]. Every measurement of a stacking run takes these
-    /// options: the frames, the masters, the SNR gain's crops and LN's integrated reference plane. `min_snr` is not a
-    /// `StackingConfig` field, so this takes the detector's own default sensitivity (`MIN_SNR_SHAPE`, 5.0).
+    /// options: the frames, the masters, the SNR gain's crops and LN's integrated reference plane.
     pub fn measure_options(&self) -> MeasureOptions {
         MeasureOptions {
             max_stars: self.measurement.max_stars,
             block_floor: self.block_floor(),
             scale_estimator: self.normalization.scale_estimator,
-            min_snr: MIN_SNR_SHAPE,
             detection_threshold: self.measurement.detection_threshold,
         }
     }
