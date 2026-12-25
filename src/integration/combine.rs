@@ -2998,11 +2998,11 @@ mod tests {
     /// undithered frames is this case.
     #[test]
     fn esd_stop_keeps_a_hot_pixel_repeated_in_13_of_92_frames() {
-        for (hot, esd_kept) in [(7u16, 85usize), (13, 92)] {
+        for (hot, esd_kept) in [(7u16, 85u16), (13, 92)] {
             let make = || planted_stack(92 - hot as usize, 1000.0, 10.0, 0xE5D_0079, &vec![2000.0; hot as usize]);
             let mut esd = make();
             let (kept, _) = reject_esd(&mut esd, 0.3, 0.05, 1.5);
-            assert_eq!(kept, esd_kept, "ESD with {hot} hot samples");
+            assert_eq!(survivors(&esd, kept), (0..esd_kept).collect::<Vec<_>>(), "ESD with {hot} hot samples");
             let mut linear = make();
             let (kept, _) = reject_linear_fit(&mut linear, 5.0, 3.5);
             assert_eq!(survivors(&linear, kept), (0..92 - hot).collect::<Vec<_>>(), "linear fit with {hot} hot samples");

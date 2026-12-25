@@ -140,7 +140,7 @@ and the new one costs 2.7 ns more per call. That was accepted for exactness.
 
 The rewrite moves output bits, so it was judged as every numeric change is: on a whole group, at master level. The
 group was 92 mono lights, calibrated, measured and registered once, then stacked by the 0.2 and the 0.3.0 kernels.
-The default rejection at 92 frames is the linear-fit clip (5.0 / 3.5).
+The default rejection at 92 frames was the linear-fit clip (5.0 / 3.5) in 0.3.0; after it, `auto` takes ESD from 20 frames.
 
 | | linear-fit clip | ESD (0.3 / 0.05 / 1.5) |
 | ---- | ---- | ---- |

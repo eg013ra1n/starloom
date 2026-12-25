@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Auto rejects by ESD from 20 frames, not by the linear fit** (Athenaeum issue #78). `RejectionChoice::Auto` at 20
 frames or more resolves to exactly what `seeded("esd")` gives (outliers 0.3, alpha 0.05, low relaxation 1.5; nothing
 tuned). Under 20 frames nothing changes, and `linearFitClip` stays a choice. `INTEGRATE_VERSION` 4. ESD here stops at
-the first test that fails, not at Rosner's largest one that passes: the star cores of the sharpest frames stay whole,
-and a hot pixel repeated in many undithered frames can stay (of 92 samples 7 equal hot ones go, 13 stay).
+the first test that fails, not at Rosner's largest one that passes: on long stacks the star cores of the sharpest
+frames stay whole, and a hot pixel that falls on one spot in more than about one frame of ten stays (of 92 samples 8
+equal hot ones go, 13 stay).
 
 **Local normalization drops disagreeing star pairs at Chauvenet's limit** (Athenaeum issue #77). The robust fit of the
 matched stars' flux ratios used a limit of 0.3, a value taken from another program; it is now `LN_RCR_LIMIT`, 0.5, the
