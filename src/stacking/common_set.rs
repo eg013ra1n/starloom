@@ -1,28 +1,39 @@
-//! The frame-common star set (Plan D, D1; ruling PD-3; the one yardstick, spec 5.4): the stars that are unclipped and
-//! measurable in (almost) every included, aligned member of one group, and each member's flux over exactly those stars.
+//! A frame's light: the stars it shares with one anchor frame of its group, and nothing else (Athenaeum issue #82).
 //!
-//! One set per FRAME of a group: an OSC frame has one star list (its mosaic's green sites), shared by its three
-//! channels, so the group has one set, not one per plane. Why a set: a frame's PSF-family weight reads its total
-//! starlight (`TFlux`, `TMeanFlux`). That total follows the seeing: clipped stars carry most of it and are extrapolated
-//! from their wings, and stars stop clipping as the seeing softens. The flux of the SAME unclipped stars in every frame
-//! follows the sky's transparency only. The anchor's isolation test reads the fits of its `.athf`. A star whose fit was
-//! refused is not in that list, a refused blend included, so it does not count as a neighbour (measured in Athenaeum
-//! issue #56).
+//! One anchor per group ([`pick_anchor`]); its bright, isolated voters are the group's candidates ([`candidates`]). A
+//! frame's light over the anchor's is the median, over the candidates it shares with the anchor, of the two aperture
+//! sums' ratio ([`member_light`]): a star is strict once, on the anchor, and in the other frame it only has to be
+//! unclipped and matched alone. No star has to be on any third frame, so a group of several framings, or a night with
+//! cloud, keeps a figure for every frame that shares three stars with the anchor. A frame's own total would follow its
+//! seeing (clipped stars carry most of it and are extrapolated from their wings, and stars stop clipping as the seeing
+//! softens), which is why the light is read on the same stars in both frames.
 //!
-//! Pure logic, no I/O and no weights. The caller (`pipeline/weights.rs::reweigh`, and Athenaeum's run) reads one member's
-//! `.athf` fits at a time and hands the module its [`MemberFrame`]. The flux the ratios read is the list's `signal`: the
-//! model flux times the applied aperture correction `c` (rustafits' `StarFit::signal`), the one flux every other reader of
-//! the list has. A fit is eligible when the stored flags say it is a VOTER (spec 4.5: not clipped, not faint, `beta` free
-//! and so on; an extended voter is a voter, R6-REVERT) with a finite positive `signal` and `area`; the anchor's candidates
-//! are its voters of weight 1 (every voter of a whole list, the block's voters of a list that is not whole, chosen by the
-//! stored flags and never by testing a weight; F2 #8).
+//! A star counts in a frame when its light PREDICTED from the anchor and the ratio has an SNR of [`CORRECTION_MIN_SNR`]
+//! or more there. A cut on the frame's own noisy value would keep the faint stars that noise lifted and read the frame
+//! too bright (Hogg & Turner 1998). The ratio and the set are read again until the set stops moving.
 //!
-//! Steps, in order:
-//! 1. [`pick_anchor`]: one member per group, picked without any weight (PD-1).
-//! 2. [`candidates`]: the anchor's isolated, unflagged, bright-enough voters, mapped into group coordinates.
-//! 3. [`match_member`]: per member, which candidate has a unique, usable fit (through that member's own map).
-//! 4. [`common_flux`]: the set (usable in at least [`COMMON_MIN_PRESENCE`] of the members) and every member's paired
-//!    flux ratio to the anchor over the stars it has.
+//! The flux read is the aperture sum ([`StarFit::ap_sum`], 3 ring FWHM): the fitted star flux follows the star's shape,
+//! which changes over some rigs' fields. A group whose lists carry no aperture sum (colour frames today) reads
+//! [`StarFit::signal`] in every step, the whole group one kind.
+//!
+//! One list per FRAME: an OSC frame has one star list (its mosaic's green sites), shared by its three channels. Pure
+//! logic, no I/O and no weights: the caller (`pipeline/weights.rs`, and Athenaeum's run) reads one member's `.athf` fits
+//! at a time and hands the module its [`MemberFrame`]. The SNR gain reads the same candidates' positions with its own
+//! pairing ([`match_member`]).
+//!
+//! # References
+//!
+//! - James Annis, Marcelle Soares-Santos, Michael A. Strauss, Andrew C. Becker, Scott Dodelson, Xiaohui Fan, James E.
+//!   Gunn, Jiangang Hao, Zeljko Ivezic, Sebastian Jester, Linhua Jiang, David E. Johnston, Jeffrey M. Kubo, Hubert
+//!   Lampeitl, Huan Lin, Robert H. Lupton, Gajus Miknaitis, Hee-Jong Seo, Melanie Simet, Brian Yanny, "The Sloan Digital
+//!   Sky Survey Coadd: 275 deg² of deep SDSS imaging on Stripe 82", The Astrophysical Journal 794, 120 (2014): a frame's
+//!   scale is the median flux ratio of its reference stars.
+//! - Barak Zackay, Eran O. Ofek, "How to COAAD images. I. Optimal source detection and photometry of point sources using
+//!   ensembles of images", The Astrophysical Journal 836, 187 (2017): a frame's weight needs its flux scale; the flux is
+//!   read in an aperture that holds the star whatever the seeing.
+//! - David W. Hogg, Edwin L. Turner, "A maximum likelihood method to improve faint-source flux and color estimates",
+//!   Publications of the Astronomical Society of the Pacific 110, 727 (1998): a source selected and measured on one image
+//!   reads high near the detection limit.
 
 use crate::geometry::{KdTree2, PixelMap};
 use crate::stacking::measure::ADU_SCALE;
@@ -39,25 +50,10 @@ const POINT_SOURCE_MATCH_PX: f64 = 1.5;
 /// removed `photometry::POINT_SOURCE_MATCH_PER_FIELD_FWHM` (0.5), kept here as above.
 const POINT_SOURCE_MATCH_PER_FIELD_FWHM: f64 = 0.5;
 
-/// Fewer common stars than this: the group has no common flux (PD-3, PD-6).
-pub const COMMON_MIN_STARS: usize = 20;
-/// A star joins the set when it is usable in at least this share of the included, aligned members (PD-3).
-pub const COMMON_MIN_PRESENCE: f64 = 0.9;
-/// A set under this share of the anchor's candidates is logged (PD-39, PD-44): candidates enter group coordinates through
-/// the anchor's one registration map ([`candidates`]), so a map that is off by more than the match radius over part of the
-/// frame removes those stars from every member at once. A wrong half-frame map halves whatever the group reads: runB mono L
-/// read 0.54 on a wrong anchor map and 0.96 on the repaired one. The correct maps read 0.669 (hc11 L: five nights, FWHM
-/// 5.6 to 9.2 px), 0.784 (runB OSC p0) and 0.775 (s204 OSC p0; the beta-floor plane's faint set), all from DF's ln-truth
-/// final (2026-11-02). So 0.8 was a seeing-spread detector (it fired on 3 of 10 correct group-planes) and 0.6 sits between
-/// the two readings. A map error that removes under 40 % of the candidates is silent here. When any member of the group
-/// binds, the candidates are the anchor's block ([`candidates`]) and so is this share's denominator (spec 5.4).
-pub const COMMON_WARN_SHARE: f64 = 0.6;
-
-/// Whether a set of `stars` out of `candidates` is under [`COMMON_WARN_SHARE`] of them (PD-39). A caller with no
-/// candidate has no set to judge.
-pub fn set_is_small_against_candidates(stars: usize, candidates: usize) -> bool {
-    candidates > 0 && (stars as f64) < COMMON_WARN_SHARE * candidates as f64
-}
+/// The least number of stars a frame's light is read on: the least at which a median outvotes one wrong star.
+const SHARED_MIN_STARS: usize = 3;
+/// The most times the predicted-SNR set and the ratio are read again (they settle in two or three).
+const SHARED_MAX_ROUNDS: usize = 5;
 
 /// One member frame, as the module reads it. Nothing is owned: the caller keeps one member's fits resident at a time.
 #[derive(Debug, Clone, Copy)]
@@ -78,9 +74,7 @@ pub struct MemberFrame<'a> {
     pub whole: bool,
 }
 
-/// One of the anchor's candidate stars: group coordinates, native flux units. `signal` and `mean` are the model flux
-/// times the applied `c` (and its mean over the FWTM area) with the stand-in `c` applied: the scale of the anchor's
-/// whole-set sums.
+/// One of the anchor's candidate stars: group coordinates, native flux units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candidate {
     /// Column in the group's pixel grid, in pixels (0-based, integer values at pixel centres).
@@ -89,51 +83,23 @@ pub struct Candidate {
     pub y: f64,
     /// The star's `signal` with the stand-in `c`, in normalized units (summed over the star).
     pub signal: f64,
-    /// `signal` divided by the star's FWTM area: the mean flux per pixel, in normalized units.
-    pub mean: f64,
-    /// The anchor's field FWHM, px: the match radius of every member reads it ([`match_member`]).
+    /// The star's aperture sum in normalized units; NaN when the list has none for it.
+    pub ap: f64,
+    /// The distance to the nearest other fit of the anchor, anchor pixels; infinite when there is none.
+    pub alone_px: f64,
+    /// The anchor's field FWHM, px: the match radius and the isolation of every member read it.
     pub anchor_fwhm_px: f64,
 }
 
-/// A candidate's fit in one member: native flux units, the member's stand-in `c` applied.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Usable {
-    /// The member's `signal` for the candidate with the stand-in `c` applied, in normalized units.
-    pub signal: f64,
-    /// `signal` divided by the star's FWTM area: the mean flux per pixel, in normalized units.
-    pub mean: f64,
-}
-
-/// One member's flux over the common set, native units: `tflux` and `tmean_flux` are the paired ratio to the anchor (of
-/// `signal`, resp. `signal / area`) times the anchor's whole-set sums, `paired` is how many set stars the member has.
+/// One member's light against the anchor, native units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CommonFlux {
-    /// The member's total flux over the common set, in normalized units.
+    /// The member's ratio to the anchor times the anchor's summed `signal` over its candidates, normalized units.
     pub tflux: f64,
-    /// The member's total of the per-pixel mean flux over the common set, in normalized units.
+    /// `tflux` over the median FWTM area of the member's own voters: the mean flux per pixel.
     pub tmean_flux: f64,
-    /// How many of the set's stars the member has (a count of stars).
+    /// How many stars the ratio was read on (a count of stars).
     pub paired: usize,
-}
-
-/// What the common-set step found for one group: the set and every member's flux over it, or the reason there is none.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CommonOutcome {
-    /// `positions` are the set's stars in group coordinates; `per_member` is in the order of `usable`.
-    Measured {
-        /// The set's stars as (column, row) in the group's pixel grid, in pixels.
-        positions: Vec<(f64, f64)>,
-        /// Each member's flux over the set, in the order of the `usable` argument.
-        per_member: Vec<CommonFlux>,
-    },
-    /// Fewer than [`COMMON_MIN_STARS`] stars are common: no common flux for this group.
-    TooFewStars {
-        /// How many stars were common (a count, under [`COMMON_MIN_STARS`]).
-        stars: usize
-    },
-    /// The match table does not fit the candidates or the anchor: a wiring bug of the caller, never a property of the
-    /// sky. A caller must not read it as "under 20 stars" (PD-6's fallback reason).
-    MalformedTable,
 }
 
 /// The group's anchor: among the members whose weighted unsaturated-star count (`ChannelMeasurement::stars_unsaturated`,
@@ -189,6 +155,18 @@ fn flux_fit(f: &StarFit) -> bool {
     f.flags.voter() && f.signal.is_finite() && f.signal > 0.0 && f.area.is_finite() && f.area > 0.0
 }
 
+/// The distance from the fit at `p` to the nearest other fit of `tree`, which holds none within `clear`.
+fn nearest_other(tree: &KdTree2, p: (f64, f64), clear: f64) -> f64 {
+    let mut radius = 2.0 * clear;
+    while tree.len() > 1 && radius.is_finite() {
+        if let Some(&(_, d)) = tree.within(p.0, p.1, radius).get(1) {
+            return d;
+        }
+        radius *= 2.0;
+    }
+    f64::INFINITY
+}
+
 /// The anchor's candidate stars in group coordinates: a `flux_fit` of weight 1 by the stored flags (every voter of a
 /// whole list; the voters carrying `StarFlags::BLOCK` when the list is not whole or when `group_binds`, so like is
 /// compared with like: an unbound anchor counts all its voters, a bound member holds only its block at weight 1, spec
@@ -237,30 +215,26 @@ pub fn candidates(anchor: &MemberFrame<'_>, group_binds: bool) -> Vec<Candidate>
             x,
             y,
             signal: signal * c,
-            mean: signal / fit.area * c,
+            ap: fit.ap_sum / adu,
+            alone_px: nearest_other(&tree, pts[k], isolation),
             anchor_fwhm_px: f,
         });
     }
     out
 }
 
-/// For each candidate, the member's fit if there is exactly one within the match radius in group coordinates (two
-/// within the radius leave the candidate unmatched in this member) and it is a `flux_fit` of weight 1 by the stored
-/// flags: every voter of a whole list, the voters carrying [`crate::star_measure::StarFlags::BLOCK`] when the member's list is not whole (a rest
-/// fit of a bound member has weight R / visited and is not matched; spec 5.2 and 5.4, S3's proxy matched weight-1 voters
-/// alone), with a finite positive `signal` and `area`.
-/// The radius is `max(POINT_SOURCE_MATCH_PX, POINT_SOURCE_MATCH_PER_FIELD_FWHM x max(F_anchor, F_member))`. Every member fit
-/// with a position counts for the uniqueness, clipped or extended ones too.
-pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option<Usable>> {
-    let mut out = vec![None; cands.len()];
+/// For each candidate, the member's one fit within the match radius of it in group coordinates (two within the radius
+/// leave the candidate unmatched in this member). The radius is `max(POINT_SOURCE_MATCH_PX,
+/// POINT_SOURCE_MATCH_PER_FIELD_FWHM x max(F_anchor, F_member))`. Every member fit with a position counts for the
+/// uniqueness, clipped or extended ones too.
+fn unique_fits<'a>(cands: &[Candidate], member: &MemberFrame<'a>) -> Vec<Option<&'a StarFit>> {
     if cands.is_empty() {
-        return out;
+        return Vec::new();
     }
-    let c = c_factor(member.c_stand_in);
-    let adu = ADU_SCALE as f64;
-    let mut at: Vec<usize> = Vec::with_capacity(member.fits.len());
-    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(member.fits.len());
-    for (i, fit) in member.fits.iter().enumerate() {
+    let fits: &'a [StarFit] = member.fits;
+    let mut at: Vec<usize> = Vec::with_capacity(fits.len());
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(fits.len());
+    for (i, fit) in fits.iter().enumerate() {
         if !(fit.x.is_finite() && fit.y.is_finite()) {
             continue;
         }
@@ -271,106 +245,134 @@ pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option
         }
     }
     let tree = KdTree2::build(&pts);
-    for (slot, cand) in out.iter_mut().zip(cands) {
-        let radius = POINT_SOURCE_MATCH_PX
-            .max(POINT_SOURCE_MATCH_PER_FIELD_FWHM * cand.anchor_fwhm_px.max(member.fwhm_px));
-        let hits = tree.within(cand.x, cand.y, radius);
-        if hits.len() != 1 {
-            continue;
-        }
-        let fit = &member.fits[at[hits[0].0]];
-        if flux_fit(fit) && (member.whole || fit.flags.block()) {
-            let signal = fit.signal / adu;
-            *slot = Some(Usable {
-                signal: signal * c,
-                mean: signal / fit.area * c,
-            });
-        }
-    }
-    out
+    cands
+        .iter()
+        .map(|cand| {
+            let radius = POINT_SOURCE_MATCH_PX
+                .max(POINT_SOURCE_MATCH_PER_FIELD_FWHM * cand.anchor_fwhm_px.max(member.fwhm_px));
+            let hits = tree.within(cand.x, cand.y, radius);
+            (hits.len() == 1).then(|| &fits[at[hits[0].0]])
+        })
+        .collect()
 }
 
-/// The common set and every member's flux over it. `usable[k]` is member k's [`match_member`] result (the anchor
-/// included, in member order), `anchor` the anchor's index in that order.
-///
-/// A candidate joins the set when it is usable (a matched fit) in at least [`COMMON_MIN_PRESENCE`] of the members; fewer
-/// than [`COMMON_MIN_STARS`] such stars leave no common flux ([`CommonOutcome::TooFewStars`]). Member f's flux is the paired
-/// ratio to the anchor over the set stars f has (`r_f` for `signal`, `q_f` for the mean flux), times the anchor's sums over
-/// the whole set (the scale the master's PSF SNR is read on), so a frame that lost a third of its stars to cloud still
-/// weighs by its transparency, not by the stars it lost. A member with no paired star reads 0 with no star paired. The anchor's own entry is the anchor's sums, exactly.
-///
-/// A table that does not fit (`usable` rows not as long as `cands`, or `anchor` past the table) is a wiring bug of the
-/// caller: an `error!`, a `debug_assert!`, and [`CommonOutcome::MalformedTable`] in a release build.
-pub fn common_flux(
-    cands: &[Candidate],
-    usable: &[Vec<Option<Usable>>],
-    anchor: usize,
-) -> CommonOutcome {
-    if anchor >= usable.len() || usable.iter().any(|u| u.len() != cands.len()) {
-        tracing::error!(
-            candidates = cands.len(),
-            members = usable.len(),
-            anchor,
-            "common set: the match table does not fit the candidates or the anchor"
-        );
-        debug_assert!(
-            false,
-            "common set: the match table does not fit the candidates or the anchor"
-        );
-        return CommonOutcome::MalformedTable;
-    }
-    let members = usable.len() as f64;
-    let set: Vec<usize> = (0..cands.len())
-        .filter(|&j| {
-            let present = usable.iter().filter(|u| u[j].is_some()).count();
-            present as f64 / members >= COMMON_MIN_PRESENCE
+/// The SNR gain's pairing: for each candidate, the `signal` (stand-in `c` applied, normalized units) of the member's one
+/// fit within the match radius when it is a `flux_fit` of weight 1 by the stored flags: every voter of a whole list, the
+/// voters carrying [`crate::star_measure::StarFlags::BLOCK`] when the list is not whole. The frame weight does not use
+/// this ([`member_light`]).
+pub fn match_member(cands: &[Candidate], member: &MemberFrame<'_>) -> Vec<Option<f64>> {
+    let c = c_factor(member.c_stand_in);
+    let adu = ADU_SCALE as f64;
+    unique_fits(cands, member)
+        .into_iter()
+        .map(|fit| {
+            fit.filter(|f| flux_fit(f) && (member.whole || f.flags.block())).map(|f| f.signal / adu * c)
         })
-        .collect();
-    if set.len() < COMMON_MIN_STARS {
-        return CommonOutcome::TooFewStars { stars: set.len() };
+        .collect()
+}
+
+/// The median of a non-empty slice; an even count takes the mean of the two middle values.
+fn median(values: &mut [f64]) -> f64 {
+    let n = values.len();
+    let (below, &mut high, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        high
+    } else {
+        (below.iter().copied().fold(f64::NEG_INFINITY, f64::max) + high) / 2.0
     }
-    let anchor_signal: f64 = set.iter().map(|&j| cands[j].signal).sum();
-    let anchor_mean: f64 = set.iter().map(|&j| cands[j].mean).sum();
-    let per_member = usable
+}
+
+/// The median FWTM area (px²) of the frame's own voters, over its whole list: the frame's star size.
+fn frame_area(member: &MemberFrame<'_>) -> Option<f64> {
+    let mut areas: Vec<f64> = member
+        .fits
         .iter()
-        .enumerate()
-        .map(|(k, u)| {
-            if k == anchor {
-                return CommonFlux {
-                    tflux: anchor_signal,
-                    tmean_flux: anchor_mean,
-                    paired: set.len(),
-                };
+        .filter(|f| f.flags.voter() && f.area.is_finite() && f.area > 0.0)
+        .map(|f| f.area)
+        .collect();
+    (!areas.is_empty()).then(|| median(&mut areas))
+}
+
+/// One member's light against the anchor, from the anchor's [`candidates`]; the anchor's own is read the same way and
+/// its ratio is exactly 1.
+///
+/// A candidate is shared when it stands alone in the anchor within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the wider
+/// of the two frames' FWHM, exactly one fit of the member lies within the match radius, that fit is not clipped, and
+/// both have the flux (module docs). The ratio is the median of member flux over anchor flux across the shared stars
+/// whose predicted light in the member (anchor flux x ratio) has an SNR of [`CORRECTION_MIN_SNR`] or more over the
+/// member's noise and star size; it starts as the median over all shared stars. A negative aperture sum in the member
+/// stays in: it is noise, and cutting it is a bias. `None` (no light) under [`SHARED_MIN_STARS`] stars, or for a member
+/// with no usable noise, FWHM or voter.
+pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<CommonFlux> {
+    if !(member.noise.is_finite() && member.noise > 0.0 && member.fwhm_px.is_finite()) {
+        return None;
+    }
+    let area = frame_area(member)?;
+    // One kind for the whole group, the anchor's.
+    let aperture = cands.iter().any(|c| c.ap.is_finite());
+    let c = c_factor(member.c_stand_in);
+    let adu = ADU_SCALE as f64;
+    // (anchor flux, member flux) of every shared star.
+    let shared: Vec<(f64, f64)> = cands
+        .iter()
+        .zip(unique_fits(cands, member))
+        .filter_map(|(cand, fit)| {
+            let fit = fit?;
+            let widest = cand.anchor_fwhm_px.max(member.fwhm_px);
+            if fit.flags.saturated() || cand.alone_px <= CORRECTION_ISOLATION_PER_FIELD_FWHM * widest {
+                return None;
             }
-            let (mut sig, mut sig_a, mut mean, mut mean_a, mut paired) =
-                (0.0, 0.0, 0.0, 0.0, 0usize);
-            for &j in &set {
-                if let Some(f) = u[j] {
-                    sig += f.signal;
-                    sig_a += cands[j].signal;
-                    mean += f.mean;
-                    mean_a += cands[j].mean;
-                    paired += 1;
-                }
-            }
-            if paired == 0 {
-                return CommonFlux {
-                    tflux: 0.0,
-                    tmean_flux: 0.0,
-                    paired: 0,
-                };
-            }
-            CommonFlux {
-                tflux: sig / sig_a * anchor_signal,
-                tmean_flux: mean / mean_a * anchor_mean,
-                paired,
-            }
+            let (a, m) = if aperture {
+                (cand.ap, fit.ap_sum / adu)
+            } else {
+                (cand.signal, fit.signal / adu * c)
+            };
+            (a.is_finite() && a > 0.0 && m.is_finite() && (aperture || m > 0.0)).then_some((a, m))
         })
         .collect();
-    CommonOutcome::Measured {
-        positions: set.iter().map(|&j| (cands[j].x, cands[j].y)).collect(),
-        per_member,
+    if shared.len() < SHARED_MIN_STARS {
+        return None;
     }
+    let ratio_over = |kept: &[bool]| {
+        let mut ratios: Vec<f64> = shared.iter().zip(kept).filter(|(_, &k)| k).map(|(&(a, m), _)| m / a).collect();
+        median(&mut ratios)
+    };
+    let floor = CORRECTION_MIN_SNR * member.noise * area.sqrt();
+    let mut kept = vec![true; shared.len()];
+    let mut ratio = ratio_over(&kept);
+    for _ in 0..SHARED_MAX_ROUNDS {
+        let next: Vec<bool> = shared.iter().map(|&(a, _)| a * ratio >= floor).collect();
+        if next.iter().filter(|&&k| k).count() < SHARED_MIN_STARS {
+            return None;
+        }
+        if next == kept {
+            break;
+        }
+        kept = next;
+        ratio = ratio_over(&kept);
+    }
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return None;
+    }
+    let tflux = ratio * cands.iter().map(|c| c.signal).sum::<f64>();
+    Some(CommonFlux {
+        tflux,
+        tmean_flux: tflux / area,
+        paired: kept.iter().filter(|&&k| k).count(),
+    })
+}
+
+/// The standard deviation of `ln(light x LN scale)` over frames, each given as `(light, scale)`: the two are independent
+/// readings of a frame's transparency and their product is one number when both are right. A check for the log, never a
+/// gate. `None` under two usable frames.
+pub fn light_scale_spread(frames: &[(f64, f64)]) -> Option<f64> {
+    let logs: Vec<f64> = frames.iter().map(|&(light, scale)| (light * scale).ln()).filter(|v| v.is_finite()).collect();
+    let n = logs.len() as f64;
+    if logs.len() < 2 {
+        return None;
+    }
+    let mean = logs.iter().sum::<f64>() / n;
+    Some((logs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt())
 }
 
 #[cfg(test)]
@@ -412,7 +414,7 @@ mod tests {
         let bound = MemberFrame { whole: false, ..plane(&block_fits, &map, f) };
         let bound_xs: Vec<f64> = candidates(&bound, false).iter().map(|c| c.x).collect();
         assert_eq!(bound_xs, vec![100.0], "a bound anchor offers its BLOCK voters, not a BLOCK fit that does not vote");
-        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, mean: 1.0, anchor_fwhm_px: f }];
+        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: 1.0, alone_px: f64::INFINITY, anchor_fwhm_px: f }];
         assert!(match_member(&at_flagged, &bound).iter().all(Option::is_none), "a BLOCK fit that does not vote is not matched");
     }
 
@@ -438,148 +440,6 @@ mod tests {
         assert_eq!(xs(&whole, true), vec![100.0, 300.0], "a bound member in the group: the anchor's block");
         let bound = MemberFrame { whole: false, ..plane(&fits, &map, f) };
         assert_eq!(xs(&bound, false), vec![100.0, 300.0], "a bound anchor offers its block");
-        // The warning share's denominator is the candidates read, so the block's count when the group binds.
-        assert!(!set_is_small_against_candidates(2, xs(&whole, true).len()));
-        assert!(set_is_small_against_candidates(2, xs(&whole, false).len()));
-    }
-
-    /// Task 13x (review r1 finding 1; spec 5.2 / 5.4): the set reads weight-1 voters only. A member that is not whole holds
-    /// its block at weight 1; its rest fits (a voter without `BLOCK`, weight R / visited) are not matched.
-    /// Ten members, the anchor with 30 isolated candidates; star 30 (index 29) is a rest fit in members 1 and 2: it is
-    /// present in 8 of 10 (0.8 < 0.9) and leaves the set, which holds 29 stars.
-    #[test]
-    fn a_rest_fit_of_a_bound_member_is_not_a_weight_one_voter() {
-        let world = sky(30, 21);
-        let rest = StarFlags::VOTER;
-        let mut fits: Vec<Vec<StarFit>> = (0..10).map(|_| fits_of(&world, &Shot::new(1.0, 3.0))).collect();
-        for k in [1, 2] {
-            fits[k][29].flags = rest;
-        }
-        let map = identity();
-        let frames: Vec<MemberFrame<'_>> = fits
-            .iter()
-            .enumerate()
-            .map(|(k, f)| MemberFrame { whole: !(k == 1 || k == 2), ..plane(f, &map, 3.0) })
-            .collect();
-        let cands = candidates(&frames[0], true);
-        assert_eq!(cands.len(), 30);
-        let usable: Vec<_> = frames.iter().map(|m| match_member(&cands, m)).collect();
-        assert!(usable[1][29].is_none() && usable[2][29].is_none(), "a rest fit is not matched");
-        assert!(usable[3][29].is_some());
-        let out = common_flux(&cands, &usable, 0);
-        let (positions, per) = measured(&out);
-        assert_eq!(positions.len(), 29, "star 30 is present in 8 of 10 members: out of the set");
-        assert_eq!(per[0].paired, 29);
-        assert_eq!(per[1].paired, 29);
-        // The anchor's sums are those of the 29-star set.
-        let expect: f64 = cands[..29].iter().map(|c| c.signal).sum();
-        assert_eq!(per[0].tflux.to_bits(), expect.to_bits());
-    }
-
-    /// Task 13x (review r1 finding 1): a rest fit in ONE member leaves the set as it is (9 of 10 = 0.9) but that member
-    /// does not pair the star: its `paired` is one short and its ratio reads the other 29 stars.
-    #[test]
-    fn a_rest_fit_in_one_member_is_not_paired_there() {
-        let world = sky(30, 22);
-        let mut fits: Vec<Vec<StarFit>> = (0..10).map(|_| fits_of(&world, &Shot::new(1.0, 3.0))).collect();
-        fits[1][29].flags = StarFlags::VOTER;
-        // A whole member's voter without the block bit is still a weight-1 voter and is matched.
-        fits[2][28].flags = StarFlags::VOTER;
-        let map = identity();
-        let frames: Vec<MemberFrame<'_>> = fits
-            .iter()
-            .enumerate()
-            .map(|(k, f)| MemberFrame { whole: k != 1, ..plane(f, &map, 3.0) })
-            .collect();
-        let cands = candidates(&frames[0], true);
-        let usable: Vec<_> = frames.iter().map(|m| match_member(&cands, m)).collect();
-        let out = common_flux(&cands, &usable, 0);
-        let (positions, per) = measured(&out);
-        assert_eq!(positions.len(), 30);
-        assert_eq!(per[1].paired, 29);
-        assert_eq!(per[2].paired, 30, "a whole list's voter is a weight-1 voter whatever its block bit");
-        assert_eq!(per[3].paired, 30);
-    }
-
-    /// Task 13x (review r1 finding 4): whole lists of unextended voter fits give d2's common flux bit for bit. d2's
-    /// arithmetic: the set is the stars usable in 90 % of the members, a member's flux is its paired ratio to the anchor
-    /// times the anchor's whole-set sums.
-    #[test]
-    fn whole_lists_of_voters_read_what_d2_read_bit_for_bit() {
-        let world = sky(120, 23);
-        let t = [1.0, 0.9, 0.8, 1.1, 0.95, 0.7, 1.0, 0.85, 1.05, 0.9];
-        let mut members: Vec<_> = t
-            .iter()
-            .enumerate()
-            .map(|(k, &t)| {
-                let shot = Shot { clip: 30.0, seed: 70 + k as u64, ..Shot::new(t, 2.5 + 0.1 * k as f64) };
-                (fits_of(&world, &shot), shot.fwhm, 1.0)
-            })
-            .collect();
-        // Two stars the anchor has are unusable in two members (8 of 10: out); one in one member (9 of 10: in).
-        members[3].0[10].flags = StarFlags::SATURATED;
-        members[6].0[10].flags = StarFlags::SATURATED;
-        members[4].0[11].flags = StarFlags::SATURATED;
-        let (cands, _usable, out) = run(&members, 0);
-        let (positions, per) = measured(&out);
-        // d2, written out from its definition over the fits themselves (no match step: member fit j is star j).
-        let is_v = |k: usize, j: usize| members[k].0[j].flags == V;
-        let anchor_stars: Vec<usize> = (0..world.len()).filter(|&j| is_v(0, j)).collect();
-        assert_eq!(cands.len(), anchor_stars.len());
-        let set: Vec<usize> = anchor_stars
-            .iter()
-            .copied()
-            .filter(|&j| (0..10).filter(|&k| is_v(k, j)).count() as f64 / 10.0 >= 0.9)
-            .collect();
-        assert_eq!(positions.len(), set.len());
-        let sig = |k: usize, j: usize| members[k].0[j].signal / ADU;
-        let mean = |k: usize, j: usize| members[k].0[j].signal / ADU / members[k].0[j].area;
-        let a_sig: f64 = set.iter().map(|&j| sig(0, j)).sum();
-        let a_mean: f64 = set.iter().map(|&j| mean(0, j)).sum();
-        assert_eq!(per[0].tflux.to_bits(), a_sig.to_bits());
-        assert_eq!(per[0].tmean_flux.to_bits(), a_mean.to_bits());
-        for k in 1..10 {
-            let (mut s, mut sa, mut m, mut ma) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for &j in set.iter().filter(|&&j| is_v(k, j)) {
-                s += sig(k, j);
-                sa += sig(0, j);
-                m += mean(k, j);
-                ma += mean(0, j);
-            }
-            assert_eq!(per[k].tflux.to_bits(), (s / sa * a_sig).to_bits(), "member {k}");
-            assert_eq!(per[k].tmean_flux.to_bits(), (m / ma * a_mean).to_bits(), "member {k}");
-        }
-        assert!(set.len() < cands.len(), "the scenario drops a star");
-    }
-
-    /// Athenaeum issue #58: the set and its fluxes read the list's `signal`, never a fit's aperture sum. A group whose sums are
-    /// scaled, missing or negative gives the candidates, the matches and the outcome of the same group with every sum at the
-    /// model's signal.
-    #[test]
-    fn a_common_set_never_reads_the_aperture_sum() {
-        let world = sky(120, 23);
-        let t = [1.0, 0.9, 0.8, 1.1, 0.95, 0.7, 1.0, 0.85, 1.05, 0.9];
-        let members: Vec<_> = t
-            .iter()
-            .enumerate()
-            .map(|(k, &t)| {
-                let shot = Shot { clip: 30.0, seed: 70 + k as u64, ..Shot::new(t, 2.5 + 0.1 * k as f64) };
-                (fits_of(&world, &shot), shot.fwhm, if k == 0 { 1.25 } else { 1.0 })
-            })
-            .collect();
-        let mut twin = members.clone();
-        for f in &mut twin[0].0 {
-            f.ap_sum *= 0.8;
-        }
-        twin[0].0[12].ap_sum = f64::NAN;
-        for f in &mut twin[3].0 {
-            f.ap_sum = -1.0;
-        }
-        twin[6].0[20].ap_sum = f64::NAN;
-        let (cands, usable, out) = run(&members, 0);
-        assert!([(0, 12), (3, 12), (6, 20)].iter().all(|&(k, j)| members[k].0[j].flags == V), "the stars touched are voters");
-        assert!(measured(&out).0.len() >= COMMON_MIN_STARS);
-        assert_eq!(run(&twin, 0), (cands, usable, out));
     }
 
     const W: f64 = 2000.0;
@@ -734,200 +594,18 @@ mod tests {
         PixelMap::linear(Linear::identity()).expect("identity map")
     }
 
-    /// The whole pipeline over identity-mapped members: candidates of `anchor`, every member's match, the outcome.
-    fn run(
-        members: &[(Vec<StarFit>, f64, f64)],
-        anchor: usize,
-    ) -> (Vec<Candidate>, Vec<Vec<Option<Usable>>>, CommonOutcome) {
+    /// The candidates of member `anchor` and every member's light, identity maps, `(fits, fwhm, stand-in c)` per member.
+    fn run(members: &[(Vec<StarFit>, f64, f64)], anchor: usize) -> (Vec<Candidate>, Vec<Option<CommonFlux>>) {
         let map = identity();
-        let frames: Vec<MemberFrame<'_>> = members
-            .iter()
-            .map(|(fits, fwhm, c)| MemberFrame {
-                c_stand_in: *c,
-                ..plane(fits, &map, *fwhm)
-            })
-            .collect();
+        let frames: Vec<MemberFrame<'_>> =
+            members.iter().map(|(fits, fwhm, c)| MemberFrame { c_stand_in: *c, ..plane(fits, &map, *fwhm) }).collect();
         let cands = candidates(&frames[anchor], false);
-        let usable: Vec<_> = frames.iter().map(|p| match_member(&cands, p)).collect();
-        let out = common_flux(&cands, &usable, anchor);
-        (cands, usable, out)
-    }
-
-    fn measured(out: &CommonOutcome) -> (&Vec<(f64, f64)>, &Vec<CommonFlux>) {
-        match out {
-            CommonOutcome::Measured {
-                positions,
-                per_member,
-            } => (positions, per_member),
-            other => panic!("expected a measured set, got {other:?}"),
-        }
+        let light = frames.iter().map(|p| member_light(&cands, p)).collect();
+        (cands, light)
     }
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(f64::MIN_POSITIVE)
-    }
-
-    #[test]
-    fn a_common_set_flux_follows_transparency_not_width() {
-        let world = sky(300, 11);
-        let t = [1.0, 0.95, 0.9, 1.0, 0.85, 1.0];
-        let fwhm = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5];
-        let members: Vec<_> = t
-            .iter()
-            .zip(&fwhm)
-            .map(|(&t, &f)| {
-                (
-                    fits_of(
-                        &world,
-                        &Shot {
-                            clip: 15.0,
-                            ..Shot::new(t, f)
-                        },
-                    ),
-                    f,
-                    1.0,
-                )
-            })
-            .collect();
-        let clipped = |k: usize| members[k].0.iter().filter(|f| f.flags.saturated()).count();
-        assert!(
-            clipped(0) > 20,
-            "the sharp member must clip a real share of the sky: {}",
-            clipped(0)
-        );
-        assert_eq!(clipped(5), 0, "the widest member clips nothing");
-        let (cands, _usable, out) = run(&members, 0);
-        let (positions, per) = measured(&out);
-        assert_eq!(
-            cands.len(),
-            300 - clipped(0),
-            "the anchor's candidates are its unclipped stars"
-        );
-        assert_eq!(
-            positions.len(),
-            cands.len(),
-            "every anchor star is unclipped in every wider member"
-        );
-        let a = per[0];
-        for k in 0..members.len() {
-            let ratio = per[k].tflux / a.tflux;
-            assert!(
-                rel(ratio, t[k]) < 1e-12,
-                "member {k}: flux ratio {ratio} vs transparency {}",
-                t[k]
-            );
-            let mean_ratio = per[k].tmean_flux / a.tmean_flux;
-            let expect =
-                t[k] * AREA_PER_FWHM2 * fwhm[0].powi(2) / (AREA_PER_FWHM2 * fwhm[k].powi(2));
-            assert!(
-                rel(mean_ratio, expect) < 1e-12,
-                "member {k}: mean-flux ratio {mean_ratio} vs {expect}"
-            );
-            assert_eq!(per[k].paired, cands.len());
-        }
-        // The old total follows the width: the sum over all fits (clipped ones extrapolated) is not the transparency.
-        let naive = |k: usize| members[k].0.iter().map(|f| f.signal).sum::<f64>();
-        assert!(
-            rel(naive(5) / naive(0), t[5]) > 0.01,
-            "the plain total must be width-dependent in this scenario, or the test proves nothing"
-        );
-    }
-
-    #[test]
-    fn clipped_and_non_member_fits_never_move_a_frames_common_flux() {
-        let world = sky(300, 12);
-        let widths = [2.0, 2.3, 2.6, 2.9, 3.2, 3.5, 3.8, 4.1, 4.4, 4.7];
-        let mut members: Vec<_> = widths
-            .iter()
-            .enumerate()
-            .map(|(k, &f)| {
-                let shot = Shot {
-                    clip: 8.0,
-                    jitter: 0.3,
-                    seed: 40 + k as u64,
-                    ..Shot::new(1.0 - 0.02 * k as f64, f)
-                };
-                (fits_of(&world, &shot), f, 1.0)
-            })
-            .collect();
-        // Member 3 also has two set stars clipped (9 of 10 members still have them: they stay in the set), and it
-        // clips real stars of its own (the flux > 610 ones), which the anchor clips too.
-        let faint: Vec<usize> = (0..world.len())
-            .filter(|&j| world[j].flux < 100.0)
-            .take(2)
-            .collect();
-        assert_eq!(faint.len(), 2);
-        members[3].0[faint[0]].flags = StarFlags::SATURATED;
-        members[3].0[faint[1]].flags = StarFlags::SATURATED;
-        assert!(members[3].0.iter().filter(|f| f.flags.saturated()).count() > 10);
-        let (_cands, _usable, before) = run(&members, 0);
-        let (positions, per_before) = measured(&before);
-        assert!(positions.len() >= 100);
-        let has = |j: usize| {
-            positions
-                .iter()
-                .any(|&(x, y)| (x - world[j].x).abs() < 2.0 && (y - world[j].y).abs() < 2.0)
-        };
-        assert!(
-            has(faint[0]) && has(faint[1]),
-            "the two clipped stars of member 3 are still in the set"
-        );
-        // Member 3 loses its clipped fits and every fit that is not a star of the set.
-        let in_set = |f: &StarFit| {
-            positions
-                .iter()
-                .any(|&(px, py)| (px - f.x).abs() < 2.0 && (py - f.y).abs() < 2.0)
-        };
-        let mut trimmed = members.clone();
-        trimmed[3].0.retain(|f| !f.flags.saturated() && in_set(f));
-        assert!(
-            trimmed[3].0.len() < members[3].0.len(),
-            "the trim must remove something"
-        );
-        let (_c, _u, after) = run(&trimmed, 0);
-        let (positions_after, per_after) = measured(&after);
-        assert_eq!(positions, positions_after);
-        assert_eq!(per_before[3].tflux.to_bits(), per_after[3].tflux.to_bits());
-        assert_eq!(
-            per_before[3].tmean_flux.to_bits(),
-            per_after[3].tmean_flux.to_bits()
-        );
-        assert_eq!(per_before[3].paired, per_after[3].paired);
-    }
-
-    #[test]
-    fn a_star_unusable_in_more_than_a_tenth_of_the_members_leaves_the_set() {
-        let world = sky(300, 13);
-        let mut members: Vec<_> = (0..10)
-            .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-            .collect();
-        let sat = |m: &mut (Vec<StarFit>, f64, f64), j: usize| m.0[j].flags = StarFlags::SATURATED;
-        // Star 5: clipped in two of ten members (80 % present: out). Star 6: clipped in one (90 %: in).
-        sat(&mut members[2], 5);
-        sat(&mut members[7], 5);
-        sat(&mut members[4], 6);
-        let (cands, _usable, out) = run(&members, 0);
-        assert_eq!(cands.len(), 300);
-        let (positions, per) = measured(&out);
-        let has = |j: usize| {
-            positions
-                .iter()
-                .any(|&(x, y)| x == world[j].x && y == world[j].y)
-        };
-        assert!(!has(5), "star 5 is usable in 8 of 10 members: out");
-        assert!(has(6), "star 6 is usable in 9 of 10 members: in");
-        assert_eq!(positions.len(), 299);
-        assert_eq!(per[0].paired, 299);
-        assert_eq!(
-            per[4].paired, 298,
-            "the member with star 6 clipped pairs without it"
-        );
-        assert_eq!(
-            per[2].paired, 299,
-            "star 5 is not in the set: member 2 pairs every set star"
-        );
-        // Identical exposures: the paired ratio is exactly 1, so member 4 keeps the whole set's flux.
-        assert_eq!(per[4].tflux.to_bits(), per[0].tflux.to_bits());
     }
 
     #[test]
@@ -959,44 +637,6 @@ mod tests {
         let fwhm = [None, Some(3.0), Some(2.5)];
         assert_eq!(pick_anchor(&fwhm, &[500.0, 500.0, 500.0], &[1, 2, 3]), Some(2));
         assert_eq!(pick_anchor(&[None, None], &[500.0, 500.0], &[1, 2]), None);
-    }
-
-    #[test]
-    fn a_floored_frames_stand_in_c_scales_its_model_flux() {
-        // The flux is the list's `signal`, the model flux times the applied `c`: a floored frame's fits carry no `c`, so
-        // its stand-in multiplies its signal, and its ratio to the anchor reads x 1.3 (1 / 1.3 with the anchor floored).
-        let world = sky(100, 14);
-        let members: Vec<_> = (0..4)
-            .map(|k| {
-                (
-                    fits_of(&world, &Shot::new(1.0, 3.0)),
-                    3.0,
-                    if k == 2 { 1.3 } else { 1.0 },
-                )
-            })
-            .collect();
-        let (_c, _u, out) = run(&members, 0);
-        let (_p, per) = measured(&out);
-        for k in [1, 3] {
-            assert!(rel(per[k].tflux / per[0].tflux, 1.0) < 1e-12, "member {k}");
-        }
-        assert!(rel(per[2].tflux / per[0].tflux, 1.3) < 1e-12);
-        assert!(rel(per[2].tmean_flux / per[0].tmean_flux, 1.3) < 1e-12);
-        // The anchor itself is the floored frame: its sums carry the stand-in once, the others read relative to it.
-        let members: Vec<_> = (0..4)
-            .map(|k| {
-                (
-                    fits_of(&world, &Shot::new(1.0, 3.0)),
-                    3.0,
-                    if k == 0 { 1.3 } else { 1.0 },
-                )
-            })
-            .collect();
-        let (_c, _u, out) = run(&members, 0);
-        let (_p, per) = measured(&out);
-        let model: f64 = members[0].0.iter().map(|f| f.signal / ADU).sum();
-        assert!(rel(per[0].tflux, 1.3 * model) < 1e-12);
-        assert!(rel(per[1].tflux / per[0].tflux, 1.0 / 1.3) < 1e-12);
     }
 
     #[test]
@@ -1034,76 +674,6 @@ mod tests {
         member[3].x += 2.4;
         assert!(match_member(&cands, &plane(&member, &map, 3.0))[3].is_none());
         assert!(match_member(&cands, &plane(&member, &map, 6.0))[3].is_some());
-    }
-
-    #[test]
-    fn under_twenty_common_stars_there_is_no_common_flux() {
-        for (n, stars) in [(19usize, Some(19usize)), (20, None)] {
-            let world = sky(n, 17);
-            let members: Vec<_> = (0..5)
-                .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-                .collect();
-            let (_c, _u, out) = run(&members, 0);
-            match stars {
-                Some(s) => assert_eq!(out, CommonOutcome::TooFewStars { stars: s }),
-                None => assert_eq!(measured(&out).0.len(), 20, "20 stars is enough"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_member_without_a_matched_star_has_zero_common_flux() {
-        let world = sky(60, 18);
-        let mut members: Vec<_> = (0..10)
-            .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-            .collect();
-        members[6].0.clear();
-        let (_c, _u, out) = run(&members, 0);
-        let (positions, per) = measured(&out);
-        assert!(
-            !positions.is_empty(),
-            "nine of ten members still carry the set"
-        );
-        assert_eq!(
-            per[6],
-            CommonFlux {
-                tflux: 0.0,
-                tmean_flux: 0.0,
-                paired: 0
-            }
-        );
-        assert!(per[5].tflux > 0.0);
-    }
-
-    #[test]
-    fn a_cloudy_frame_weighs_by_its_transparency_on_the_stars_it_kept() {
-        let world = sky(300, 19);
-        let mut members: Vec<_> = (0..10)
-            .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-            .collect();
-        // Member 7: half the transparency, and every third fit lost (cloud over a third of the field).
-        members[7].0 = fits_of(&world, &Shot::new(0.5, 3.0))
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| i % 3 != 0)
-            .map(|(_, f)| f)
-            .collect();
-        let (cands, _u, out) = run(&members, 0);
-        let (positions, per) = measured(&out);
-        // 9 of 10 members have each of the lost stars: the set keeps all 300.
-        assert_eq!(positions.len(), 300);
-        let whole: f64 = cands.iter().map(|c| c.signal).sum();
-        assert!(
-            rel(per[7].tflux, 0.5 * whole) < 1e-12,
-            "r_f = 0.5 over the stars it kept: {}",
-            per[7].tflux / whole
-        );
-        assert!(
-            (per[7].paired as i64 - 200).abs() <= 1,
-            "paired {}",
-            per[7].paired
-        );
-        assert!(per[7].tflux > 0.0);
     }
 
     #[test]
@@ -1215,91 +785,11 @@ mod tests {
         assert_eq!(xs, vec![100.0, 300.0, 700.0, 700.0 + 6.1 * f, 1100.0, 1700.0]);
         // The stand-in c is in the candidate's flux; the SNR proxy reads the fit without it.
         assert!(rel(cands[0].signal, bright * 1.2) < 1e-12);
-        assert!(rel(cands[0].mean, bright / area * 1.2) < 1e-12);
+        assert_eq!(cands[0].ap, bright, "the aperture sum carries no c");
         assert_eq!(cands[0].anchor_fwhm_px, f);
         // A plane with no noise or no FWHM has no isolation radius or SNR to judge by: no candidates, never a panic.
         assert!(candidates(&MemberFrame { noise: 0.0, ..plane(&fits, &map, f) }, false).is_empty());
         assert!(candidates(&MemberFrame { fwhm_px: f64::NAN, ..plane(&fits, &map, f) }, false).is_empty());
-    }
-
-    #[test]
-    fn common_weights_are_scale_invariant() {
-        let world = sky(150, 21);
-        let t = [1.0, 0.9, 0.8, 0.95, 0.7, 1.0, 0.85, 0.9, 1.0, 0.75];
-        let build = |scale: f64| -> Vec<(Vec<StarFit>, f64, f64)> {
-            t.iter()
-                .enumerate()
-                .map(|(k, &t)| {
-                    let f = 2.0 + 0.3 * k as f64;
-                    let mut fits = fits_of(
-                        &world,
-                        &Shot {
-                            clip: 20.0,
-                            ..Shot::new(t, f)
-                        },
-                    );
-                    fits.iter_mut().for_each(|x| {
-                        x.signal *= scale;
-                        x.ap_sum *= scale;
-                    });
-                    (fits, f, 1.0)
-                })
-                .collect()
-        };
-        let run_at = |scale: f64| {
-            let members = build(scale);
-            let map = identity();
-            let planes: Vec<MemberFrame<'_>> = members
-                .iter()
-                .map(|(fits, f, c)| MemberFrame {
-                    noise: NOISE * scale,
-                    c_stand_in: *c,
-                    ..plane(fits, &map, *f)
-                })
-                .collect();
-            let cands = candidates(&planes[0], false);
-            let usable: Vec<_> = planes.iter().map(|p| match_member(&cands, p)).collect();
-            common_flux(&cands, &usable, 0)
-        };
-        let (a, b) = (run_at(1.0), run_at(65535.0));
-        let (pa, fa) = measured(&a);
-        let (pb, fb) = measured(&b);
-        assert_eq!(pa, pb, "the same stars");
-        assert!(pa.len() >= 50);
-        for k in 0..t.len() {
-            let (ra, rb) = (fa[k].tflux / fa[0].tflux, fb[k].tflux / fb[0].tflux);
-            let (qa, qb) = (
-                fa[k].tmean_flux / fa[0].tmean_flux,
-                fb[k].tmean_flux / fb[0].tmean_flux,
-            );
-            assert!(rel(rb, ra) < 1e-12, "member {k}: r_f {ra} vs {rb}");
-            assert!(rel(qb, qa) < 1e-12, "member {k}: q_f {qa} vs {qb}");
-            assert_eq!(fa[k].paired, fb[k].paired);
-        }
-    }
-
-    #[test]
-    fn the_presence_rule_counts_the_set_not_the_candidates() {
-        // 25 candidates; stars 0..6 are clipped in two of the ten members (8 of 10 present: out), so the SET is 19 while
-        // the candidates are 25. A check on the candidates would let this through.
-        let world = sky(25, 22);
-        let build = |clipped_stars: usize| {
-            let mut members: Vec<_> = (0..10)
-                .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-                .collect();
-            for j in 0..clipped_stars {
-                members[2].0[j].flags = StarFlags::SATURATED;
-                members[7].0[j].flags = StarFlags::SATURATED;
-            }
-            members
-        };
-        let (cands, _usable, out) = run(&build(6), 0);
-        assert_eq!(cands.len(), 25);
-        assert_eq!(out, CommonOutcome::TooFewStars { stars: 19 });
-        // Five clipped in the two members: the set is 20, the boundary, and measured.
-        let (cands, _usable, out) = run(&build(5), 0);
-        assert_eq!(cands.len(), 25);
-        assert_eq!(measured(&out).0.len(), 20);
     }
 
     #[test]
@@ -1349,28 +839,171 @@ mod tests {
         assert!(match_member(&narrow, &plane(&member, &map, 3.0))[3].is_none());
     }
 
+    /// The light of member `k` over the anchor's (member 0).
+    fn ratio(light: &[Option<CommonFlux>], k: usize) -> f64 {
+        light[k].expect("lit").tflux / light[0].expect("the anchor is lit").tflux
+    }
+
+    fn shot(world: &[Star], t: f64) -> (Vec<StarFit>, f64, f64) {
+        (fits_of(world, &Shot::new(t, 3.0)), 3.0, 1.0)
+    }
+
+    /// Twelve frames, each with a different half of the anchor's stars: no star is on nine tenths of them.
     #[test]
-    fn a_malformed_match_table_is_its_own_outcome() {
-        let world = sky(60, 25);
-        let members: Vec<_> = (0..4)
-            .map(|_| (fits_of(&world, &Shot::new(1.0, 3.0)), 3.0, 1.0))
-            .collect();
-        let (cands, usable, _) = run(&members, 0);
-        // A member row of the wrong length, and an anchor index past the table.
-        let mut short = usable.clone();
-        short[2].pop();
-        let cases = [(short, 0usize), (usable.clone(), usable.len())];
-        for (table, anchor) in cases {
-            let got = std::panic::catch_unwind(|| common_flux(&cands, &table, anchor));
-            if cfg!(debug_assertions) {
-                // A debug build stops at the wiring bug.
-                assert!(got.is_err(), "debug_assert on a malformed table");
-            } else {
-                assert_eq!(
-                    got.expect("no panic in release"),
-                    CommonOutcome::MalformedTable
-                );
-            }
+    fn every_frame_is_read_on_the_stars_it_shares_with_the_anchor() {
+        let world = sky(300, 31);
+        let t: Vec<f64> = (0..12).map(|k| 1.0 - 0.05 * k as f64).collect();
+        let mut members: Vec<_> = t.iter().map(|&t| shot(&world, t)).collect();
+        for (k, m) in members.iter_mut().enumerate().skip(1) {
+            let mut rng = SplitMix(500 + k as u64);
+            m.0.retain(|_| rng.unit() < 0.5);
         }
+        let (cands, light) = run(&members, 0);
+        assert_eq!(ratio(&light, 0), 1.0);
+        assert_eq!(light[0].unwrap().tflux, cands.iter().map(|c| c.signal).sum::<f64>(), "the anchor's own ratio is 1");
+        for k in 1..12 {
+            assert!(rel(ratio(&light, k), t[k]) < 0.01, "member {k}: {} against {}", ratio(&light, k), t[k]);
+        }
+    }
+
+    /// At a quarter of the light a faint shared star is in the frame's list only when noise lifts it over the detection
+    /// limit: a median over all of them reads high, the predicted-SNR rule does not.
+    #[test]
+    fn a_murky_frames_faint_stars_do_not_lift_its_light() {
+        let world = sky(300, 32);
+        let t = 0.25;
+        let area = AREA_PER_FWHM2 * 9.0;
+        let sigma = NOISE * area.sqrt();
+        // The anchor's SNR: 292 faint stars at 20 to 40, 8 bright ones at 200 to 1000. A star is listed from SNR 10.
+        let flux: Vec<f64> = (0..300)
+            .map(|i| if i < 292 { sigma * (20.0 + 20.0 * (i as f64 / 292.0)) } else { sigma * (200.0 + 800.0 * ((i - 292) as f64 / 8.0)) })
+            .collect();
+        let at = |i: usize, v: f64| fit_at(world[i].x, world[i].y, v, area, 3.0, V);
+        let anchor: Vec<StarFit> = (0..300).map(|i| at(i, flux[i])).collect();
+        let mut rng = SplitMix(77);
+        let mut gauss = || (-2.0 * (1.0 - rng.unit()).ln()).sqrt() * (std::f64::consts::TAU * rng.unit()).cos();
+        let member: Vec<StarFit> = (0..300)
+            .filter_map(|i| {
+                let v = t * flux[i] + sigma * gauss();
+                (v >= 10.0 * sigma).then(|| at(i, v))
+            })
+            .collect();
+        let mut naive: Vec<f64> = member
+            .iter()
+            .map(|m| m.signal / anchor.iter().find(|a| a.x == m.x && a.y == m.y).expect("the star").signal)
+            .collect();
+        assert!(median(&mut naive) > 1.05 * t, "premise: the listed stars read high");
+        let (_c, light) = run(&[(anchor.clone(), 3.0, 1.0), (member, 3.0, 1.0)], 0);
+        assert!(rel(ratio(&light, 1), t) < 0.02, "{} against {t}", ratio(&light, 1));
+    }
+
+    /// The fitted flux reads 15 % low in one corner of the field and the frame shares stars there only: the light follows
+    /// the aperture sums.
+    #[test]
+    fn the_light_follows_the_aperture_sums_not_the_fitted_flux() {
+        let world = sky(300, 33);
+        let mut member = fits_of(&world, &Shot::new(0.8, 3.0));
+        member.retain(|f| f.x < 1000.0 && f.y < 700.0);
+        member.iter_mut().for_each(|f| f.signal *= 0.85);
+        let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+        assert!(rel(ratio(&light, 1), 0.8) < 1e-12, "{}", ratio(&light, 1));
+    }
+
+    /// A neighbour 7 anchor FWHM away is clear for the anchor (6 F) and not for a frame three times wider.
+    #[test]
+    fn a_neighbour_within_the_wider_frames_isolation_drops_the_star_there() {
+        let world = sky(40, 34);
+        let mut anchor = fits_of(&world, &Shot::new(1.0, 3.0));
+        let near = StarFit { x: anchor[5].x + 7.0 * 3.0, ..anchor[5] };
+        anchor.push(near);
+        let narrow = anchor.clone();
+        let wide = fits_of(&world, &Shot::new(1.0, 9.0));
+        let (cands, light) = run(&[(anchor, 2.0, 1.0), (narrow, 2.0, 1.0), (wide, 6.0, 1.0)], 0);
+        assert_eq!(cands.len(), 41, "the pair stands alone at the anchor's width");
+        assert_eq!(light[1].unwrap().paired, 41);
+        assert_eq!(light[2].unwrap().paired, 39, "neither of the pair is read on the wider frame");
+    }
+
+    #[test]
+    fn one_variable_star_does_not_move_the_light() {
+        let world = sky(10, 35);
+        let mut member = fits_of(&world, &Shot::new(0.9, 3.0));
+        member[4].signal *= 2.0;
+        member[4].ap_sum *= 2.0;
+        let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+        assert!(rel(ratio(&light, 1), 0.9) < 0.01, "{}", ratio(&light, 1));
+    }
+
+    /// The mean flux is the light over the frame's own median star size, not over the shared stars' sizes.
+    #[test]
+    fn the_mean_flux_reads_the_frames_median_star_area() {
+        let world = sky(40, 36);
+        let area = AREA_PER_FWHM2 * 9.0;
+        let mut member = fits_of(&world, &Shot::new(1.0, 3.0));
+        member.iter_mut().for_each(|f| f.area *= 1.69);
+        // A hundred voters of the frame's ordinary size, matching no candidate.
+        for i in 0..100 {
+            member.push(fit_at(3000.0 + 100.0 * i as f64, 3000.0, 1.0, area, 3.0, V));
+        }
+        let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+        let f = light[1].expect("lit");
+        assert!(rel(f.tmean_flux, f.tflux / area) < 1e-12, "{} against {}", f.tmean_flux, f.tflux / area);
+    }
+
+    #[test]
+    fn two_shared_stars_give_no_light_and_three_do() {
+        let world = sky(40, 37);
+        for (n, lit) in [(2usize, false), (3, true)] {
+            let member = fits_of(&world[..n], &Shot::new(1.0, 3.0));
+            let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+            assert_eq!(light[1].is_some(), lit, "{n} stars");
+        }
+    }
+
+    /// Lists with no aperture sum (colour frames) are read on the fitted flux, the stand-in `c` included.
+    #[test]
+    fn a_group_without_aperture_sums_reads_the_fitted_flux() {
+        let world = sky(40, 38);
+        let bare = |t: f64| {
+            let mut fits = fits_of(&world, &Shot::new(t, 3.0));
+            fits.iter_mut().for_each(|f| f.ap_sum = f64::NAN);
+            fits
+        };
+        let (_c, light) = run(&[(bare(1.0), 3.0, 1.0), (bare(0.5), 3.0, 1.0), (bare(0.5), 3.0, 1.3)], 0);
+        assert!(rel(ratio(&light, 1), 0.5) < 1e-12);
+        assert!(rel(ratio(&light, 2), 0.65) < 1e-12, "a floored frame's stand-in c scales its fitted flux");
+    }
+
+    /// A negative aperture sum of a shared star is noise and stays in the median.
+    #[test]
+    fn a_negative_aperture_sum_stays_in_the_ratio() {
+        let world = sky(5, 39);
+        let mut member = fits_of(&world, &Shot::new(1.0, 3.0));
+        member[0].ap_sum = -member[0].ap_sum;
+        member[1].ap_sum *= 0.5;
+        let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+        assert_eq!(light[1].unwrap().paired, 5);
+        assert!(rel(ratio(&light, 1), 1.0) < 1e-12);
+    }
+
+    /// A list that is not whole offers its rest fits to the light (a ratio needs no list weight) and not to the SNR gain.
+    #[test]
+    fn a_rest_fit_is_read_by_the_light_and_not_by_the_gains_pairing() {
+        let world = sky(30, 21);
+        let anchor = fits_of(&world, &Shot::new(1.0, 3.0));
+        let mut member = anchor.clone();
+        member[29].flags = StarFlags::VOTER;
+        let map = identity();
+        let cands = candidates(&plane(&anchor, &map, 3.0), true);
+        let bound = MemberFrame { whole: false, ..plane(&member, &map, 3.0) };
+        assert!(match_member(&cands, &bound)[29].is_none());
+        assert_eq!(member_light(&cands, &bound).unwrap().paired, 30);
+    }
+
+    #[test]
+    fn the_light_and_scale_spread_is_zero_when_they_agree() {
+        assert!(light_scale_spread(&[(2.0, 1.0), (1.0, 2.0), (4.0, 0.5)]).unwrap() < 1e-12);
+        assert!((light_scale_spread(&[(1.0, 1.0), (1.0, std::f64::consts::E)]).unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(light_scale_spread(&[(1.0, 1.0)]), None);
     }
 }

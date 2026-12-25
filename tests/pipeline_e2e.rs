@@ -4013,3 +4013,37 @@ fn an_old_local_normalization_config_with_a_psf_model_still_loads() {
         serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 }, "scale": 512 })).unwrap();
     assert_eq!(local.scale, 512);
 }
+
+/// Athenaeum issue #82: every frame but the first lacks a different fifth of the field, so no star is on nine tenths of
+/// the frames. Each frame is still lit, by its ratio to the anchor over the stars the two share.
+#[test]
+fn register_lights_every_frame_when_no_star_is_on_all_of_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let cal = tmp.path().join("cal");
+    let gains = [1.0, 0.9, 0.8, 0.6, 1.0, 0.7];
+    let frames: Vec<PathBuf> = SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let stars: Vec<_> =
+                grid_stars().into_iter().enumerate().filter(|(n, _)| k == 0 || n % 5 != k - 1).map(|(_, s)| s).collect();
+            field_frame(&cal.join(format!("c_Light_{k:04}.fits")), &stars, dx, dy, gains[k], 40 + k as u64, &[])
+        })
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let light: Vec<f64> = report
+        .weights
+        .frames
+        .iter()
+        .map(|f| f.measurement.as_ref().unwrap().channels[0].common_tflux.expect("every frame is lit"))
+        .collect();
+    for k in 1..6 {
+        let got = light[k] / light[0];
+        assert!((got / gains[k] - 1.0).abs() < 0.04, "frame {k}: light {got} against {}", gains[k]);
+    }
+    assert!(report.weights.frames.iter().all(|f| f.included));
+}

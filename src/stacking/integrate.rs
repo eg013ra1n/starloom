@@ -30,7 +30,7 @@ use crate::integration::stats::{
 };
 use crate::integration::IntegrationError;
 use crate::resample::Interpolation;
-use crate::stacking::common_set::{self, COMMON_MIN_STARS};
+use crate::stacking::common_set;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
 use crate::stacking::measure::{
@@ -602,9 +602,9 @@ pub struct GroupInput<'a> {
     /// under [`MIN_STATS_RECT_PX`] (final review A1).
     /// `false` for a frame set, whose statistics never move.
     pub stats_on_covered: bool,
-    /// The group's frame-common star set per plane, as (column, row) positions in the master's pixel grid.
+    /// The group's anchor star set per plane, as (column, row) positions in the master's pixel grid.
     ///
-    /// Plan D D1b (PD-3): the group's frame-common star set, one entry per plane, in the DELIVERED grid's pixel
+    /// Plan D D1b (PD-3): the group's anchor star set, one entry per plane, in the DELIVERED grid's pixel
     /// coordinates (`GroupInput::width` x `height`: the grid the registered frames and the master live on, which
     /// `stacking::run::reweigh_groups` reaches by each member's own registration map). `None` entry = the plane fell
     /// back (PD-6); the whole field is `None` when the group was never reweighed (no aligned member, the LN reference
@@ -619,16 +619,17 @@ pub struct GroupInput<'a> {
     pub psf_family: bool,
 }
 
-/// [`GroupStats::snr_gain_version`] of a gain measured now: `3` = the one yardstick's gain (spec 5.6): the master crop
+/// [`GroupStats::snr_gain_version`] of a gain measured now: `4` = `3` read at other positions (the anchor's candidate
+/// stars, not the stars nine tenths of the frames had; Athenaeum issue #82); `3` = the one yardstick's gain (spec 5.6): the master crop
 /// and the warped best sub are each measured on their own star list by the one path (Mixed noise, the stacking star
 /// limit, no width hint), a side reads the weight-1 voters of its own list only (`whole` as stored), and a pair with a
 /// side that is not measured is not measured (gain `0.0`, reason "not measured"). `2` = the paired SNR factor `√(PSF SNR master / PSF SNR
-/// best sub)` read over the group's frame-common star set only (Plan D D1b, PD-3, PD-7), both sides on one aperture
+/// best sub)` read over the group's anchor stars only (Plan D D1b, PD-3, PD-7), both sides on one aperture
 /// correction `c`: a side at floor (i), which carries no `c`, reads with the other side's (`paired_c_stand_ins`; Plan D
 /// D1 fix r4 joined v2 before v2 shipped, so it did not bump). `1` = the same paired factor over every star of the two
 /// images (v0.7.0), each side on its own `c`. Absent (`0`) = the pre-v0.7.0 unpaired power ratio. Bump it when the
 /// formula changes again, and teach `src/components/stacking/snrGain.ts` the new value.
-pub const SNR_GAIN_VERSION: u32 = 3;
+pub const SNR_GAIN_VERSION: u32 = 4;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
@@ -637,8 +638,8 @@ pub const SNR_GAIN_VERSION: u32 = 3;
 /// enters the combine (Athenaeum #72).
 pub const INTEGRATE_VERSION: u32 = 4;
 
-/// The `reason` of the gain's and the master figure's warns names "under 20 paired"; the count it names is the module's.
-const _: () = assert!(COMMON_MIN_STARS == 20);
+/// The least number of stars the master's PSF SNR and the SNR gain are read on; their `reason` names "under 20 paired".
+const SNR_GAIN_MIN_STARS: usize = 20;
 
 /// The smallest covered rectangle (per side, px) a grid master's statistics
 /// are measured on (plan 6b-3 D4 refinement). The noise and PSF estimators
@@ -692,9 +693,9 @@ pub struct GroupStats {
     pub master_scale: Vec<f64>,
     /// Per plane, of the included frame with the highest `weight.normalized_mean`.
     pub best_sub_noise: Vec<f64>,
-    /// The master's PSF SNR per plane: over the group's frame-common star set when it has one (Plan D D1b, the stars the
+    /// The master's PSF SNR per plane: over the group's anchor star set when it has one (Plan D D1b, the stars the
     /// master matches), else over every star of the master. `best_sub_psf_snr` is the best sub's own `psf_snr` - under the
-    /// PSF weight family the common-set value after the reweigh (D1w), else its Measure-time one; outside the family
+    /// PSF weight family the anchor-compared value after the reweigh (D1w), else its Measure-time one; outside the family
     /// (Noise / Formula / Exposure / Keyword / None) always the Measure-time whole-field figure, because no frame is weighed
     /// on the set there (PD-19 b).
     ///
@@ -718,7 +719,7 @@ pub struct GroupStats {
     /// the master over-states the gain (2026-10-25: set 109 read 751.98×
     /// and 777.33× for 208 and 160 frames; the ratio was a power ratio of a
     /// warped master over a raw sub). Since v2 (Plan D D1b) TFlux is summed
-    /// over the group's frame-common star set only, and only the stars matched
+    /// over the group's anchor stars only, and only the stars matched
     /// and usable in BOTH images: a bright clipped star, or a wider PSF's
     /// extra flux, no longer moves the figure. Both sides also read on ONE
     /// aperture correction `c` (v2, Plan D D1 fix r4): a side at floor (i), which
@@ -726,13 +727,14 @@ pub struct GroupStats {
     /// They are not
     /// `master_psf_snr` / `best_sub_psf_snr` above, which stay each image's
     /// own measurement. `0.0` (with a warn naming its reason) when the pair
-    /// cannot be measured: no frame-common star set for the plane, or fewer
-    /// than [`COMMON_MIN_STARS`] stars paired.
+    /// cannot be measured: no anchor star set for the plane, or fewer
+    /// than [`SNR_GAIN_MIN_STARS`] stars paired.
     pub snr_gain: Vec<f64>,
     /// Which formula [`Self::snr_gain`] was measured with:
     /// [`SNR_GAIN_VERSION`] for the paired SNR factor above (`1` = over every
-    /// star of the two images, v0.7.0; `2` = over the frame-common star set;
-    /// `3` = the one yardstick: each side's own list, weight-1 voters, no width hint).
+    /// star of the two images, v0.7.0; `2` = over the anchor star set;
+    /// `3` = the one yardstick: each side's own list, weight-1 voters, no width hint; `4` = the positions are the
+    /// anchor's candidate stars).
     /// A stats document stored before v0.7.0 has no such key and reads `0`: its
     /// `snr_gain` is the old unpaired power ratio (set 109's 751.98×), so the
     /// Results panel shows "—" for it instead of passing it off as the same
@@ -895,7 +897,7 @@ pub(crate) struct CoverageOptions {
     pub empty_as_nan: bool,
 }
 
-/// One image's signals over the group's frame-common star set (Plan D D1b, PD-3): for each position (the delivered
+/// One image's signals over the group's anchor star set (Plan D D1b, PD-3): for each position (the delivered
 /// grid's coordinates; `origin` is the image's own origin in that grid, `(0, 0)` unless the image is a crop), the
 /// native-unit signal of the one fit within the match radius when it is usable (the set's `flux_fit` rule: a voter by the
 /// stored flags; finite positive `signal` and `area`), else `None`. This IS [`common_set::match_member`] through an identity map - the set's own
@@ -930,7 +932,8 @@ fn common_signals(
             x: x - ox,
             y: y - oy,
             signal: 0.0,
-            mean: 0.0,
+            ap: f64::NAN,
+            alone_px: f64::INFINITY,
             anchor_fwhm_px: other_fwhm,
         })
         .collect();
@@ -945,9 +948,6 @@ fn common_signals(
             whole,
         },
     )
-    .into_iter()
-    .map(|u| u.map(|u| u.signal))
-    .collect()
 }
 
 /// The positions of the set inside an image of `size` whose origin in the grid is `origin`. A star outside the image
@@ -968,13 +968,13 @@ pub fn positions_in_crop(
         .collect()
 }
 
-/// An image's PSF SNR over the frame-common stars (Plan D D1b): `psf_snr(Σ signal, σ_N)` over the `positions` matched in
+/// An image's PSF SNR over the anchor stars (Plan D D1b): `psf_snr(Σ signal, σ_N)` over the `positions` matched in
 /// the image's `fits` ([`common_signals`]; `origin` as there, `field_fwhm` the image's own) - the channel's own
 /// `psf_snr` formula on the set's stars only, in native units (signals divided by `ADU_SCALE`, `noise_native` the
-/// channel's `noise`), so the master's figure and the best sub's `ChannelMeasurement::psf_snr` (the common-set value
+/// channel's `noise`), so the master's figure and the best sub's `ChannelMeasurement::psf_snr` (the anchor-compared value
 /// after D1w) are on one scale. `whole` is the image's `ChannelMeasurement::whole`: a list that is not whole is read at
 /// its weight-1 voters only. Returns the figure and how many stars were matched; `Err(matched)` under
-/// [`COMMON_MIN_STARS`] of them.
+/// [`SNR_GAIN_MIN_STARS`] of them.
 // doc(hidden): read by Athenaeum's run tests, which compare a master's figure with the best sub's
 #[doc(hidden)]
 pub fn common_psf_snr(
@@ -987,7 +987,7 @@ pub fn common_psf_snr(
 ) -> Result<(f64, usize), usize> {
     let signals = common_signals(fits, positions, origin, field_fwhm, field_fwhm, noise_native, 1.0, whole);
     let n = signals.iter().flatten().count();
-    if n < COMMON_MIN_STARS {
+    if n < SNR_GAIN_MIN_STARS {
         return Err(n);
     }
     let sum: f64 = signals.iter().flatten().sum();
@@ -1033,12 +1033,12 @@ fn paired_c_stand_ins(
 enum PairFault {
     /// A side has no frame figure (`fwhm_px` is `None`): it is not measured, so the pair is not (spec 4.5, 5.6).
     NotMeasured,
-    /// Under [`COMMON_MIN_STARS`] stars paired.
+    /// Under [`SNR_GAIN_MIN_STARS`] stars paired.
     Paired(usize),
 }
 
 /// One plane's PSF SNRs on the stars matched and usable in BOTH crops (`rect` is the crop's place in the grid): the
-/// master's, the best sub's, and how many stars paired. `Err(PairFault::Paired(n))` under [`COMMON_MIN_STARS`] of them,
+/// master's, the best sub's, and how many stars paired. `Err(PairFault::Paired(n))` under [`SNR_GAIN_MIN_STARS`] of them,
 /// `Err(PairFault::NotMeasured)` when a side has no frame figure. Each side reads the weight-1 voters of its own list
 /// (`ChannelMeasurement::whole`, spec 5.4). The match
 /// radius reads the larger of the two crops' field FWHMs for both, as `match_member` reads the larger of the anchor's
@@ -1071,7 +1071,7 @@ fn paired_common_snr(
             paired += 1;
         }
     }
-    if paired < COMMON_MIN_STARS {
+    if paired < SNR_GAIN_MIN_STARS {
         return Err(PairFault::Paired(paired));
     }
     Ok((
@@ -1181,7 +1181,7 @@ fn registered_sub_crop(
 /// plane, with a warn, when the common rectangle is under
 /// [`MIN_STATS_RECT_PX`]; `0.0` for a plane without a common set (`reason`
 /// "no positions": the plane fell back at the reweigh, or the group was never
-/// reweighed) or with fewer than [`COMMON_MIN_STARS`] stars paired (`reason` "under 20
+/// reweighed) or with fewer than [`SNR_GAIN_MIN_STARS`] stars paired (`reason` "under 20
 /// paired", or "not measured" when a side has no frame figure); `0.0` for a plane whose pair has no usable PSF SNR.
 fn paired_snr_gain(
     input: &GroupInput<'_>,
@@ -1261,7 +1261,7 @@ fn paired_snr_gain(
                             frame_id = best.frame_id,
                             paired_stars = paired,
                             reason = "under 20 paired",
-                            "snr_gain not measured: too few frame-common stars are usable in both the best sub and the master; reporting 0.0"
+                            "snr_gain not measured: too few anchor stars are usable in both the best sub and the master; reporting 0.0"
                         );
                         return 0.0;
                     }
@@ -1293,7 +1293,7 @@ fn paired_snr_gain(
         .collect())
 }
 
-/// Plane `p`'s frame-common star set in the delivered grid's coordinates, `None` when the group has none for it (never
+/// Plane `p`'s anchor star set in the delivered grid's coordinates, `None` when the group has none for it (never
 /// reweighed, the plane fell back, or an empty set).
 fn common_positions<'a>(input: &GroupInput<'a>, p: usize) -> Option<&'a [(f64, f64)]> {
     input
@@ -1303,7 +1303,7 @@ fn common_positions<'a>(input: &GroupInput<'a>, p: usize) -> Option<&'a [(f64, f
         .filter(|set| !set.is_empty())
 }
 
-/// The "no positions" line of a plane without a frame-common star set. The integrate side tells the two causes apart
+/// The "no positions" line of a plane without a anchor star set. The integrate side tells the two causes apart
 /// by [`GroupInput::common_stars`] itself: `None` = the group was never reweighed (no aligned member, the LN reference
 /// builder, the probes) - a configuration, not a fault, so a `debug!`; `Some` with the plane's entry
 /// `None` (or empty) = the plane fell back at the reweigh, which warned and put a run warning on it already - kept at
@@ -1314,14 +1314,14 @@ fn log_no_positions(input: &GroupInput<'_>, plane: usize, frame_id: i64) {
             plane,
             frame_id,
             reason = "no positions",
-            "snr_gain not measured: no frame-common star set for this plane; reporting 0.0"
+            "snr_gain not measured: no anchor star set for this plane; reporting 0.0"
         );
     } else {
         warn!(
             plane,
             frame_id,
             reason = "no positions",
-            "snr_gain not measured: no frame-common star set for this plane; reporting 0.0"
+            "snr_gain not measured: no anchor star set for this plane; reporting 0.0"
         );
     }
 }
@@ -2283,7 +2283,7 @@ pub fn integrate_group(
         // A figure the master did not measure is stored as absent, never as 0.
         master_fwhm_px.push(cm.fwhm_px);
         master_eccentricity.push(cm.eccentricity);
-        // Plan D D1b: over the frame-common stars when the plane has them (the stars the master matches, in the
+        // Plan D D1b: over the anchor stars when the plane has them (the stars the master matches, in the
         // crop's own pixels), else every star of the master.
         let master_snr = match (common_positions(input, p), cm.fwhm_px) {
             (None, _) => cm.psf_snr,
@@ -2308,7 +2308,7 @@ pub fn integrate_group(
                             common_stars = inside.len(),
                             paired_stars = matched,
                             reason = "under 20 paired",
-                            "master psf snr over every star: too few frame-common stars matched in the master"
+                            "master psf snr over every star: too few anchor stars matched in the master"
                         );
                         cm.psf_snr
                     }
@@ -3120,8 +3120,8 @@ mod tests {
         let mut now = old;
         now.snr_gain_version = SNR_GAIN_VERSION;
         let json = serde_json::to_string(&now).unwrap();
-        // The one yardstick's gain is version 3 (2 = over the frame-common set, 1 = over every star).
-        assert!(json.contains(r#""snrGainVersion":3"#), "{json}");
+        // A gain measured now is version 4 (3 and 2 = other positions, 1 = over every star).
+        assert!(json.contains(r#""snrGainVersion":4"#), "{json}");
         let back: GroupStats = serde_json::from_str(&json).unwrap();
         assert_eq!(back.snr_gain_version, SNR_GAIN_VERSION);
     }
@@ -3139,7 +3139,7 @@ mod tests {
         const FH: usize = 300;
         const BG: f32 = 0.08;
         const NOISE: f32 = 0.01;
-        // 30 stars (the 12 of the pre-D1b fixture are under `COMMON_MIN_STARS`), all of them the frame-common set.
+        // 30 stars (the 12 of the pre-D1b fixture are under `SNR_GAIN_MIN_STARS`), all of them the anchor star set.
         let set = vec![Some(gain_set())];
         let stars: Vec<(f64, f64, f64)> = gain_set().iter().map(|&(x, y)| (x, y, 0.25)).collect();
         let shifts: [(f64, f64); 8] = [
@@ -3159,7 +3159,7 @@ mod tests {
             .map(|(i, &(dx, dy))| {
                 let shifted: Vec<(f64, f64, f64)> =
                     stars.iter().map(|&(x, y, a)| (x + dx, y + dy, a)).collect();
-                // Moffat stars of beta 4: Gaussian stars do not vote (spec 4.5) and the common set reads voters.
+                // Moffat stars of beta 4: Gaussian stars do not vote (spec 4.5) and the anchor comparison reads voters.
                 let mut data = crate::test_support::moffat_stars_field(FW, FH, &shifted, 4.24, 4.0, BG);
                 add_noise(&mut data, NOISE, 700 + i as u64);
                 let path = dir.path().join(format!("n{i}.fits"));
@@ -3239,7 +3239,7 @@ mod tests {
         assert!(old > 8.0, "the old figure overshot even N: {old}");
     }
 
-    // ── Plan D D1b: the SNR gain on the frame-common star set ───────────────────────────────────────────────────
+    // ── Plan D D1b: the SNR gain on the anchor star set ───────────────────────────────────────────────────
 
     const GAIN_W: usize = 400;
     const GAIN_H: usize = 300;
@@ -3261,8 +3261,8 @@ mod tests {
     /// A Gaussian's FWHM per sigma, 2 sqrt(2 ln 2): the fixtures state a width as a sigma.
     const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
 
-    /// The frame-common set of the gain fixtures, in the delivered grid's coordinates (frame 0's, which is not
-    /// shifted): 6 x 5 = 30 stars, above `COMMON_MIN_STARS`.
+    /// The anchor star set of the gain fixtures, in the delivered grid's coordinates (frame 0's, which is not
+    /// shifted): 6 x 5 = 30 stars, above `SNR_GAIN_MIN_STARS`.
     fn gain_set() -> Vec<(f64, f64)> {
         (0..5)
             .flat_map(|j| (0..6).map(move |i| (40.0 + i as f64 * 64.0, 40.0 + j as f64 * 55.0)))
@@ -3357,7 +3357,7 @@ mod tests {
                     stars.extend(spec.best_only.iter().map(|&(x, y, a)| (x + dx, y + dy, a * k)));
                 }
                 let sigma = 1.8 * spec.field_width * width;
-                // Gaussian stars do not vote (spec 4.5), and the common set reads voters: Moffat stars of beta 4, of the
+                // Gaussian stars do not vote (spec 4.5), and the anchor comparison reads voters: Moffat stars of beta 4, of the
                 // FWHM a Gaussian of `sigma` has.
                 let mut data = crate::test_support::moffat_stars_field(
                     GAIN_W,
@@ -3558,7 +3558,7 @@ mod tests {
         assert!((25..=30).contains(&paired_of(&log)), "{log}");
     }
 
-    /// No set, a plane that fell back, or fewer than `COMMON_MIN_STARS` stars paired: the gain is 0.0, the master's PSF
+    /// No set, a plane that fell back, or fewer than `SNR_GAIN_MIN_STARS` stars paired: the gain is 0.0, the master's PSF
     /// SNR keeps its whole-field value, and the log line names the reason at the level of its cause - `debug!` for a
     /// group never reweighed, `warn!` for a fallback and for an "under 20 paired".
     #[test]
@@ -3779,7 +3779,7 @@ mod tests {
         assert_eq!(n, 30);
         // At the wrong origin the positions are 17 and 11 px off: no star is matched.
         assert!(
-            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px.expect("measured"), ch.whole), Err(n) if n < COMMON_MIN_STARS),
+            matches!(common_psf_snr(fits, &inside, (0, 0), ch.noise, ch.fwhm_px.expect("measured"), ch.whole), Err(n) if n < SNR_GAIN_MIN_STARS),
             "no star is matched at the wrong origin"
         );
         // A narrower crop leaves the stars outside it out of the request.
@@ -4053,8 +4053,8 @@ mod tests {
             "master_noise {}",
             out.stats.master_noise[0]
         );
-        // Plan D D1b: the gain is read over the frame-common star set, and this 12-star fixture (the 4x3 grid
-        // above) cannot hold `COMMON_MIN_STARS` of them. This group is handed no set (`common_stars: None`), so its
+        // Plan D D1b: the gain is read over the anchor star set, and this 12-star fixture (the 4x3 grid
+        // above) cannot hold `SNR_GAIN_MIN_STARS` of them. This group is handed no set (`common_stars: None`), so its
         // gain is the "no positions" 0.0, which
         // `a_plane_without_a_paired_set_has_a_zero_gain_and_a_log_line_that_names_its_cause` pins; the value
         // itself, its √N bound and its bound under unequal weights are pinned on the 30-star fixture by
@@ -4744,7 +4744,7 @@ mod tests {
             gain_run(&gain_frames(dir.path(), &GainSpec { best_hot_pixels, ..GainSpec::default() }), Some(&set))
         };
         let ((clean, _), (full, log)) = (run(0), run(4 * gain_set().len()));
-        assert!(paired_of(&log) >= COMMON_MIN_STARS, "{log}");
+        assert!(paired_of(&log) >= SNR_GAIN_MIN_STARS, "{log}");
         let (a, b) = (clean.stats.snr_gain[0], full.stats.snr_gain[0]);
         assert!(a > 0.0 && (b / a - 1.0).abs() < 0.05, "gain {a} of the clean sub, {b} with the defects\n{}", measured_lines(&log));
     }
@@ -4763,18 +4763,18 @@ mod tests {
         };
         let ((_, wide, _), (own, narrow, log)) = (run(1.0), run(0.6));
         assert!(own > 2.5 && own < 3.0, "undersampled: Measure reads {own}");
-        assert!(paired_of(&log) >= COMMON_MIN_STARS, "{log}");
+        assert!(paired_of(&log) >= SNR_GAIN_MIN_STARS, "{log}");
         assert!(wide > 0.0 && (narrow / wide - 1.0).abs() < 0.05, "gain {wide} at 4.2 px, {narrow} at {own}\n{}", measured_lines(&log));
     }
 
-    /// Spec 5.6: `SNR_GAIN_VERSION` is 3, and a gain measured now says so.
+    /// `SNR_GAIN_VERSION` is 4, and a gain measured now says so.
     #[test]
-    fn snr_gain_version_is_3() {
-        assert_eq!(SNR_GAIN_VERSION, 3);
+    fn snr_gain_version_is_4() {
+        assert_eq!(SNR_GAIN_VERSION, 4);
         let dir = tempfile::tempdir().unwrap();
         let frames = gain_frames(dir.path(), &GainSpec::default());
         let (out, _) = gain_run(&frames, Some(&[Some(gain_set())]));
-        assert_eq!(out.stats.snr_gain_version, 3);
+        assert_eq!(out.stats.snr_gain_version, 4);
     }
 
     /// Controller ruling 1 (spec 5.4): the gain reads weight-1 voters only. A side whose list is not whole has a rest
