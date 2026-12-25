@@ -166,12 +166,18 @@ pub enum Rejection {
         /// How many of the largest samples to drop.
         high: usize
     },
-    /// Generalized extreme studentized deviate test (Rosner 1983, math
-    /// reference §3.4): up to `k = clamp(trunc(outliers_fraction·n), 1, n-2)`
-    /// sequential tests of the most extreme studentized residual against the
-    /// critical value `lambda_i` for significance `alpha`, each removing that
-    /// one sample; `low_relaxation` inflates the scale used below the centre,
-    /// so faint samples are rejected less eagerly than bright ones.
+    /// ESD (math reference §3.4): up to
+    /// `k = clamp(trunc(outliers_fraction·n), 1, n-2)` sequential tests of the
+    /// most extreme studentized residual against Rosner's (1983) critical
+    /// value `lambda_i` for significance `alpha`, each removing that one
+    /// sample; `low_relaxation` inflates the scale used below the centre, so
+    /// faint samples are rejected less eagerly than bright ones.
+    ///
+    /// The stop differs from Rosner's generalized ESD: the first test that
+    /// fails ends it, where Rosner takes the largest test that passes. So a
+    /// minority of bright samples large enough to inflate the first scale
+    /// hides itself: the sharpest frames' star cores stay whole, and so does a
+    /// hot pixel repeated in as many frames (7 equal ones of 92 go, 13 stay).
     Esd {
         /// The largest share of the samples that may be removed as outliers, in `[0, 1]`.
         outliers_fraction: f64,
@@ -876,11 +882,11 @@ fn reject_winsorized<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
 /// of the residuals from the fitted line — spec §6.3, math reference §3.4).
 /// Empirical, calibrated by the M4a acceptance run (ruling R-M4a-4): with the
 /// least-squares line the M2 acceptance run measured 0.83 %/0.74 % rejected
-/// at the Auto 5.0/3.5 thresholds on the LDN 1272 set, against the reference
+/// at the 5.0/3.5 thresholds (Auto's at the time) on the LDN 1272 set, against the reference
 /// implementation's 2.5–2.8 %. Switching to the minimum-absolute-deviation
 /// line (below) closes the whole gap on its own: the M4a acceptance run
 /// (2026-09-11, run 13 on the same set) measured 2.985 % (mono) / 2.733 %
-/// (OSC) rejected at the Auto 5.0/3.5 with this constant at `1.0` — inside
+/// (OSC) rejected at 5.0/3.5 with this constant at `1.0` — inside
 /// the 2.3–3.3 % target — so `1.0` is the calibrated value, not a
 /// placeholder; a future re-tune is still a one-line diff away.
 pub const LINEAR_FIT_SIGMA_SCALE: f64 = 1.0;
@@ -1010,9 +1016,8 @@ fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
 
 // ── Min/max, generalized ESD and RCR (M4c Task 1, rulings R-M4c-1/2) ───────
 //
-// All three are USER choices: `RejectionChoice::resolve`'s Auto ladder never
-// selects them (ruling R-M4c-1), so no existing master or stack changes
-// because they exist.
+// Min/max and RCR are user choices only. ESD is one too, and what
+// `RejectionChoice::resolve`'s Auto picks from 20 frames (Athenaeum #78).
 
 /// Median of a value-sorted slice in f64. The f32 `median_sorted` above
 /// rounds the even-length average through f32; the ESD centre must not,
@@ -1058,7 +1063,8 @@ fn reject_min_max<T: Sample>(values: &mut [T], low: usize, high: usize) -> (usiz
     (kept, true)
 }
 
-/// Generalized ESD (Rosner 1983; math reference §3.4), `n >= 3`.
+/// ESD (Rosner's 1983 statistic and critical values, a stop of its own; math
+/// reference §3.4), `n >= 3`.
 ///
 /// `k = clamp(trunc(f·n), 1, n-2)` sequential tests. Each one estimates the
 /// centre as a trimmed mean of the current set (`t_l` dropped low, `t_h`
@@ -1068,6 +1074,13 @@ fn reject_min_max<T: Sample>(values: &mut [T], low: usize, high: usize) -> (usiz
 /// compares the largest against `lambda_i`. The first `i` whose maximum
 /// residual falls below `lambda_i` IS the outlier count, so the loop stops
 /// there without removing anything more.
+///
+/// That stop is not Rosner's generalized ESD, which runs all `k` tests and
+/// takes the largest `i` that passes. Do not "repair" it: with Rosner's stop
+/// the sharpest frames' star peaks are cut harder than by the linear fit
+/// (Athenaeum #78, median 0.80 of the unrejected peak on 92 mono frames,
+/// against 0.94 and 1.00). The price is masking, pinned by the two
+/// `esd_stop_*` tests.
 ///
 /// The residual grows monotonically away from the centre on each side, so
 /// the sample removed by a test is always one of the two ENDS of the sorted
@@ -2962,6 +2975,38 @@ mod tests {
         // Identical samples have no dispersion: nothing is extreme.
         let mut flat: Vec<(f32, u16)> = (0..12).map(|i| (7.0f32, i as u16)).collect();
         assert_eq!(reject_esd(&mut flat, 0.3, 0.05, 1.5).0, 12);
+    }
+
+    /// What the first-fail stop buys: a sharp minority of a star-core pixel
+    /// (13 frames of 92 reading higher) is kept whole, where the linear fit
+    /// drops all 13 and lowers the core.
+    #[test]
+    fn esd_stop_keeps_the_sharpest_frames_star_core() {
+        let make = || {
+            let sharp: Vec<f32> = (0..13).map(|i| 1085.0 + 2.5 * i as f32).collect();
+            planted_stack(79, 1000.0, 10.0, 0xE5D_0078, &sharp)
+        };
+        let mut esd = make();
+        assert_eq!(reject_esd(&mut esd, 0.3, 0.05, 1.5).0, 92, "ESD keeps the core whole");
+        let mut linear = make();
+        let (kept, _) = reject_linear_fit(&mut linear, 5.0, 3.5);
+        assert_eq!(survivors(&linear, kept), (0u16..79).collect::<Vec<_>>(), "the linear fit cuts the sharp frames");
+    }
+
+    /// What it costs: equal outliers mask each other. 7 planted hot samples of
+    /// 92 go, 13 all stay; the linear fit removes both. A hot pixel in
+    /// undithered frames is this case.
+    #[test]
+    fn esd_stop_keeps_a_hot_pixel_repeated_in_13_of_92_frames() {
+        for (hot, esd_kept) in [(7u16, 85usize), (13, 92)] {
+            let make = || planted_stack(92 - hot as usize, 1000.0, 10.0, 0xE5D_0079, &vec![2000.0; hot as usize]);
+            let mut esd = make();
+            let (kept, _) = reject_esd(&mut esd, 0.3, 0.05, 1.5);
+            assert_eq!(kept, esd_kept, "ESD with {hot} hot samples");
+            let mut linear = make();
+            let (kept, _) = reject_linear_fit(&mut linear, 5.0, 3.5);
+            assert_eq!(survivors(&linear, kept), (0..92 - hot).collect::<Vec<_>>(), "linear fit with {hot} hot samples");
+        }
     }
 
     /// The low relaxation protects the faint side: with `rho = 1` a planted

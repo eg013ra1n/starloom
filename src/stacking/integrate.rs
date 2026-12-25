@@ -381,7 +381,9 @@ pub enum RejectionChoice {
         /// How many of the largest samples to drop (a count).
         high: usize,
     },
-    /// Generalized extreme studentized deviate test (M4c, ruling R-M4c-1).
+    /// ESD: sequential studentized-residual tests against Rosner's critical
+    /// values that stop at the first one that fails, not Rosner's largest one
+    /// that passes (see [`Rejection::Esd`]). What Auto picks from 20 frames.
     /// Defaults when chosen: `outliersFraction = 0.3`, `alpha = 0.05`,
     /// `lowRelaxation = 1.5`.
     Esd {
@@ -402,6 +404,10 @@ pub enum RejectionChoice {
 }
 
 impl RejectionChoice {
+    /// The ESD parameters Athenaeum seeds, and what [`RejectionChoice::Auto`] resolves to from 20 frames: one value, so
+    /// the two cannot drift. None of the three is tuned.
+    const SEEDED_ESD: RejectionChoice = RejectionChoice::Esd { outliers_fraction: 0.3, alpha: 0.05, low_relaxation: 1.5 };
+
     /// The choice a method name stands for, with the parameters Athenaeum seeds when that method is picked (the
     /// numbers the Auto rule itself uses for the method's own size bucket, and the documented defaults of min/max,
     /// ESD and RCR). `name` is the wire name (`auto`, `none`, `percentileClip`, `sigmaClip`, `winsorizedSigma`,
@@ -415,19 +421,20 @@ impl RejectionChoice {
             "winsorizedSigma" => RejectionChoice::WinsorizedSigma { sigma_low: 4.0, sigma_high: 3.0 },
             "linearFitClip" => RejectionChoice::LinearFitClip { sigma_low: 5.0, sigma_high: 3.5 },
             "minMax" => RejectionChoice::MinMax { low: 1, high: 1 },
-            "esd" => RejectionChoice::Esd { outliers_fraction: 0.3, alpha: 0.05, low_relaxation: 1.5 },
+            "esd" => Self::SEEDED_ESD,
             "rcr" => RejectionChoice::Rcr { limit: 0.5 },
             _ => return None,
         })
     }
 
     /// `n < 8` → percentile 0.2/0.1; `8 ≤ n < 20` → Winsorized 4.0/3.0;
-    /// `n ≥ 20` → linear fit 5.0/3.5 (spec §6.3's Auto rule). Every other
-    /// choice passes its parameters through unchanged.
+    /// `n ≥ 20` → ESD as [`RejectionChoice::seeded`] has it (Athenaeum #78;
+    /// linear fit 5.0/3.5 before). Every other choice passes its parameters
+    /// through unchanged. Min/max and RCR are user choices only.
     ///
-    /// The ladder is deliberately unchanged by M4c (ruling R-M4c-1): min/max,
-    /// ESD and RCR are user choices only, so no existing group's rejection
-    /// moves because they exist.
+    /// What the ESD stop means for the ladder: the sharpest frames keep their
+    /// star cores, and a sample repeated in many frames (a hot pixel in
+    /// undithered frames) can stay; the linear fit is the choice for that.
     pub fn resolve(self, n: usize) -> Rejection {
         match self {
             RejectionChoice::Auto => {
@@ -442,10 +449,7 @@ impl RejectionChoice {
                         sigma_high: 3.0,
                     }
                 } else {
-                    Rejection::LinearFitClip {
-                        sigma_low: 5.0,
-                        sigma_high: 3.5,
-                    }
+                    Self::SEEDED_ESD.resolve(n)
                 }
             }
             RejectionChoice::None => Rejection::None,
@@ -633,9 +637,10 @@ pub const SNR_GAIN_VERSION: u32 = 3;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
-/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 3 = no range floor by
-/// default: a sample at or below zero enters the combine (Athenaeum #72).
-pub const INTEGRATE_VERSION: u32 = 3;
+/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 4 = Auto rejects by
+/// ESD, not the linear fit, from 20 frames (Athenaeum #78). 3 = no range floor by default: a sample at or below zero
+/// enters the combine (Athenaeum #72).
+pub const INTEGRATE_VERSION: u32 = 4;
 
 /// The `reason` of the gain's and the master figure's warns names "under 20 paired"; the count it names is the module's.
 const _: () = assert!(COMMON_MIN_STARS == 20);
@@ -2581,20 +2586,15 @@ mod tests {
                 sigma_high: 3.0
             }
         );
-        assert_eq!(
-            RejectionChoice::Auto.resolve(20),
-            Rejection::LinearFitClip {
-                sigma_low: 5.0,
-                sigma_high: 3.5
-            }
-        );
-        assert_eq!(
-            RejectionChoice::Auto.resolve(208),
-            Rejection::LinearFitClip {
-                sigma_low: 5.0,
-                sigma_high: 3.5
-            }
-        );
+        let esd = Rejection::Esd {
+            outliers_fraction: 0.3,
+            alpha: 0.05,
+            low_relaxation: 1.5,
+        };
+        for n in [20, 208] {
+            assert_eq!(RejectionChoice::Auto.resolve(n), esd);
+            assert_eq!(RejectionChoice::seeded("esd").unwrap().resolve(n), esd);
+        }
         assert_eq!(
             RejectionChoice::SigmaClip {
                 sigma_low: 2.0,
@@ -2608,11 +2608,10 @@ mod tests {
         );
     }
 
-    /// M4c Task 1 (ruling R-M4c-1): min/max, ESD and RCR are USER choices.
-    /// Each new arm passes its own parameters straight through, and the Auto
-    /// ladder above never resolves to one of them at any group size.
+    /// Min/max, ESD and RCR pass their own parameters straight through. Auto
+    /// never resolves to min/max or RCR, and to ESD only from 20 frames.
     #[test]
-    fn the_new_rejection_choices_pass_through_and_auto_never_selects_them() {
+    fn the_chosen_rejections_pass_through_and_auto_selects_only_esd_of_them() {
         assert_eq!(
             RejectionChoice::MinMax { low: 1, high: 1 }.resolve(200),
             Rejection::MinMax { low: 1, high: 1 }
@@ -2635,15 +2634,15 @@ mod tests {
             Rejection::Rcr { limit: 0.5 }
         );
         for n in [1usize, 2, 3, 7, 8, 19, 20, 64, 208, 1000] {
+            let auto = RejectionChoice::Auto.resolve(n);
             assert!(
                 matches!(
-                    RejectionChoice::Auto.resolve(n),
-                    Rejection::PercentileClip { .. }
-                        | Rejection::WinsorizedSigma { .. }
-                        | Rejection::LinearFitClip { .. }
+                    auto,
+                    Rejection::PercentileClip { .. } | Rejection::WinsorizedSigma { .. } | Rejection::Esd { .. }
                 ),
-                "Auto must not select a M4c algorithm (n = {n})"
+                "Auto must not select min/max, RCR or the linear fit (n = {n})"
             );
+            assert_eq!(matches!(auto, Rejection::Esd { .. }), n >= 20, "n = {n}");
         }
     }
 
