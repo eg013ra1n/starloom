@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Local normalization fits only the stars its scale uses** (Athenaeum issue #50). The refit of a frame on the reference's
 grid used to fit every star the two share (5 000 to 7 600 per channel on the frames measured) for a scale read from 500.
 It now walks the stars in the selection's own order (the reference star's brightness, after the reference side's cuts) and
-stops when the selection's `maxStars` pairs are measured; with fewer than 20 pairs over the signal-to-noise cut it fits
+stops when the selection's `maxStars` pairs are measured (first as many stars as are missing, then at least as many as are
+fitted already, so a list that ends just under the quota takes a few rounds); with fewer than 20 pairs over the signal-to-noise cut it fits
 all of them, as before. A star's fit does not change: the stars left out are still its neighbours. The common aperture's
 FWHM is now the median over the pairs used, so the scale moves a little; `LN_MODEL_VERSION` 8, which moves the
 normalization hash. `ScaleResult::matches` counts the pairs fitted, and `ref_frames_saturated` the stars that only the

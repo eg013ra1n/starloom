@@ -549,7 +549,8 @@ fn aperture_sides<'a>(inputs: &ScaleInputs<'a>) -> (ApertureSide<'a>, ApertureSi
 /// The target seeds in the order the selection would use their stars: the seeds whose reference star (the nearest one
 /// within `radius`) passes the reference side's own cuts, that star's flux deciding, brightest first. A seed left out
 /// here could only give a pair [`selection::rank_candidates`] drops. Also the count of the seeds that only the
-/// reference-frames mask left out (`ln_ref_frames_saturated`).
+/// reference-frames mask left out (`ln_ref_frames_saturated`). Both read the reference star nearest the seed; the pairing
+/// reads the one nearest the fitted centre, which for a star between two of them can be the other.
 fn seeds_in_selection_order(
     prepared: &PreparedReferenceChannel,
     seeds: &[Seed],
@@ -573,8 +574,20 @@ fn seeds_in_selection_order(
     (order.into_iter().map(|(_, i)| i).collect(), frames_saturated)
 }
 
+/// How many seeds the walk of [`fit_until_the_quota`] names next: as many as are still `missing`, and from the third round
+/// on (`rounds` are behind) at least as many as are `fitted` already. The first two rounds end the walk on a plane rich in
+/// stars. On one with nearly the quota and a long tail under the cut, rounds of the shortfall alone would name one seed at
+/// a time, each round judged over every fit; doubled, they are a few whatever the list's length.
+fn round_length(rounds: usize, missing: usize, fitted: usize) -> usize {
+    if rounds < 2 || missing == 0 {
+        missing
+    } else {
+        missing.max(fitted)
+    }
+}
+
 /// The target's fits, no more of them than the selection uses (Athenaeum issue #50): the seeds are fitted in
-/// [`seeds_in_selection_order`], in rounds of as many as are still missing, until [`circle_sample`] keeps the quota
+/// [`seeds_in_selection_order`], in rounds ([`round_length`]), until [`circle_sample`] keeps the quota
 /// (`LnStarSelection::max_stars`). When the order ends with fewer than [`MIN_MATCHES`] pairs over the signal-to-noise
 /// cut, every other seed is fitted too: the bright-quarter rule ranks all the pairs there are. Every seed is a neighbour
 /// in every fit, so a star's fit is the one it has when all are fitted. The count is [`seeds_in_selection_order`]'s.
@@ -593,9 +606,11 @@ fn fit_until_the_quota(
     let quota = inputs.selection.max_stars as usize;
     let (order, frames_saturated) = seeds_in_selection_order(prepared, seeds, radius, inputs);
     let mut order = order.into_iter();
-    let mut whole = false;
+    let (mut rounds, mut named) = (0, 0);
+    let (mut whole, mut over_the_cut) = (false, false);
     let mut next = |fits: &[StarFit]| -> Vec<usize> {
-        if whole {
+        // nothing left to name: the pairs over the cut only grow in number, so what the last round added changes no answer
+        if whole || (over_the_cut && order.len() == 0) {
             return Vec::new();
         }
         // the pairs over the signal-to-noise cut this far; under the other rule there are not enough of them yet
@@ -609,8 +624,11 @@ fn fit_until_the_quota(
                 .filter(|s| s.rule == SelectionRule::Snr)
                 .map(|s| s.sample.ratios.len())
         };
+        over_the_cut = kept.is_some();
         let missing = quota.saturating_sub(kept.unwrap_or(0));
-        let round: Vec<usize> = order.by_ref().take(missing).collect();
+        let round: Vec<usize> = order.by_ref().take(round_length(rounds, missing, named)).collect();
+        rounds += 1;
+        named += round.len();
         if round.is_empty() && kept.is_none() {
             whole = true;
             return (0..seeds.len()).collect();
@@ -3237,6 +3255,32 @@ mod tests {
         assert_eq!(diag.iter().filter(|d| near(d.ref_x, d.ref_y, &faint)).count(), 0, "a faint star passed the cut");
         assert!(diag.iter().filter(|d| near(d.ref_x, d.ref_y, &bright)).count() >= MIN_MATCHES);
         assert!((r.scale - 1.25).abs() < 0.02, "scale {}", r.scale);
+    }
+
+    /// Athenaeum issue #50: the walk's rounds on a list whose usable stars end just under the quota. Judged round by round
+    /// they are few whatever the list's length (one seed at a time they would be thousands), and a list rich in stars is
+    /// still left after the shortfall's own round.
+    #[test]
+    fn the_walk_takes_few_rounds_when_the_stars_end_just_under_the_quota() {
+        let walk = |usable: usize, list: usize| {
+            let (mut rounds, mut named) = (0, 0);
+            loop {
+                let round = round_length(rounds, 500usize.saturating_sub(named.min(usable)), named).min(list - named);
+                if round == 0 {
+                    return (rounds, named);
+                }
+                (rounds, named) = (rounds + 1, named + round);
+            }
+        };
+        for usable in [20, 250, 480, 499] {
+            for list in [1_000, 5_000, 20_000] {
+                let (rounds, named) = walk(usable, list);
+                assert_eq!(named, list, "every seed is tried before the walk gives up");
+                assert!(rounds <= 9, "{rounds} rounds for {usable} usable of {list}");
+            }
+        }
+        assert_eq!(walk(20_000, 20_000), (1, 500));
+        assert_eq!([round_length(0, 500, 0), round_length(1, 3, 500), round_length(2, 1, 503), round_length(5, 0, 503)], [500, 3, 503, 0]);
     }
 
     /// Athenaeum issue #50, through the seeds the scale call makes: the walk stops at the quota, keeps the stars the
