@@ -590,7 +590,9 @@ fn round_length(rounds: usize, missing: usize, fitted: usize) -> usize {
 /// [`seeds_in_selection_order`], in rounds ([`round_length`]), until [`circle_sample`] keeps the quota
 /// (`LnStarSelection::max_stars`). When the order ends with fewer than [`MIN_MATCHES`] pairs over the signal-to-noise
 /// cut, every other seed is fitted too: the bright-quarter rule ranks all the pairs there are. Every seed is a neighbour
-/// in every fit, so a star's fit is the one it has when all are fitted. The count is [`seeds_in_selection_order`]'s.
+/// in every fit, so a star's fit is the one it has when all are fitted. The pairs used are the first of the quota in that
+/// order either way; the common aperture's width is the median over every pair fitted, so a third round gives it more
+/// pairs than the quota. The count is [`seeds_in_selection_order`]'s.
 #[allow(clippy::too_many_arguments)]
 fn fit_until_the_quota(
     prepared: &PreparedReferenceChannel,
@@ -3279,6 +3281,8 @@ mod tests {
                 assert!(rounds <= 9, "{rounds} rounds for {usable} usable of {list}");
             }
         }
+        // 500, the one missing, 501, the 11 left
+        assert_eq!(walk(499, 1_013), (4, 1_013));
         assert_eq!(walk(20_000, 20_000), (1, 500));
         assert_eq!([round_length(0, 500, 0), round_length(1, 3, 500), round_length(2, 1, 503), round_length(5, 0, 503)], [500, 3, 503, 0]);
     }
