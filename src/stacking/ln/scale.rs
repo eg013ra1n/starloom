@@ -228,6 +228,13 @@ pub const LN_BARYCENTRE_PASS_THRESHOLD: f64 = 0.8;
 /// happened to claim the same few stars.
 pub const LN_LOCAL_SCALE_MIN_STARS: usize = 40;
 
+/// Rejection limit of the robust fit that cleans the matched stars' flux ratios (0.5, Chauvenet's criterion).
+///
+/// While the expected number of values as far from the centre as the farthest one, `N · P(> |z|)`, is under this limit,
+/// that pair is dropped. One half is Chauvenet's criterion as robust Chauvenet rejection takes it (Maples et al. 2018,
+/// "Robust Chauvenet Outlier Rejection", ApJS 238, 2, p. 1).
+pub const LN_RCR_LIMIT: f64 = 0.5;
+
 /// Smoothing weight of the local-scale spline, in units of the ratio sample's robust dispersion (5 sigma).
 ///
 /// Ruling R-M4c-8 / math §4.3 step 5: the local-scale spline's smoothing
@@ -1986,7 +1993,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2057,7 +2064,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2072,7 +2079,7 @@ mod tests {
             None,
         );
         let via_prepared = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -2106,7 +2113,7 @@ mod tests {
 
         let t = std::time::Instant::now();
         let r = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -2136,7 +2143,7 @@ mod tests {
         let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 12);
         // Same uniform 0.8x scale as the clean case, but the last 10% (6 of
         // 60) get an extra x3 on top — a target flux far enough from the
-        // bulk ratio (1.25 vs ~0.417) that RCR (limit 0.3) must drop them.
+        // bulk ratio (1.25 vs ~0.417) that RCR (`LN_RCR_LIMIT`) must drop them.
         let outliers = (stars.len() * 9) / 10;
         let target_stars: Vec<(f64, f64, f64)> = stars
             .iter()
@@ -2155,7 +2162,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2186,7 +2193,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2285,7 +2292,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2522,7 +2529,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2565,7 +2572,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             true,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2608,7 +2615,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2621,7 +2628,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             true,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2695,7 +2702,7 @@ mod tests {
                 HEIGHT,
                 &MeasureOptions::for_test(200),
                 4.0,
-                0.3,
+                LN_RCR_LIMIT,
                 true,
                 // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
                 LnStarSelection::OFF,
@@ -2751,7 +2758,7 @@ mod tests {
             HEIGHT,
             &MeasureOptions::for_test(200),
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             true,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             LnStarSelection::OFF,
@@ -2947,7 +2954,7 @@ mod tests {
         let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let r = relative_scale_from_seeds(
-            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -2978,7 +2985,7 @@ mod tests {
             HEIGHT,
             200,
             4.0,
-            0.3,
+            LN_RCR_LIMIT,
             false,
             None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
@@ -3008,13 +3015,13 @@ mod tests {
         );
 
         let plain = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("a clean uniformly-scaled field must match");
         let (diag_result, diag) = against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -3029,13 +3036,13 @@ mod tests {
         let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let plain_seeds = relative_scale_from_seeds(
-            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
         .expect("seeds must match");
         let (diag_seeds_result, diag_seeds) = relative_scale_from_seeds_with_diag(
-            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -3069,7 +3076,7 @@ mod tests {
         let fits = measure_like_fits(&target, WIDTH, HEIGHT);
         let identity = identity_map();
         let (plain, breakdown) = relative_scale_from_seeds_with_breakdown(
-            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &fits, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             // P-13: pre-selection pin; selection is pinned by a_saturated_star_is_left_out_of_the_scale.
             &off_inputs(&target, &target, WIDTH, HEIGHT, no_noise()),
         )
@@ -3167,7 +3174,7 @@ mod tests {
             None,
         );
         let (det, det_diag) = against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &plain,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &plain,
         )
         .expect("the plain call must match");
         assert_eq!(det.ref_frames_saturated, 0);
@@ -3202,7 +3209,7 @@ mod tests {
         assert!(selected_flagged >= 5, "the plain selection keeps them: {selected_flagged}");
 
         let (det_m, det_m_diag) = against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &masked,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &masked,
         )
         .expect("the masked call must match");
         assert_eq!(in_flagged(&det_m_diag), 0, "the mask drops them");
@@ -3212,7 +3219,7 @@ mod tests {
         let seeds = prepared.outcome.fits.clone();
         let identity = identity_map();
         let (from_seeds, seeds_diag) = relative_scale_from_seeds_with_diag(
-            &prepared, &seeds, &identity, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None,
+            &prepared, &seeds, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
             &masked,
         )
         .expect("the seeds path must match with the mask");
@@ -3250,7 +3257,7 @@ mod tests {
         let near = |x: f64, y: f64, set: &[(f64, f64, f64)]| set.iter().any(|&(sx, sy, _)| (x - sx).hypot(y - sy) < 3.0);
         let faint_measured = prepared.outcome.fits.iter().filter(|f| near(f.x, f.y, &faint)).count();
         assert!(faint_measured >= 30, "the faint stars must reach the selection to be cut: {faint_measured}");
-        let (r, diag) = against_with_diag(&prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs)
+        let (r, diag) = against_with_diag(&prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs)
             .expect("the field must match");
         assert_eq!(r.selection, SelectionRule::Snr, "no star passed the cut: the fallback was taken");
         assert!(r.selected >= MIN_MATCHES, "selected {}", r.selected);
@@ -3369,11 +3376,11 @@ mod tests {
         let allowed: Vec<bool> = (0..WIDTH * HEIGHT).map(|i| i % WIDTH < WIDTH / 2).collect();
         let inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
         let plain = against_masked(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &allowed, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &allowed, &inputs,
         )
         .expect("the masked call must match");
         let (with_diag, diag) = against_masked_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &allowed, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &allowed, &inputs,
         )
         .expect("the masked diag call must match");
         assert_eq!(with_diag, plain);
@@ -3393,7 +3400,7 @@ mod tests {
         let run = |selection: LnStarSelection| {
             let inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
             relative_scale_from_seeds_with_diag(
-                &prepared, &seeds, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+                &prepared, &seeds, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the field must match")
         };
@@ -3422,7 +3429,7 @@ mod tests {
         let run = |selection: LnStarSelection| {
             let inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
             against(
-                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the field must match")
         };
@@ -3472,7 +3479,7 @@ mod tests {
             inputs.estimator = estimator;
             inputs.aperture = LnAperture::Fwhm3;
             against(
-                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the field must match")
         };
@@ -3520,7 +3527,7 @@ mod tests {
             inputs.estimator = estimator;
             inputs.aperture = LnAperture::Fwhm2;
             against(
-                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the field must match")
         };
@@ -3572,7 +3579,7 @@ mod tests {
             inputs.reference_present = &ref_mask;
             inputs.target_present = &tgt_mask;
             against(
-                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+                &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the 2F sample must form")
         };
@@ -3592,7 +3599,7 @@ mod tests {
         inputs.estimator = LnFluxEstimator::CommonAperture;
         inputs.aperture = LnAperture::GrowthCurve;
         let open = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
         )
         .expect("the open field must match");
         assert_ne!(open.growth_factor, Some(1.0));
@@ -3626,7 +3633,7 @@ mod tests {
         inputs.reference_present = &ref_mask;
         inputs.target_present = &tgt_mask;
         let err = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
         )
         .expect_err("a 100 x 100 corner cannot hold 20 whole apertures");
         match err {
@@ -3651,7 +3658,7 @@ mod tests {
         let mut psf = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::OFF);
         psf.target_present = &tgt_mask;
         assert!(against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &psf,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &psf,
         )
         .is_ok());
     }
@@ -3694,7 +3701,7 @@ mod tests {
         inputs.reference_present = &ref_mask;
         inputs.target_present = &tgt_mask;
         let r = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
         )
         .expect("the 2F sample must form");
         let n = r.growth_pairs.expect("the growth arm reports its pair count");
@@ -3704,7 +3711,7 @@ mod tests {
         // Not the growth arm: no count.
         inputs.aperture = LnAperture::Fwhm2;
         let plain = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
         )
         .unwrap();
         assert_eq!(plain.growth_pairs, None);
@@ -3716,7 +3723,7 @@ mod tests {
             i
         };
         let open = against(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, 0.3, false, None, &open_inputs,
+            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &open_inputs,
         )
         .unwrap();
         assert!(open.growth_pairs.unwrap() > 4, "{:?}", open.growth_pairs);
@@ -3791,7 +3798,7 @@ mod tests {
                         reference: SelectionSide::from_the_one_fit(&reference, w, h, &rn, None),
                         target: SelectionSide::from_the_one_fit(&target, w, h, &tn, None),
                     };
-                    let r = against(&prepared, &target, w, h, measure.max_stars, 4.0, 0.3, false, None, &inputs)
+                    let r = against(&prepared, &target, w, h, measure.max_stars, 4.0, LN_RCR_LIMIT, false, None, &inputs)
                         .unwrap_or_else(|e| panic!("{name}: scale {truth} seed {seed}: {e}"));
                     let err = r.scale / truth - 1.0;
                     println!(

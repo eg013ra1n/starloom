@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Local normalization drops disagreeing star pairs at Chauvenet's limit** (Athenaeum issue #77). The robust fit of the
+matched stars' flux ratios used a limit of 0.3, a value taken from another program; it is now `LN_RCR_LIMIT`, 0.5, the
+published criterion (Maples et al. 2018). A few more pairs are dropped (on 24 mono and 24 one-shot-colour frames 60 and
+126 more of 12 000 and 36 000), none comes back. `LN_MODEL_VERSION` 9, which moves the normalization hash, so every
+`.athln` is made again once.
+
 **Local normalization fits only the stars its scale uses** (Athenaeum issue #50). The refit of a frame on the reference's
 grid used to fit every star the two share (5 000 to 7 600 per channel on the frames measured) for a scale read from 500.
 It now walks the stars in the selection's own order (the reference star's brightness, after the reference side's cuts) and

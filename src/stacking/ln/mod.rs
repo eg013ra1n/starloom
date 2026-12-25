@@ -76,7 +76,7 @@ pub use scale::{
     relative_scale, relative_scale_from_seeds, relative_scale_from_seeds_with_breakdown,
     relative_scale_from_seeds_with_diag, ln_fit_options, PreparedReferenceChannel, ScaleInputs, ScaleMatchDiag, ScaleResult,
     SeedFilterBreakdown, LN_BARYCENTRE_PASS_THRESHOLD, LN_LOCAL_SCALE_MIN_STARS,
-    LN_LOCAL_SCALE_SMOOTHING_SIGMAS,
+    LN_LOCAL_SCALE_SMOOTHING_SIGMAS, LN_RCR_LIMIT,
 };
 
 /// The LN model's own version (spec 2026-10-04 §7, L-19), folded into the
@@ -92,8 +92,9 @@ pub use scale::{
 /// no detection fallback and no seeds calibration); 7 = no low clip in the tile
 /// cleaning, every finite pixel up to the high clip enters its tile (Athenaeum
 /// #72); 8 = the target's refit stops at the pairs the scale uses, so the
-/// common aperture's FWHM is the median over those (Athenaeum #50); bump it again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 8;
+/// common aperture's FWHM is the median over those (Athenaeum #50); 9 = the matched
+/// pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`] (Athenaeum #77); bump it again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 9;
 
 /// What [`normalize_frame`] is given to seed the relative-scale step with: the frame's ONE star list (every kept fit,
 /// sorted by flux, the list Measure stored), which every plane of the frame reads. Their positions are mapped through
@@ -1065,7 +1066,7 @@ pub fn normalize_frame(
                 reference.height,
                 measure.max_stars,
                 4.0,
-                0.3,
+                scale::LN_RCR_LIMIT,
                 cfg.local_scale,
                 pool,
                 a,
@@ -1080,7 +1081,7 @@ pub fn normalize_frame(
                 reference.height,
                 measure.max_stars,
                 4.0,
-                0.3,
+                scale::LN_RCR_LIMIT,
                 cfg.local_scale,
                 pool,
                 &inputs,
@@ -2715,12 +2716,12 @@ mod tests {
         );
     }
 
-    /// The model version is 8, and the normalization hash folds it.
+    /// The model version is 9, and the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_8() {
-        assert_eq!(LN_MODEL_VERSION, 8);
+    fn ln_model_version_is_9() {
+        assert_eq!(LN_MODEL_VERSION, 9);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(8));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(9));
     }
 
     /// L-23 through `normalize_frame`: the reference-frames masks reach the
