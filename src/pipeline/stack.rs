@@ -425,7 +425,7 @@ fn run(
         }
     }
 
-    // The integration, plane by plane, with the frame-common star set the reweigh found.
+    // The integration, plane by plane, with the anchor star set the reweigh found.
     let common_stars: Option<&[Option<Vec<(f64, f64)>>]> =
         (!weights.common_stars.is_empty()).then_some(weights.common_stars.as_slice());
     let input = GroupInput {

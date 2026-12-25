@@ -873,7 +873,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
         // A gross frame sets no maximum and weighs 0 (`compute_group_weights`), so it never floors a healthy frame.
         let w = compute_group_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()], &cfg.selection);
         let manual = vec![false; inputs.len()];
-        // The PSF family's 5 % floor is applied to the frame-common weight after registration; here only a weight of zero
+        // The PSF family's 5 % floor is applied to the anchor-compared weight after registration; here only a weight of zero
         // is refused.
         let sel = if defers_weight_gate(mode) {
             select_frames_deferring_weight_gate(&inputs, &w, &manual, &cfg.selection)

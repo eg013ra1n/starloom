@@ -375,7 +375,7 @@ mod tests {
         set_version(&path, 2);
         assert_refuses_version(TransformsReport::read(&path).unwrap_err(), TRANSFORMS_FORMAT);
 
-        // The weights, with the common star set.
+        // The weights, with the anchor star set.
         let report = weights_report(work);
         let path = work.join(WEIGHTS_FILE);
         report.write(&path).unwrap();

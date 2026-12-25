@@ -1,6 +1,6 @@
 //! On-disk record of the star fits Measure's PSF fitter accepted for one
 //! FRAME (Tier C Task 1, spec §2.2.1) — a fixed-width binary sidecar
-//! Register, the weights' common star set and Normalize read back instead
+//! Register, the weights' anchor star set and Normalize read back instead
 //! of re-detecting the same stars a second time.
 //!
 //! One [`StarFit`] per record, every field narrowed from the in-memory

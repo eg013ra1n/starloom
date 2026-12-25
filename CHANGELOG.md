@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Each frame's weight is read against one anchor frame** (Athenaeum issue #82). The PSF-family weight read a frame's
+flux on the stars 90 % of the group had, at least 20 of them; a group of several framings or with cloud had none and kept
+each frame's own total, up to 45 % off. A frame's light is now the median ratio of its aperture sums to the anchor's
+over the stars the two share, among those whose predicted light in the frame has SNR 20 or more. A frame sharing under 3
+stars is weighed as a not-measured frame and warned. No star list is measured again; `SNR_GAIN_VERSION` 4 (the gain is
+read at the anchor's candidate positions).
+
+- Gone: `common_flux`, `CommonOutcome`, `Usable`, `COMMON_MIN_STARS`, `COMMON_MIN_PRESENCE`, `COMMON_WARN_SHARE`,
+  `set_is_small_against_candidates`, `Candidate::mean`, the anchor-map warning.
+- New: `member_light`, `light_scale_spread`, `Candidate::ap` and `alone_px`; `match_member` returns the signals.
+
 **Local normalization leaves out the stars the sensor clipped** (Athenaeum issue #80). Measure marks a star that hit the
 sensor's limit on the frame's own pixels; the scale fit did not read the mark. It looked for clipped stars on the
 resampled plane, at 0.75 of the plane's maximum, where most of them no longer show. A star marked in the frame's list now

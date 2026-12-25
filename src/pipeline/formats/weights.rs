@@ -64,7 +64,7 @@ pub struct WeightsReport {
     pub version: u32,
     /// The settings the weights were made with.
     pub settings: WeightSettings,
-    /// The frame-common star set, per plane: the star positions (group pixels) the PSF-family weight is read over, or
+    /// The anchor star set, per plane: the star positions (group pixels) the PSF-family weight is read over, or
     /// `None` for a plane that was never reweighed.
     pub common_stars: Vec<Option<Vec<(f64, f64)>>>,
     /// One row per frame, in the pipeline's frame order.
