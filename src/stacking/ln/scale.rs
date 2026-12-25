@@ -274,7 +274,7 @@ pub struct ScaleTimings {
 /// by `normalize_frame` (the reference side from the group's, or on a
 /// project member the restricted, background model — P-7).
 pub struct ScaleInputs<'a> {
-    /// The star selection: relative saturation, peak signal-to-noise cut and star cap.
+    /// The star selection: peak signal-to-noise cut and star cap.
     pub selection: LnStarSelection,
     /// Which flux the ratios use (spec 2026-10-04 §4.1).
     pub estimator: LnFluxEstimator,
@@ -314,12 +314,12 @@ pub struct ScaleResult {
     pub selected: usize,
     /// Which selection rule produced the sample (`ln_selection`, P-15).
     pub selection: SelectionRule,
-    /// Stars dropped only by the reference-frames saturation mask.
-    ///
-    /// L-23: the target's seeds whose reference star only that mask drops (it
-    /// passed the reference plane's own test) — `ln_ref_frames_saturated`.
-    /// Counted before the refit, which leaves them out (Athenaeum issue #50).
+    /// The target's unflagged seeds whose reference star a frame the reference is made of has clipped
+    /// (`ln_ref_frames_saturated`). Counted before the refit, which leaves them out (Athenaeum issue #50).
     pub ref_frames_saturated: usize,
+    /// The target's seeds its own list flags as clipped on the sensor (`ln_saturated`, Athenaeum issue #80): neighbours
+    /// in the refit, never fitted for a pair.
+    pub saturated: usize,
     /// Which matching pass the sample above came from (ruling R-M4c-9):
     /// `1` = the fitted centroids within the match radius, `2` = the same query at twice the radius. A tie keeps
     /// pass 1, so `2` means the wider pairing was strictly larger.
@@ -385,6 +385,7 @@ impl PartialEq for ScaleResult {
             && self.selected == other.selected
             && self.selection == other.selection
             && self.ref_frames_saturated == other.ref_frames_saturated
+            && self.saturated == other.saturated
             && self.pass == other.pass
             && self.local == other.local
             && self.aperture_px == other.aperture_px
@@ -553,26 +554,29 @@ fn aperture_sides<'a>(inputs: &ScaleInputs<'a>) -> (ApertureSide<'a>, ApertureSi
     )
 }
 
-/// The target seeds in the order the selection would use their stars: the seeds whose reference star (the nearest one
+/// The target seeds in the order the selection would use their stars: of the seeds the frame's list does not flag
+/// (`saturated`, Athenaeum issue #80), those whose reference star (the nearest one
 /// within `radius`) passes the reference side's own cuts, that star's flux deciding, brightest first. A seed left out
-/// here could only give a pair [`selection::rank_candidates`] drops. Also the count of the seeds that only the
-/// reference-frames mask left out (`ln_ref_frames_saturated`). Both read the reference star nearest the seed; the pairing
+/// here could only give a pair [`selection::rank_candidates`] drops. Also the count of those whose
+/// reference star a frame of the reference has clipped (`ln_ref_frames_saturated`). Both read the reference star nearest the seed; the pairing
 /// reads the one nearest the fitted centre, which for a star between two of them can be the other.
 fn seeds_in_selection_order(
     prepared: &PreparedReferenceChannel,
     seeds: &[Seed],
+    saturated: &[bool],
     radius: f64,
     inputs: &ScaleInputs<'_>,
 ) -> (Vec<usize>, usize) {
     let mut order: Vec<(f64, usize)> = Vec::with_capacity(seeds.len());
     let mut frames_saturated = 0;
-    for (i, s) in seeds.iter().enumerate() {
+    for (i, s) in seeds.iter().enumerate().filter(|&(i, _)| !saturated[i]) {
         let Some((point, _)) = prepared.tree.nearest_within(s.x, s.y, radius) else {
             continue;
         };
-        let star = &prepared.outcome.fits[prepared.fit_of_point[point]];
-        match selection::side_verdict(&inputs.reference, star, &inputs.selection) {
-            selection::SideVerdict::Passes => order.push((star.signal, i)),
+        let fits = &prepared.outcome.fits;
+        let star = prepared.fit_of_point[point];
+        match selection::side_verdict(&inputs.reference, fits, star, &inputs.selection) {
+            selection::SideVerdict::Passes => order.push((fits[star].signal, i)),
             selection::SideVerdict::FramesSaturated => frames_saturated += 1,
             selection::SideVerdict::Cut => {}
         }
@@ -596,8 +600,8 @@ fn round_length(rounds: usize, missing: usize, fitted: usize) -> usize {
 /// The target's fits, no more of them than the selection uses (Athenaeum issue #50): the seeds are fitted in
 /// [`seeds_in_selection_order`], in rounds ([`round_length`]), until [`circle_sample`] keeps the quota
 /// (`LnStarSelection::max_stars`). When the order ends with fewer than [`MIN_MATCHES`] pairs over the signal-to-noise
-/// cut, every other seed is fitted too: the bright-quarter rule ranks all the pairs there are. Every seed is a neighbour
-/// in every fit, so a star's fit is the one it has when all are fitted. The pairs used are the first of the quota in that
+/// cut, every other seed the frame's list does not flag is fitted too: the bright-quarter rule ranks all the pairs there
+/// are. Every seed is a neighbour in every fit, a flagged one (`saturated`, never fitted itself) as well, so a star's fit is the one it has when all are fitted. The pairs used are the first of the quota in that
 /// order either way; the common aperture's width is the median over every pair fitted, so a third round gives it more
 /// pairs than the quota. The count is [`seeds_in_selection_order`]'s.
 #[allow(clippy::too_many_arguments)]
@@ -607,13 +611,14 @@ fn fit_until_the_quota(
     width: usize,
     height: usize,
     seeds: &[Seed],
+    saturated: &[bool],
     radius: f64,
     allowed: Option<&[bool]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
     inputs: &ScaleInputs<'_>,
 ) -> (FitOutcome, usize) {
     let quota = inputs.selection.max_stars as usize;
-    let (order, frames_saturated) = seeds_in_selection_order(prepared, seeds, radius, inputs);
+    let (order, frames_saturated) = seeds_in_selection_order(prepared, seeds, saturated, radius, inputs);
     let mut order = order.into_iter();
     let (mut rounds, mut named) = (0, 0);
     let (mut whole, mut over_the_cut) = (false, false);
@@ -640,7 +645,7 @@ fn fit_until_the_quota(
         named += round.len();
         if round.is_empty() && kept.is_none() {
             whole = true;
-            return (0..seeds.len()).collect();
+            return (0..seeds.len()).filter(|&i| !saturated[i]).collect();
         }
         round
     };
@@ -906,6 +911,7 @@ struct RelativeScaleLog {
     selected: usize,
     rule: SelectionRule,
     ref_frames_saturated: usize,
+    saturated: usize,
     rejected: usize,
     pass: u8,
     local_nodes: usize,
@@ -929,6 +935,7 @@ fn log_relative_scale(e: &RelativeScaleLog) {
             ln_selected = e.selected,
             ln_selection = e.rule.as_str(),
             ln_ref_frames_saturated = e.ref_frames_saturated,
+            ln_saturated = e.saturated,
             rejected = e.rejected,
             ln_pass = e.pass,
             ln_local_nodes = e.local_nodes,
@@ -948,6 +955,7 @@ fn log_relative_scale(e: &RelativeScaleLog) {
             ln_selected = e.selected,
             ln_selection = e.rule.as_str(),
             ln_ref_frames_saturated = e.ref_frames_saturated,
+            ln_saturated = e.saturated,
             rejected = e.rejected,
             ln_pass = e.pass,
             ln_local_nodes = e.local_nodes,
@@ -965,6 +973,7 @@ fn log_relative_scale(e: &RelativeScaleLog) {
             ln_selected = e.selected,
             ln_selection = e.rule.as_str(),
             ln_ref_frames_saturated = e.ref_frames_saturated,
+            ln_saturated = e.saturated,
             rejected = e.rejected,
             ln_pass = e.pass,
             ln_local_nodes = e.local_nodes,
@@ -1137,6 +1146,8 @@ pub struct PreparedReferenceChannel {
     outcome: FitOutcome,
     tree: KdTree2,
     fit_of_point: Vec<usize>,
+    /// Per fit, whether a frame the reference is made of has the star clipped ([`Self::mark_clipped`]).
+    clipped: Vec<bool>,
     /// The ring geometry every scale call against this channel runs (Plan A
     /// Task 10b, ruling B3); `PerSide` from [`Self::build`] and
     /// [`Self::build_masked`].
@@ -1269,6 +1280,7 @@ impl PreparedReferenceChannel {
         });
 
         PreparedReferenceChannel {
+            clipped: vec![false; outcome.fits.len()],
             outcome,
             tree,
             fit_of_point,
@@ -1277,12 +1289,38 @@ impl PreparedReferenceChannel {
         }
     }
 
+    /// Marks the reference stars that the sensor clipped in a frame the reference is integrated from (Athenaeum issue #80):
+    /// each of `stars` ([`clipped_stars`] of those frames, in reference pixels) claims the reference star nearest to it
+    /// within `radius`, as a frame's star claims its own in the pairing. The star's light in the reference is short by
+    /// what that frame lost, on every plane, so it gives no pair. It stays in the tree: a frame's star must not pair with
+    /// the next one.
+    pub fn mark_clipped(&mut self, stars: &[(f64, f64)], radius: f64) {
+        for &(x, y) in stars.iter().filter(|(x, y)| x.is_finite() && y.is_finite()) {
+            if let Some((point, _)) = self.tree.nearest_within(x, y, radius) {
+                self.clipped[self.fit_of_point[point]] = true;
+            }
+        }
+    }
+
+    /// Per reference fit, whether [`Self::mark_clipped`] marked it: the reference side's
+    /// [`SelectionSide::clipped`](super::SelectionSide::clipped).
+    pub fn clipped(&self) -> &[bool] {
+        &self.clipped
+    }
+
     /// The reference plane's own aperture correction `c` (`FitOutcome::aperture_correction`), as fitted at
     /// the reference's plane: `None` at floor (i). Read-only; a pair-common ring corrects a COPY of the reference's
     /// fits per target and never changes this (Plan B B0, PB-2).
     pub fn aperture_correction(&self) -> Option<f64> {
         self.outcome.aperture_correction
     }
+}
+
+/// The stars of a frame's own list the sensor clipped ([`StarFlags::SATURATED`](crate::star_measure::StarFlags), Measure's
+/// test on the frame's own pixels), at their places in the reference geometry: what the LN reference is marked with for
+/// every frame it is made of ([`PreparedReferenceChannel::mark_clipped`]).
+pub fn clipped_stars(fits: &[StarFit], map: &PixelMap) -> Vec<(f64, f64)> {
+    fits.iter().filter(|f| f.flags.saturated()).map(|f| map.forward_exact(f.x, f.y)).collect()
 }
 
 /// Maps one Measure [`StarFit`]'s CENTROID (position only) through `map`
@@ -1572,6 +1610,53 @@ pub fn relative_scale_from_seeds_with_diag(
     .map(|(r, diag, _breakdown)| (r, diag))
 }
 
+/// The seeds of the target's fits: the list mapped into the reference geometry, kept inside the canvas and `allowed`, off
+/// unusable pixels ([`warped_pixel_is_saturated`]) and near a reference star, brightest first, at most `max_stars`. The
+/// second value says which of them the frame's own list flags SATURATED: the sensor clipped the star, so it
+/// gives no pair ([`fit_until_the_quota`] never names it) and is still a neighbour in every fit, also where its warped pixel
+/// is over the guard's level (Athenaeum issue #80).
+#[allow(clippy::too_many_arguments)]
+fn target_seeds(
+    prepared: &PreparedReferenceChannel,
+    fits: &[StarFit],
+    map: &PixelMap,
+    target_plane: &[f32],
+    ref_width: usize,
+    ref_height: usize,
+    max_stars: usize,
+    match_radius_px: f64,
+    allowed: Option<&[bool]>,
+    breakdown: &mut SeedFilterBreakdown,
+) -> (Vec<Seed>, Vec<bool>) {
+    let mut seeds: Vec<(Seed, bool)> = Vec::with_capacity(fits.len());
+    for f in fits {
+        let Some((mx, my)) = map_seed_position(f, map, ref_width, ref_height) else {
+            continue;
+        };
+        if allowed.is_some_and(|a| !allowed_at(a, ref_width, mx, my)) {
+            continue;
+        }
+        breakdown.in_coverage += 1;
+        let saturated = f.flags.saturated();
+        if !saturated && warped_pixel_is_saturated(target_plane, ref_width, mx.round(), my.round()) {
+            continue;
+        }
+        breakdown.past_saturation += 1;
+        if prepared
+            .tree
+            .nearest_within(mx, my, match_radius_px)
+            .is_none()
+        {
+            continue;
+        }
+        breakdown.past_preselect += 1;
+        seeds.push((Seed { x: mx, y: my, peak: f.amplitude, flux: f.signal }, saturated));
+    }
+    seeds.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
+    seeds.truncate(max_stars);
+    seeds.into_iter().unzip()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn relative_scale_from_seeds_core(
     prepared: &PreparedReferenceChannel,
@@ -1617,36 +1702,10 @@ fn relative_scale_from_seeds_core(
     // this filter is kept AS IS, at `match_radius_px`, being the cheapest
     // of the three measured variants and no less accurate than either.
     let t = Instant::now();
-    let mut seeds: Vec<Seed> = Vec::with_capacity(fits.len());
-    for f in fits {
-        let Some((mx, my)) = map_seed_position(f, map, ref_width, ref_height) else {
-            continue;
-        };
-        if allowed.is_some_and(|a| !allowed_at(a, ref_width, mx, my)) {
-            continue;
-        }
-        breakdown.in_coverage += 1;
-        if warped_pixel_is_saturated(target_plane, ref_width, mx.round(), my.round()) {
-            continue;
-        }
-        breakdown.past_saturation += 1;
-        if prepared
-            .tree
-            .nearest_within(mx, my, match_radius_px)
-            .is_none()
-        {
-            continue;
-        }
-        breakdown.past_preselect += 1;
-        seeds.push(Seed {
-            x: mx,
-            y: my,
-            peak: f.amplitude,
-            flux: f.signal,
-        });
-    }
-    seeds.sort_by(|a, b| b.flux.total_cmp(&a.flux));
-    seeds.truncate(max_stars);
+    let (seeds, saturated) = target_seeds(
+        prepared, fits, map, target_plane, ref_width, ref_height, max_stars, match_radius_px, allowed, &mut breakdown,
+    );
+    let clipped = saturated.iter().filter(|&&s| s).count();
     let detect_ms = t.elapsed().as_millis() as u64;
 
     let t = Instant::now();
@@ -1658,6 +1717,7 @@ fn relative_scale_from_seeds_core(
         ref_width,
         ref_height,
         &seeds,
+        &saturated,
         match_radius_px,
         allowed,
         pool,
@@ -1718,6 +1778,7 @@ fn relative_scale_from_seeds_core(
             selected: sample.ratios.len(),
             rule,
             ref_frames_saturated,
+            saturated: clipped,
             rejected: r.rejected,
             pass,
             local_nodes: local.as_ref().map_or(0, |s| s.nodes.len()),
@@ -1740,6 +1801,7 @@ fn relative_scale_from_seeds_core(
             selected: sample.ratios.len(),
             selection: rule,
             ref_frames_saturated,
+            saturated: clipped,
             pass,
             local,
             aperture_px,
@@ -1823,6 +1885,7 @@ mod tests {
     use super::*;
     use std::f64::consts::PI;
     use crate::geometry::ransac::SplitMix64;
+    use crate::star_measure::StarFlags;
     use crate::test_support::{
         add_noise, moffat_field, MoffatStar,
     };
@@ -1950,7 +2013,7 @@ mod tests {
 
     fn no_noise() -> &'static TileNoise {
         static NOISE: std::sync::OnceLock<TileNoise> = std::sync::OnceLock::new();
-        NOISE.get_or_init(|| TileNoise::uniform(0.0, f32::NAN))
+        NOISE.get_or_init(|| TileNoise::uniform(0.0))
     }
 
     const WIDTH: usize = 512;
@@ -3102,12 +3165,8 @@ mod tests {
         assert_eq!(breakdown.in_coverage, breakdown.past_saturation);
     }
 
-    /// The selection pins' field: `star_grid`'s stars, but every 10th one is
-    /// bright (amplitude 0.77, peak 0.85 on the reference) - above 0.75 x the
-    /// plane maximum yet below the absolute 0.95 guard, so detection keeps it
-    /// and only RELATIVE saturation can drop it. One saturated anchor star
-    /// (peak 0.98 on both planes, far from the grid) sets the plane maximum.
-    fn saturated_pair(seed: u64) -> (Vec<f32>, Vec<f32>) {
+    /// The selection pins' field: `star_grid`'s stars, every 10th one bright (amplitude 0.77), and one brighter still.
+    fn bright_pair(seed: u64) -> (Vec<f32>, Vec<f32>) {
         let mut stars = star_grid(seed);
         for st in stars.iter_mut().step_by(10) {
             st.2 = 0.77;
@@ -3155,76 +3214,33 @@ mod tests {
         TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, &CLEANING, None))
     }
 
-    /// T1 (L-23) through the production scale call: stars the
-    /// reference-frames mask flags (they passed the integrated plane's own
-    /// test) are left out on the detection and the seeds path alike, and
+    /// Athenaeum issue #80 through the production scale call: the reference stars marked clipped are left out, and
     /// `ref_frames_saturated` counts exactly them.
     #[test]
-    fn the_reference_frames_mask_drops_its_stars_on_both_scale_paths() {
-        let (reference, target) = saturated_pair(41);
+    fn the_marked_reference_stars_give_no_pair_and_are_counted() {
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
-        // The default selection, its SNR cut acting (ruling Z2): the selected plus the masked pairs are the plain count.
+        // The default selection, its SNR cut acting (ruling Z2): the selected plus the marked pairs are the plain count.
         let selection = LnStarSelection::default();
         let plain = measured_inputs(&reference, &target, &rn, &tn, selection);
-        let prepared = PreparedReferenceChannel::build(
-            &reference,
-            WIDTH,
-            HEIGHT,
-            &MeasureOptions::for_test(200),
-            None,
-        );
-        let (det, det_diag) = against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &plain,
-        )
-        .expect("the plain call must match");
-        assert_eq!(det.ref_frames_saturated, 0);
-        // Six of the stars the plain selection keeps (the flagged stars passed the integrated plane's own test, so they
-        // are stars the selection would use).
-        let flagged: Vec<(f64, f64)> = det_diag.iter().step_by(9).take(6).map(|d| (d.ref_x, d.ref_y)).collect();
-        assert_eq!(flagged.len(), 6, "the plain selection holds {} pairs", det_diag.len());
-        let map: Vec<f32> = (0..WIDTH * HEIGHT)
-            .map(|k| {
-                let (x, y) = ((k % WIDTH) as f64, (k / WIDTH) as f64);
-                if flagged.iter().any(|&(fx, fy)| (x - fx).hypot(y - fy) <= 3.0) {
-                    1.0
-                } else {
-                    0.1
-                }
-            })
-            .collect();
-        let mask =
-            crate::stacking::ln::reference::reference_saturation_mask(&map, WIDTH, HEIGHT, 0.75);
-        let mut masked = measured_inputs(&reference, &target, &rn, &tn, selection);
-        masked.reference.frames_saturation = Some(&mask);
-        let in_flagged = |diag: &[ScaleMatchDiag]| {
-            diag.iter()
-                .filter(|d| {
-                    flagged
-                        .iter()
-                        .any(|&(x, y)| (d.ref_x - x).hypot(d.ref_y - y) < 3.0)
-                })
-                .count()
+        let mut prepared =
+            PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
+        let run = |prepared: &PreparedReferenceChannel, inputs: &ScaleInputs<'_>| {
+            against_with_diag(prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, inputs)
+                .expect("the field must match")
         };
-        let selected_flagged = in_flagged(&det_diag);
-        assert!(selected_flagged >= 5, "the plain selection keeps them: {selected_flagged}");
-
-        let (det_m, det_m_diag) = against_with_diag(
-            &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &masked,
-        )
-        .expect("the masked call must match");
-        assert_eq!(in_flagged(&det_m_diag), 0, "the mask drops them");
-        assert_eq!(det_m.ref_frames_saturated, selected_flagged);
-        assert_eq!(det_m.selected + det_m.ref_frames_saturated, det.selected);
-
-        let seeds = prepared.outcome.fits.clone();
-        let identity = identity_map();
-        let (from_seeds, seeds_diag) = relative_scale_from_seeds_with_diag(
-            &prepared, &seeds, &identity, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None,
-            &masked,
-        )
-        .expect("the seeds path must match with the mask");
-        assert_eq!(in_flagged(&seeds_diag), 0, "on the seeds path too");
-        assert_eq!(from_seeds.ref_frames_saturated, selected_flagged);
+        let (all, all_diag) = run(&prepared, &plain);
+        assert_eq!((all.ref_frames_saturated, all.saturated), (0, 0));
+        // six of the stars the plain selection keeps, each mark a pixel off its star
+        let marked: Vec<(f64, f64)> = all_diag.iter().step_by(9).take(6).map(|d| (d.ref_x + 1.0, d.ref_y)).collect();
+        assert_eq!(marked.len(), 6, "the plain selection holds {} pairs", all_diag.len());
+        prepared.mark_clipped(&marked, 4.0);
+        let marks = prepared.clipped().to_vec();
+        let mut inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
+        inputs.reference.clipped = Some(&marks);
+        let (r, diag) = run(&prepared, &inputs);
+        assert!(diag.iter().all(|d| marked.iter().all(|m| (d.ref_x + 1.0 - m.0).hypot(d.ref_y - m.1) > 0.5)));
+        assert_eq!((r.ref_frames_saturated, r.selected + 6), (6, all.selected));
     }
 
     /// Task 14 r4, ruling Z2: the peak signal-to-noise cut compares the fits (working units) with the noise
@@ -3236,7 +3252,6 @@ mod tests {
         const SIGMA: f32 = 0.001;
         let bright = star_grid(7);
         let faint: Vec<(f64, f64, f64)> = bright.iter().map(|&(x, y, _)| (x + 24.0, y + 30.0, 0.03)).collect();
-        // One brighter anchor so the relative-saturation test (a fraction of the plane maximum) drops no star but itself.
         let anchor = (500.0, 368.0, 0.90);
         let field = |scale: f64, seed: u64| {
             let mut stars = scale_stars(&bright, scale);
@@ -3328,7 +3343,7 @@ mod tests {
             ..measured_inputs(&reference, &target, &rn, &tn, LnStarSelection { max_stars, min_peak_snr, ..Default::default() })
         };
         let walk = |inp: &ScaleInputs<'_>, pool: Option<&Arc<rayon::ThreadPool>>| {
-            fit_until_the_quota(&prepared, &target, WIDTH, HEIGHT, &seeds, 4.0, None, pool, inp).0
+            fit_until_the_quota(&prepared, &target, WIDTH, HEIGHT, &seeds, &vec![false; seeds.len()], 4.0, None, pool, inp).0
         };
         let all = fit_stars_at(&target, WIDTH, HEIGHT, &seeds, &ln_fit_options(None), None);
         let kept = |out: &FitOutcome, inp: &ScaleInputs<'_>| {
@@ -3364,7 +3379,7 @@ mod tests {
     /// selection fixture, restricted to its left half, both give one result.
     #[test]
     fn the_masked_diag_wrapper_equals_the_masked_call() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         let prepared = PreparedReferenceChannel::build(
             &reference,
@@ -3388,36 +3403,150 @@ mod tests {
         assert!(diag.iter().all(|d| d.ref_x < WIDTH as f64 / 2.0 + 4.0));
     }
 
-    /// Athenaeum issue #58: through the scale call, a star above 0.75 of the plane's measured maximum is left out of the scale.
-    /// Without a selection the field's six bright stars are measured; the default one drops them all and the scale is still
-    /// the field's.
+    /// Athenaeum issue #80: the field of the flag tests. Three stars in five are bright and have lost 5 to 15 % of their light in the
+    /// target (the flat top of a star the sensor clipped, lowered by the resampling), and one unclipped star is five times
+    /// brighter than any of them, so nothing about their peaks tells. Truth: `reference = 1.25 target`.
+    fn clipped_pair() -> (Vec<f32>, Vec<f32>, Vec<(f64, f64, f64)>) {
+        let clips = |i: usize| i % 5 < 3;
+        let mut stars = star_grid(80);
+        for (i, s) in stars.iter_mut().enumerate() {
+            s.2 = if clips(i) { 0.16 } else { 0.10 } + 0.0003 * i as f64;
+        }
+        let clipped: Vec<(f64, f64, f64)> =
+            stars.iter().copied().enumerate().filter(|&(i, _)| clips(i)).map(|(_, s)| s).collect();
+        let mut seen = scale_stars(&stars, 0.8);
+        for (i, s) in seen.iter_mut().enumerate().filter(|&(i, _)| clips(i)) {
+            s.2 *= 0.95 - 0.1 * (i % 7) as f64 / 6.0;
+        }
+        let anchor = (500.0, 368.0, 0.85);
+        stars.push(anchor);
+        seen.push((anchor.0, anchor.1, 0.8 * anchor.2));
+        (
+            synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, 0.0005, 81),
+            synthetic_star_field(WIDTH, HEIGHT, &seen, FWHM, 0.0005, 82),
+            clipped,
+        )
+    }
+
+    fn near_one_of(x: f64, y: f64, stars: &[(f64, f64, f64)]) -> bool {
+        stars.iter().any(|s| (x - s.0).hypot(y - s.1) < 3.0)
+    }
+
+    /// The seeds the scale call makes of a list on `target`, as bits, and which of them are flagged.
+    fn seeds_and_flags(prepared: &PreparedReferenceChannel, list: &[StarFit], target: &[f32]) -> (Vec<[u64; 3]>, Vec<bool>) {
+        let (seeds, saturated) =
+            target_seeds(prepared, list, &identity_map(), target, WIDTH, HEIGHT, 200, 4.0, None, &mut SeedFilterBreakdown::default());
+        (seeds.iter().map(|s| [s.x, s.y, s.flux].map(f64::to_bits)).collect(), saturated)
+    }
+
+    /// The target's list with the given stars flagged as Measure flags a star the sensor clipped.
+    fn flag_near(mut fits: Vec<StarFit>, stars: &[(f64, f64, f64)]) -> Vec<StarFit> {
+        for f in fits.iter_mut().filter(|f| near_one_of(f.x, f.y, stars)) {
+            f.flags |= StarFlags::SATURATED;
+        }
+        fits
+    }
+
+    /// Athenaeum issue #80: a star the frame's own list flags gives no pair, whatever its peak on the registered plane.
     #[test]
-    fn a_saturated_star_is_left_out_of_the_scale() {
-        let (reference, target) = saturated_pair(41);
+    fn a_star_the_frames_list_flags_gives_no_pair() {
+        let (reference, target, clipped) = clipped_pair();
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         let prepared = PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
-        let seeds = measure_like_fits(&target, WIDTH, HEIGHT);
-        let run = |selection: LnStarSelection| {
-            let inputs = measured_inputs(&reference, &target, &rn, &tn, selection);
+        let list = measure_like_fits(&target, WIDTH, HEIGHT);
+        let inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
+        let run = |fits: &[StarFit]| {
             relative_scale_from_seeds_with_diag(
-                &prepared, &seeds, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
+                &prepared, fits, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
             )
             .expect("the field must match")
         };
-        let bright: Vec<(f64, f64, f64)> = star_grid(41).into_iter().step_by(10).collect();
-        let bright_in = |diag: &[ScaleMatchDiag]| {
-            diag.iter().filter(|d| bright.iter().any(|b| (d.ref_x - b.0).hypot(d.ref_y - b.1) < 3.0)).count()
+        let (off, _) = run(&list);
+        assert!(off.scale / 1.25 > 1.02, "premise: unflagged, the clipped stars move the scale: {}", off.scale);
+        let (r, kept) = run(&flag_near(list, &clipped));
+        assert_eq!(kept.iter().filter(|d| near_one_of(d.ref_x, d.ref_y, &clipped)).count(), 0);
+        assert!((r.scale / 1.25 - 1.0).abs() < 0.005, "scale {}", r.scale);
+    }
+
+    /// Athenaeum issue #80: a flagged star is out of the pairs, not out of the picture. Its neighbour's fit is, bit for
+    /// bit, the one it has when nothing is flagged, also where the flagged star's own pixel is over the seed guard.
+    #[test]
+    fn a_flagged_star_stays_a_neighbour_in_the_fits() {
+        let mut stars = star_grid(83);
+        let bright: Vec<(f64, f64, f64)> = stars.iter().step_by(6).map(|&(x, y, _)| (x + 7.0, y + 2.0, 0.6)).collect();
+        stars.extend(&bright);
+        let reference = synthetic_star_field(WIDTH, HEIGHT, &stars, FWHM, NOISE, 84);
+        let list_of = |plane: &[f32]| measure_like_fits(plane, WIDTH, HEIGHT);
+        let prepared = PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
+        for over_the_guard in [false, true] {
+            let mut target = synthetic_star_field(WIDTH, HEIGHT, &scale_stars(&stars, 0.8), FWHM, NOISE, 85);
+            let list = list_of(&target);
+            let flagged = flag_near(list.clone(), &bright);
+            assert!(flagged.iter().filter(|f| f.flags.saturated()).count() >= 8);
+            let free = seeds_and_flags(&prepared, &list, &target);
+            if over_the_guard {
+                for f in flagged.iter().filter(|f| f.flags.saturated()) {
+                    target[f.y.round() as usize * WIDTH + f.x.round() as usize] = 0.97;
+                }
+            }
+            let held = seeds_and_flags(&prepared, &flagged, &target);
+            assert_eq!(free.0, held.0, "the same neighbours, over the guard: {over_the_guard}");
+            assert_eq!(held.1.iter().filter(|&&s| s).count(), flagged.iter().filter(|f| f.flags.saturated()).count());
+            if over_the_guard {
+                continue;
+            }
+            let (rn, tn) = (noise_of(&reference), noise_of(&target));
+            let inputs = measured_inputs(&reference, &target, &rn, &tn, LnStarSelection::default());
+            let run = |fits: &[StarFit]| {
+                relative_scale_from_seeds_with_diag(
+                    &prepared, fits, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
+                )
+                .expect("the field must match")
+                .1
+            };
+            let (all, without) = (run(&list), run(&flagged));
+            assert!(without.iter().all(|d| !near_one_of(d.ref_x, d.ref_y, &bright)));
+            let key = |d: &ScaleMatchDiag| (d.ref_x.to_bits(), d.ref_y.to_bits(), d.target_fwhm.to_bits());
+            for d in &without {
+                assert!(all.iter().any(|a| key(a) == key(d)), "a neighbour's fit moved at ({}, {})", d.ref_x, d.ref_y);
+            }
+        }
+    }
+
+    /// Athenaeum issue #80: where the flags leave fewer than the minimum over the signal-to-noise cut, the bright-quarter
+    /// rule takes the pairs that are left, never a flagged one; under the minimum altogether it is the too-few outcome.
+    #[test]
+    fn with_most_bright_stars_flagged_the_fallback_reads_the_unflagged_ones() {
+        let (reference, target, _) = clipped_pair();
+        let (rn, tn) = (noise_of(&reference), noise_of(&target));
+        let prepared = PreparedReferenceChannel::build(&reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None);
+        let list = measure_like_fits(&target, WIDTH, HEIGHT);
+        // the brighter half and the anchor flagged; no star of the fainter half passes the cut
+        let run = |keep: usize| {
+            let mut fits = list.clone();
+            let mut left = 0;
+            for f in fits.iter_mut() {
+                let faint = f.amplitude < 0.12 * ADU_SCALE as f64 * 0.8;
+                left += faint as usize;
+                if !faint || left > keep {
+                    f.flags |= StarFlags::SATURATED;
+                }
+            }
+            let sel = LnStarSelection { min_peak_snr: 1e6, ..LnStarSelection::default() };
+            let inputs = measured_inputs(&reference, &target, &rn, &tn, sel);
+            relative_scale_from_seeds_with_diag(
+                &prepared, &fits, &identity_map(), &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
+            )
         };
-        let (_, all) = run(LnStarSelection::OFF);
-        assert!(bright_in(&all) >= 5, "the bright stars are measured when nothing is selected: {}", bright_in(&all));
-        let (r, kept) = run(LnStarSelection::default());
-        assert_eq!(bright_in(&kept), 0, "relative saturation drops them");
-        assert!((r.scale - 1.25).abs() < 0.02, "scale {}", r.scale);
+        let (r, _) = run(usize::MAX).expect("two dozen unflagged stars are enough");
+        assert_eq!(r.selection, SelectionRule::BrightQuarter);
+        assert!((r.scale / 1.25 - 1.0).abs() < 0.01, "scale {}", r.scale);
+        assert!(matches!(run(MIN_MATCHES - 1), Err(LnError::TooFewMatches { .. })));
     }
 
     #[test]
     fn matches_counts_pairs_before_selection_and_selected_after() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         let prepared = PreparedReferenceChannel::build(
             &reference,
@@ -3513,7 +3642,7 @@ mod tests {
     /// unchanged beside it).
     #[test]
     fn the_annulus_crowding_is_present_only_under_the_common_aperture() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         let prepared = PreparedReferenceChannel::build(
             &reference,
@@ -3545,7 +3674,7 @@ mod tests {
     /// is the plain 2F ratio.
     #[test]
     fn a_growth_curve_without_a_qualifying_pair_keeps_c_one() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         // The brief's "absent row every 12 px" would cut the 2F circles too
         // (F ~ 4.2: 2F ~ 8.4 px, 5F ~ 21 px). Instead each star gets two
@@ -3611,7 +3740,7 @@ mod tests {
     /// matched-star count.
     #[test]
     fn too_few_whole_apertures_report_the_aperture_shortfall() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         // Only a 100 x 100 corner of the target is present: a handful of
         // whole circles, far under MIN_MATCHES.
@@ -3667,7 +3796,7 @@ mod tests {
     /// frames logs the count and keeps `c` as computed (no fallback to 1).
     #[test]
     fn a_growth_curve_over_a_few_pairs_reports_the_count_and_keeps_c() {
-        let (reference, target) = saturated_pair(41);
+        let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
         let stars = star_grid(41);
         // The P-10 cut on every star but three (rows 0, 3 and 5, column 0):

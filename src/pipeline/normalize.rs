@@ -14,7 +14,7 @@
 //!    scale, refitted with the one fit, and its grids are written as `<work>/ln/<stem>.athln`; a frame whose list or
 //!    pairs are too few is the too-few outcome (there is no detection on the warped frame).
 //!
-//! Products, under `<work>/ln/`: `reference.fits`, `reference-saturation.fits`, `<stem>.athln` for every frame that was
+//! Products, under `<work>/ln/`: `reference.fits`, `<stem>.athln` for every frame that was
 //! normalized, and `normalize.json` ([`NormalizeReport`]). A frame whose own normalization failed is excluded when
 //! local normalization drives the output and keeps the global normalization otherwise, as in Athenaeum's run; the
 //! report says which, and `stack` reads it.
@@ -60,8 +60,8 @@ use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::integrate::{GroupInput, StackFrame};
 use crate::stacking::ln::{
-    build_reference, build_reference_saturation, effective_scale_mode, normalize_frame, resolve_scale, write_reference,
-    write_reference_saturation, BackgroundModel, LnError, LnFrameGrids, LnReference, LnReferenceForDetection,
+    build_reference, clipped_stars, effective_scale_mode, normalize_frame, resolve_scale, write_reference,
+    BackgroundModel, LnError, LnFrameGrids, LnReference, LnReferenceForDetection,
     LnScaleSeeds, TileTable, CLEANING, LN_MIN_OVERLAP,
 };
 use crate::stacking::psf_signal::StarFit;
@@ -72,8 +72,6 @@ use crate::stacking::weights::{defers_weight_gate, pick_eligible, reference_cove
 pub const NORMALIZE_DIR: &str = "ln";
 /// The LN reference, under [`NORMALIZE_DIR`].
 pub const LN_REFERENCE_FILE: &str = "reference.fits";
-/// The reference-frames saturation map, under [`NORMALIZE_DIR`].
-pub const LN_REFERENCE_SATURATION_FILE: &str = "reference-saturation.fits";
 /// Planes of one channel resident while a worker normalizes a frame (Athenaeum's `LN_PLANES_RESIDENT`, measured there).
 const LN_PLANES_RESIDENT: u64 = 8;
 
@@ -412,11 +410,10 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         }
     }
 
-    let mut products = vec![final_dir.join(LN_REFERENCE_FILE), final_dir.join(LN_REFERENCE_SATURATION_FILE)];
+    let mut products = vec![final_dir.join(LN_REFERENCE_FILE)];
     products.extend(normalized.iter().map(|&k| athln_path(work, &member_file(k))));
     products.push(final_dir.join(NORMALIZE_FILE));
     report.reference = Some(final_dir.join(LN_REFERENCE_FILE));
-    report.reference_saturation = Some(final_dir.join(LN_REFERENCE_SATURATION_FILE));
     report.write(&part_dir.join(NORMALIZE_FILE)).inspect_err(|_| remove_part(&part_dir))?;
     let entry = Entry::new(Stage::Normalize, cfg, files.clone(), products);
     if let Err(e) = commit_stage(ctx.work_dir, &[(part_dir.clone(), final_dir)], entry) {
@@ -440,7 +437,7 @@ enum Built {
     Ran { report: NormalizeReport, normalized: Vec<usize> },
 }
 
-/// The LN reference, its saturation map and background models, and every member's sidecar, built into `part_dir`.
+/// The LN reference, its background models and every member's sidecar, built into `part_dir`.
 #[allow(clippy::too_many_arguments)]
 fn build(
     ctx: &Ctx<'_>,
@@ -482,7 +479,7 @@ fn build(
     let io = io_policy(ctx);
     let cards = common_cards(&config_hash(cfg))?;
 
-    // The reference: the best `n` members, integrated; then its saturation map, written beside it.
+    // The reference: the best `n` members, integrated.
     let integration_error = |what: &str, e: IntegrationError| match e {
         IntegrationError::Cancelled => anyhow!("cancelled"),
         other => anyhow!("{what}: {other}"),
@@ -490,17 +487,6 @@ fn build(
     let ln_reference: LnReference = build_reference(&input, reference_members, n, &ctx.pool, ctx.cancel, io, &|_, _| {})
         .map_err(|e| integration_error("LN reference build failed", e))?;
     write_reference(&ln_reference, &part_dir.join(LN_REFERENCE_FILE), &cards)?;
-    let mut maps = build_reference_saturation(&input, &ln_reference.frames_used, &ctx.pool, ctx.cancel)
-        .map_err(|e| integration_error("LN reference saturation map failed", e))?;
-    let saturation = ln_cfg.star_selection.saturation;
-    let masks = write_reference_saturation(
-        &mut maps,
-        ln_reference.width,
-        ln_reference.height,
-        &part_dir.join(LN_REFERENCE_SATURATION_FILE),
-        &cards,
-        saturation,
-    )?;
     ctx.check_cancelled()?;
 
     // The reference's background, once per plane. A plane the model refuses makes no frame's sidecar trustworthy.
@@ -525,10 +511,16 @@ fn build(
         }
     }
 
-    // The reference's stars, measured by the one path and fitted once.
+    // The reference's stars, measured by the one path and fitted once; those the sensor clipped in a frame the reference is
+    // made of, by that frame's own list, give no pair.
+    let clipped: Vec<(f64, f64)> = ln_reference
+        .frames_used
+        .iter()
+        .flat_map(|&k| clipped_stars(&load_fits(fits_root, &stack_frames[k].path)[0], &stack_frames[k].map))
+        .collect();
     let reference_for_detection = {
         let _span = tracing::debug_span!("ln_reference").entered();
-        LnReferenceForDetection::build(&ln_reference, &measure_opts, Some(&ctx.pool), Some(masks))
+        LnReferenceForDetection::build(&ln_reference, &measure_opts, Some(&ctx.pool), &clipped)
     };
     ctx.check_cancelled()?;
 
@@ -579,7 +571,6 @@ fn build(
         reference_members: Vec::new(),
         scale_px: Some(scale_px),
         reference: None,
-        reference_saturation: None,
         frames: Vec::with_capacity(stack_frames.len()),
     };
     let mut normalized: Vec<usize> = Vec::new();

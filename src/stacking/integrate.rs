@@ -193,9 +193,6 @@ pub struct LnStarSelection {
     pub min_peak_snr: f64,
     /// The most matched star pairs used, brightest first (a count of pairs, 20–5000).
     pub max_stars: u32,
-    /// The fraction of a plane's maximum above which a star pair is left out: a pixel within max(2, FWHM) pixels of
-    /// either centroid above it removes the pair (dimensionless, 0.5–1.0).
-    pub saturation: f64,
 }
 
 impl Default for LnStarSelection {
@@ -203,7 +200,6 @@ impl Default for LnStarSelection {
         LnStarSelection {
             min_peak_snr: 40.0,
             max_stars: 500,
-            saturation: 0.75,
         }
     }
 }
@@ -214,7 +210,6 @@ impl LnStarSelection {
     pub const OFF: LnStarSelection = LnStarSelection {
         min_peak_snr: f64::NEG_INFINITY,
         max_stars: u32::MAX,
-        saturation: f64::INFINITY,
     };
 }
 
@@ -1333,10 +1328,8 @@ fn log_no_positions(input: &GroupInput<'_>, plane: usize, frame_id: i64) {
 
 /// How [`integrate_planes`] reads one frame: its materialized registered
 /// artifact when there is one, else the on-the-fly warp of `path` through
-/// `map`. Shared with the LN reference's saturation map
-/// (`ln::reference::build_reference_saturation`, L-23), which must read
-/// exactly the pixels the reference integrated.
-pub(crate) fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
+/// `map`.
+fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
     MaterializedFrame {
         registered_path: frame.registered_path.clone(),
         frame_id: Some(frame.frame_id),

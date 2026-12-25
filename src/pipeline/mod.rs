@@ -130,7 +130,7 @@ pub use inputs::{
 };
 pub use master::{build_master, MasterKind, MasterReport};
 pub use register::{register, register_dir, registered_path, ReferenceChoice, RegisterReport, REGISTER_DIR, REGISTERED_DIR, SLM_REF};
-pub use normalize::{athln_path, ln_dir, normalize, LN_REFERENCE_FILE, LN_REFERENCE_SATURATION_FILE, NORMALIZE_DIR};
+pub use normalize::{athln_path, ln_dir, normalize, LN_REFERENCE_FILE, NORMALIZE_DIR};
 pub use drizzle::DrizzleReport;
 pub use run::{calibrated_dir, run, RunReport, CALIBRATED_DIR};
 pub use stack::{master_path, stack, stack_dir, StackReport, MASTER_STEM, MASTER_VERSION_CARDS, STACK_DIR};
