@@ -5,7 +5,7 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] — 2026-12-27
 
 **What you gain.** Frames with few stars register, such as a narrowband frame under a bright moon. Frames with soft or
 bloated stars are no longer measured on their hot pixels and taken for the sharpest ones. Weights compare the same stars
