@@ -16,20 +16,16 @@ pub use xisf_writer::{
     write_xisf_f32, write_xisf_f32_full, write_xisf_f32_to, write_xisf_f32_to_full, xisf_keyword_value,
 };
 
-/// The default `XISF:CreatorApplication` of a file this crate writes (ruling R-M4d-3). A caller that has its own
-/// application name passes it to a `_full` writer instead.
+/// The default `XISF:CreatorApplication` of a file this crate writes. A caller that has its own application name
+/// passes it to a `_full` writer instead.
 pub const STARLOOM_CREATOR: &str = concat!("starloom ", env!("CARGO_PKG_VERSION"));
 
-/// Whether a write must survive power loss before its rename makes it
-/// visible (perf tier 1 Task 6). `Durable` = `sync_all` before the rename —
-/// every master, every export. `Volatile` = flush only: the run's own
-/// calibrated intermediates, which the artifact row keys on a hash and a
-/// stat, so a file a crash loses or truncates is a cache miss — not a claim
-/// that it can never read back as a WRONG answer in principle: on a
-/// filesystem without ordered metadata a rename that landed before its data
-/// was flushed can, in theory, reappear at the recorded size with garbage
-/// inside it. APFS and ext4 (`data=ordered`) — the filesystems this app
-/// ships on — make that unreachable, which is what the "cache miss, not a
+/// Whether a write must survive power loss before its rename makes it visible. `Durable` = `sync_all` before the
+/// rename — every master, every export. `Volatile` = flush only: the run's own calibrated intermediates, which the
+/// artifact row keys on a hash and a stat, so a file a crash loses or truncates is a cache miss — not a claim that it
+/// can never read back as a WRONG answer in principle: on a filesystem without ordered metadata a rename that landed
+/// before its data was flushed can, in theory, reappear at the recorded size with garbage inside it. APFS and ext4
+/// (`data=ordered`) — the filesystems this app ships on — make that unreachable, which is what the "cache miss, not a
 /// wrong answer" claim actually rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
@@ -129,10 +125,9 @@ pub fn write_image_f32(
     )
 }
 
-/// [`write_image_f32`] with the durability as a parameter (perf tier 1 Task
-/// 6) — the stacking run's regenerable calibrated intermediates pass
-/// [`Durability::Volatile`]; every other caller (masters, exports, sends,
-/// Perseus) passes [`Durability::Durable`].
+/// [`write_image_f32`] with the durability as a parameter — the stacking run's regenerable calibrated intermediates
+/// pass [`Durability::Volatile`]; every other caller (masters, exports, sends, Perseus) passes
+/// [`Durability::Durable`].
 pub fn write_image_f32_with(
     path: &std::path::Path,
     width: usize,

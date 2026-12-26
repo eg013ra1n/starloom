@@ -1,10 +1,10 @@
 //! The config levels and the hashes recorded from them.
 //!
 //! A command's effective config is built in three levels, each over the one before: a built-in preset, a config file,
-//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the LN
-//! scale-mode rule and the scale snap) runs last, so a value runs and hashes as it would in
-//! Athenaeum. The hashes ([`stage_hash`], [`config_hash`]) are written into the manifest and the `SLM_CFG` card for
-//! the user to read; nothing compares them (P2-R24).
+//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the LN scale-mode
+//! rule and the scale snap) runs last, so a value runs and hashes as it would in Athenaeum. The hashes
+//! ([`stage_hash`], [`config_hash`]) are written into the manifest and the `SLM_CFG` card for the user to read;
+//! nothing compares them.
 
 use std::path::Path;
 
@@ -47,9 +47,9 @@ fn xxh3_hex(bytes: &[u8]) -> String {
 
 /// The hash of one stage's config subtree: xxh3-64 of `serde_json::to_string` of the subtree the moved builders
 /// ([`calibration_subtree`], [`measurement_subtree`], [`registration_subtree`], [`normalization_subtree`]) write, as
-/// 16 lowercase hex digits (P2-R9). Athenaeum pins the same value per preset, so a stage hash here changes exactly when
-/// Athenaeum's subtree does. (Athenaeum's stored stage hashes also fold upstream hashes and sources; the two are never
-/// compared, only their subtrees.) A manifest entry records it; nothing compares it.
+/// 16 lowercase hex digits. Athenaeum pins the same value per preset, so a stage hash here changes exactly when
+/// Athenaeum's subtree does. (Athenaeum's stored stage hashes also fold upstream hashes and sources; the two are
+/// never compared, only their subtrees.) A manifest entry records it; nothing compares it.
 ///
 /// [`Stage::Stack`] has no Athenaeum subtree of its own: its hash covers what the stack stage reads and no other stage
 /// does, the `integration`, `drizzle` and `selection` sections and the weight settings.

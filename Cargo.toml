@@ -1,22 +1,28 @@
 [package]
 name = "starloom"
 version = "0.3.0"
-description = "The astrophotography stacking kernel: geometry, resampling, FITS/XISF writing, calibration, registration, integration and drizzle"
+description = "Astrophotography stacking, as a library and a command: calibration, star measurement, registration, local normalization, rejection, integration and drizzle of FITS and XISF frames"
 edition = "2021"
+rust-version = "1.96"
 license = "Apache-2.0"
 repository = "https://github.com/eg013ra1n/starloom"
+documentation = "https://docs.rs/starloom"
 readme = "README.md"
 keywords = ["astrophotography", "stacking", "fits", "xisf", "astronomy"]
-categories = ["science", "multimedia::images"]
+categories = ["science", "multimedia::images", "command-line-utilities"]
 # The published crate holds the source, the tests and their fixtures, the README, the CHANGELOG, the LICENSE and the lock
 # (`cargo install --locked` reads it). The agent docs, the CI files, the git ignore list and the toolchain pin are the
 # repository's own.
 exclude = [".github/", "CLAUDE.md", "AGENTS.md", ".gitignore", "rust-toolchain.toml"]
 
-# Standalone manifest (SL-12): no [workspace] table and no `workspace = true` keys, so the crate
+# Standalone manifest: no [workspace] table and no `workspace = true` keys, so the crate
 # publishes on its own. Versions and features below are copied from Athenaeum's core manifest. Dependencies
-# resolve by version (SL-18): rustafits and solvemyastro from crates.io; Athenaeum's workspace
+# resolve by version: rustafits and solvemyastro from crates.io; Athenaeum's workspace
 # [patch]es both back to its submodules, so it builds one copy of each.
+
+# docs.rs builds every layer, so the pipeline is on the page too.
+[package.metadata.docs.rs]
+features = ["cli"]
 
 [dependencies]
 # `engine`: the image pipeline. `serde`: the `star_measure` / `stats` types a stacking config stores.
@@ -35,9 +41,9 @@ byteorder = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
-# The pass-1 artifact's wire encoding (the `stack` layer only).
+# The code does not use it any more; it goes with the next change of the dependencies.
 postcard = { version = "1", features = ["use-std"], optional = true }
-# `pipeline`: the plan file and `--config` file (TOML) and the input globs. Versions are Athenaeum's lock's (SL-12).
+# `pipeline`: the plan file and `--config` file (TOML) and the input globs. Versions are Athenaeum's lock's.
 toml = { version = "1", optional = true }
 glob = { version = "0.3", optional = true }
 # `cli`: the command line and its log layers (the `json` layer writes the per-command log file).
@@ -55,25 +61,25 @@ engine = ["dep:rustafits"]
 # Layer 3: registration, measurement, rejection, drizzle, weighting. Needs the quad matcher.
 stack = ["engine", "dep:solvemyastro", "dep:postcard"]
 # Layer 4: the working-folder pipeline the `starloom` command drives (inputs, config levels, versioned folder formats, stages).
-# It runs on the caller's rayon pool (SL-9) and writes no stdout or stderr (logs are `tracing`).
+# It runs on the caller's rayon pool and writes no stdout or stderr (logs are `tracing`).
 pipeline = ["stack", "dep:toml", "dep:glob"]
 # The `starloom` command: argument parsing, the stderr and file log layers. The one place that writes stdout and stderr.
 cli = ["pipeline", "dep:clap", "dep:tracing-subscriber"]
 # ts-rs derives (the TypeScript types the app generates).
 ts = ["dep:ts-rs"]
-# Test hooks and fixtures that tests in dependent crates read (SL-17); never in default. It forwards rustafits' hooks
+# Test hooks and fixtures that tests in dependent crates read; never in default. It forwards rustafits' hooks
 # (`star_measure::StarFit::test_at`) when the `engine` layer is on.
 test-support = ["rustafits?/test-support"]
 
 # The stage goldens hold for the build profile they were recorded under: Athenaeum's dev profile, opt-level 2 for
-# starloom and rustafits. At opt-level 0 one measured FWHM comes out one ulp apart (measured 2026-11-23, starloom phase 3: the measure
-# and pass-1 rows red, 7/7 at opt-level 2), so a standalone build uses the same level. Inside Athenaeum's workspace
+# starloom and rustafits. At opt-level 0 one measured FWHM comes out one ulp
+# apart, so a standalone build uses the same level. Inside Athenaeum's workspace
 # this section is ignored (cargo warns that a non-root package's profiles are ignored) and the root's profile applies.
 [profile.dev]
 opt-level = 2
 
-# The release profile Athenaeum's root manifest and the lab server use; the standalone binary is built the same way
-# (P2-R15). Inside Athenaeum's workspace this section is ignored like the dev one.
+# The release profile, the same as Athenaeum's; the standalone binary is built the same
+# way. Inside Athenaeum's workspace this section is ignored like the dev one.
 [profile.release]
 lto = "thin"
 codegen-units = 4
@@ -82,7 +88,7 @@ codegen-units = 4
 unexpected_cfgs = "deny"
 
 [dev-dependencies]
-# The integration tests read the SL-17 test hooks. A path dev-dependency on the crate itself is allowed (publishing
+# The integration tests read the `test-support` hooks. A path dev-dependency on the crate itself is allowed (publishing
 # strips it).
 starloom = { path = ".", default-features = false, features = ["test-support"] }
 rustafits = { version = "1.10.0", default-features = false, features = ["serde", "test-support"] }

@@ -1,5 +1,5 @@
 //! Drizzle inside `stack`: Athenaeum's drizzle block of the Output stage, for one group, without the catalog, the
-//! project grid and the crop (P2-R3).
+//! project grid and the crop.
 //!
 //! `stack` runs it after the integration, while the rejection bitmaps still exist (`<work>/.tmp/stack-rej/`, removed
 //! when `stack` returns), when `drizzle.enabled` is set. What it does, as Athenaeum's block does:
@@ -26,13 +26,13 @@
 //!
 //! Products: `<out>/master_drizzle<s>x.fits` (or `.xisf`, as the master), and with `drizzle.writeWeightMap`
 //! `<out>/master_drizzle<s>x_weight.fits` (the master's container too, as Athenaeum writes it). Their cards are the
-//! master's with the world-coordinate block scaled by the drizzle factor (`CRPIX`, `CD`, `CDELT` and the SIP terms, as
-//! Athenaeum's `scale_plate_solve` scales the solve) and `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV` (P2-R6) in place
-//! of `ATH_DRZ`, `ATH_DRZP` and `ATH_DRZK`; `A_DMAX` and `B_DMAX` (SIP distortion extents in source pixels, which Athenaeum
-//! neither scales nor writes) are not carried. A drizzle coverage map is not written: the pipeline has no coverage-map
-//! setting, and the master has none.
+//! master's with the world-coordinate block scaled by the drizzle factor (`CRPIX`, `CD`, `CDELT` and the SIP terms,
+//! as Athenaeum's `scale_plate_solve` scales the solve) and `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV` in place
+//! of `ATH_DRZ`, `ATH_DRZP` and `ATH_DRZK`; `A_DMAX` and `B_DMAX` (SIP distortion extents in source pixels, which
+//! Athenaeum neither scales nor writes) are not carried. A drizzle coverage map is not written: the pipeline has no
+//! coverage-map setting, and the master has none.
 //!
-//! Everything that decodes, deposits or writes runs on the context's pool (SL-9): `stack` calls this inside it.
+//! Everything that decodes, deposits or writes runs on the context's pool: `stack` calls this inside it.
 
 use std::path::{Path, PathBuf};
 

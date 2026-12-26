@@ -1,8 +1,6 @@
-//! `.rej` per-frame rejection-bitmap format (spec §6.2, M3 ruling R-M3-8):
-//! `RejBitmapSet` (writer, one file per frame in a run's group directory),
-//! `RejBitmap` (reader), and `RejPlaneSink` — the
-//! `integration::source::RejectionBitSink` implementation the engine's band
-//! loop writes to when drizzle wants the survivor mask.
+//! `.rej` per-frame rejection-bitmap format: `RejBitmapSet` (writer, one file per frame in a run's group directory),
+//! `RejBitmap` (reader), and `RejPlaneSink` — the `integration::source::RejectionBitSink` implementation the engine's
+//! band loop writes to when drizzle wants the survivor mask.
 //!
 //! These files are per-run TEMPORARIES, not `stacking_artifacts` rows: the
 //! run removes `rej/run-<id>` at its single exit path (success, failure or
@@ -50,8 +48,7 @@ pub const REJ_MAGIC: &[u8; 8] = b"ATHREJ01";
 /// cost is a few megabytes, and refusing the feature outright on a machine
 /// that merely cannot report its RAM would be the worse answer.
 const UNKNOWN_RAM_FORCED_BUDGET_BYTES: u64 = 2_000_000_000;
-/// Subdirectory of a group's `rej/run-<id>/<group>/` holding the large-scale
-/// SECOND pass's own bitmaps (M4c Task 3 fix round 1, ruling R-T3-1) — see
+/// Subdirectory of a group's `rej/run-<id>/<group>/` holding the large-scale SECOND pass's own bitmaps — see
 /// [`RejBitmapSet::second_pass_dir`].
 pub const SECOND_PASS_DIR: &str = "pass2";
 /// magic (8) + width + height + channels + words (4 × u32 = 16) = 24 bytes.
@@ -124,10 +121,8 @@ fn write_at(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One run's `.rej` bitmap files, one per frame, all in the same directory
-/// (the caller — `stacking::run`, Task 5 — picks `dir` via
-/// `stacking::paths::WorkingLayout::rej_dir`; this type only owns the
-/// filenames it created inside it).
+/// One run's `.rej` bitmap files, one per frame, all in the same directory (the caller — `stacking::run` — picks
+/// `dir` via `stacking::paths::WorkingLayout::rej_dir`; this type only owns the filenames it created inside it).
 #[derive(Debug)]
 pub struct RejBitmapSet {
     dir: PathBuf,
@@ -184,17 +179,11 @@ fn create_one_file(
 }
 
 impl RejBitmapSet {
-    /// Creates `dir` (and any missing parents) and one zero-filled
-    /// `<stem>.rej` per entry of `stems`, `set_len`'d to the exact final
-    /// size with the header already written — `record_band` only ever does
-    /// positional writes into an already-correctly-sized file. Refuses to
-    /// overwrite an existing file (never overwrite; the run id already
-    /// makes `dir` unique per run). Fix round 1, M4: a failure partway
-    /// through `stems` rolls back every file this call itself created —
-    /// harmless today (the run id makes `dir` unique per run, so a retry
-    /// never collides with a PRIOR run's files), but a retry against the
-    /// SAME call's own half-written output must not immediately trip the
-    /// "already exists" refusal on stem 0.
+    /// Creates `dir` (and any missing parents) and one zero-filled `<stem>.rej` per entry of `stems`, `set_len`'d to
+    /// the exact final size with the header already written — `record_band` only ever does positional writes into an
+    /// already-correctly-sized file. Refuses to overwrite an existing file (never overwrite; the run id already makes
+    /// `dir` unique per run). A failure partway through `stems` rolls back every file this call itself created, so
+    /// that a retry does not meet its own half-written output.
     pub fn create(
         dir: &Path,
         stems: &[String],
@@ -260,23 +249,18 @@ impl RejBitmapSet {
         &self.paths[frame]
     }
 
-    /// `<stem>.rejl`, the PROCESSED sibling of [`Self::path`] (M4c Task 3,
-    /// ruling R-M4c-4): same directory, same format, holding the
-    /// large-scale-filtered bits the second integration pass forces. Rides
-    /// exactly the same per-run removal as the `.rej` file it sits next to
-    /// (`stacking::run` removes the whole `rej/run-<id>` tree at the run's
-    /// single exit path unless the user asked to keep everything).
+    /// `<stem>.rejl`, the PROCESSED sibling of [`Self::path`]: same directory, same format, holding the
+    /// large-scale-filtered bits the second integration pass forces. Rides exactly the same per-run removal as the
+    /// `.rej` file it sits next to (`stacking::run` removes the whole `rej/run-<id>` tree at the run's single exit
+    /// path unless the user asked to keep everything).
     pub fn processed_path(&self, frame: usize) -> PathBuf {
         self.paths[frame].with_extension("rejl")
     }
 
-    /// `<this set's dir>/pass2` — where the large-scale SECOND pass writes
-    /// its own bitmaps (M4c Task 3 fix round 1, ruling R-T3-1). A separate,
-    /// freshly-`create`d set rather than a rewrite of this one:
-    /// [`RejPlaneSink::record_band`] skips a frame with no bits in a band
-    /// on the strength of `create`'s zero-fill, so writing pass 2 over
-    /// pass 1's files would leave pass 1's bits standing wherever pass 2
-    /// had none. Inside `rej/run-<id>/…`, so the run's exit cleanup and
+    /// `<this set's dir>/pass2` — where the large-scale SECOND pass writes its own bitmaps. A separate,
+    /// freshly-`create`d set rather than a rewrite of this one: [`RejPlaneSink::record_band`] skips a frame with no
+    /// bits in a band on the strength of `create`'s zero-fill, so writing pass 2 over pass 1's files would leave pass
+    /// 1's bits standing wherever pass 2 had none. Inside `rej/run-<id>/…`, so the run's exit cleanup and
     /// `work_usage`'s subtree walk take it with everything else.
     pub fn second_pass_dir(&self) -> PathBuf {
         self.dir.join(SECOND_PASS_DIR)
@@ -323,9 +307,8 @@ impl RejBitmapSet {
         self.paths.len()
     }
 
-    /// The reference-geometry width this set was created for (Task 3's
-    /// drizzle driver reads it back alongside `height`/`channels` when
-    /// opening a frame's bitmap via [`RejBitmap::read`]).
+    /// The reference-geometry width this set was created for (the drizzle reads it back alongside `height`/`channels`
+    /// when opening a frame's bitmap via [`RejBitmap::read`]).
     pub fn width(&self) -> usize {
         self.width
     }
@@ -352,12 +335,10 @@ impl RejBitmapSet {
 
     /// The first write failure any plane sink recorded for this set, or `None` when every write succeeded.
     ///
-    /// B3 (M3 final fix wave, I3): the FIRST write failure any
-    /// [`RejPlaneSink::record_band`] call for this set has latched, if any
-    /// — `Some` means every band this set was asked to write past the
-    /// first failure was silently skipped; the caller
-    /// (`stacking::run::process_group_output`) reads this after
-    /// integration to decide whether drizzle can trust this set's bitmaps.
+    /// The FIRST write failure any [`RejPlaneSink::record_band`] call for this set has latched, if any — `Some`
+    /// means every band this set was asked to write past the first failure was silently skipped; the caller
+    /// (`stacking::run::process_group_output`) reads this after integration to decide whether drizzle can trust this
+    /// set's bitmaps.
     pub fn failure(&self) -> Option<String> {
         self.failure
             .lock()
@@ -382,11 +363,9 @@ impl RejBitmapSet {
     }
 }
 
-/// One plane's [`RejectionBitSink`] over a [`RejBitmapSet`]: `record_band`
-/// opens each frame's file, writes the band's rows for that frame at the
-/// plane's own offset, and closes it — frames are written sequentially, so
-/// the set never holds more than one file handle open at a time (ruling
-/// R-M3-8: the 208-open-files problem never arises).
+/// One plane's [`RejectionBitSink`] over a [`RejBitmapSet`]: `record_band` opens each frame's file, writes the band's
+/// rows for that frame at the plane's own offset, and closes it — frames are written sequentially, so the set never
+/// holds more than one file handle open at a time (the 208-open-files problem never arises).
 pub struct RejPlaneSink<'a> {
     set: &'a RejBitmapSet,
     plane: usize,
@@ -570,10 +549,8 @@ impl RejBitmap {
         })
     }
 
-    /// True when the source pixel `(x, y)` of plane `plane` was rejected
-    /// (present but not a survivor). Out-of-range `plane`/`x`/`y` panics —
-    /// callers (Task 3's drizzle driver) always index within the geometry
-    /// this bitmap was read against.
+    /// True when the source pixel `(x, y)` of plane `plane` was rejected (present but not a survivor). Out-of-range
+    /// `plane`/`x`/`y` panics — callers always index within the geometry this bitmap was read against.
     #[inline]
     pub fn is_rejected(&self, plane: usize, x: usize, y: usize) -> bool {
         debug_assert!(plane < self.channels && x < self.width && y < self.height);
@@ -581,9 +558,8 @@ impl RejBitmap {
         (self.bits[word_idx] >> (x % 64)) & 1 != 0
     }
 
-    /// An all-zero bitmap of the given geometry (M4c Task 3): the starting
-    /// point [`process_large_scale`] fills, and what a frame with nothing
-    /// forced is written as.
+    /// An all-zero bitmap of the given geometry: the starting point [`process_large_scale`] fills, and what a frame
+    /// with nothing forced is written as.
     pub fn blank(width: usize, height: usize, channels: usize) -> RejBitmap {
         let words = words_per_row(width);
         let n_words = body_words(height, channels, words)
@@ -634,14 +610,11 @@ impl RejBitmap {
         &self.bits[start..start + self.height * self.words]
     }
 
-    /// Writes the whole bitmap to `path` in the SAME on-disk format
-    /// [`RejBitmapSet`] writes (identical magic and header) — M4c Task 3
-    /// writes the processed sibling `<stem>.rejl` this way, so
-    /// [`RejBitmap::read`] and [`RejForcedSource::load`] read either kind
-    /// with one reader. A tmp-file + rename, so a crash mid-write can never
-    /// leave a half-written sibling that reads as a valid (but wrong)
-    /// bitmap: `read`'s length check would refuse it, but the run would
-    /// then have to explain a file it wrote itself.
+    /// Writes the whole bitmap to `path` in the SAME on-disk format [`RejBitmapSet`] writes (identical magic and
+    /// header); the processed sibling `<stem>.rejl` is written this way, so [`RejBitmap::read`] and
+    /// [`RejForcedSource::load`] read either kind with one reader. A tmp-file + rename, so a crash mid-write can
+    /// never leave a half-written sibling that reads as a valid (but wrong) bitmap: `read`'s length check would
+    /// refuse it, but the run would then have to explain a file it wrote itself.
     pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -669,26 +642,17 @@ impl RejBitmap {
     }
 }
 
-/// The binary large-scale filter (M4c Task 3, spec §6.2, ruling R-M4c-4):
-/// keeps only the rejected structures big enough to be real — a satellite
-/// trail, an aircraft, a passing cloud edge — and erases the per-pixel
-/// speckle the rejection algorithms leave everywhere else, then grows what
-/// survived by `growth` pixels so the structure's own faint edges (which
-/// the per-pixel test never reached) are covered too.
+/// The binary large-scale filter: keeps only the rejected structures big enough to be real — a satellite trail, an
+/// aircraft, a passing cloud edge — and erases the per-pixel speckle the rejection algorithms leave everywhere else,
+/// then grows what survived by `growth` pixels so the structure's own faint edges (which the per-pixel test never
+/// reached) are covered too.
 ///
-/// **The rule.** OUR formulation of "a multiscale median transform keeping
-/// only the residual erases rejected blobs smaller than ~2^layers px": a
-/// cascade of binary median filters of windows 3, 5, 9, …, 2^`layers`+1,
-/// each keeping a pixel when MORE THAN HALF of its window is rejected. The
-/// cascade's combined support is `1 + 2 + … + 2^(layers-1)` pixels on each
-/// side, i.e. an effective window of `2^(layers+1) - 1` — the
-/// `2^(protectedLayers+1)+1` of the ruling, to within the one pixel the
-/// two arithmetics differ by. It is run as the cascade rather than as one
-/// median of that whole window on purpose: a single wide median's majority
-/// rule only keeps a structure at least half the window THICK (a 3-px trail
-/// under a 9-px window is 27 of 81 rejected pixels — a minority), so one
-/// wide median would erase exactly the thin trails this stage exists to
-/// keep, while the cascade keeps them (3 px survives windows 3 and 5).
+/// **The rule.** A cascade of binary median filters of windows 3, 5, 9, …, 2^`layers`+1, each keeping a pixel when
+/// MORE THAN HALF of its window is rejected. The cascade's combined support is `1 + 2 + … + 2^(layers-1)` pixels on
+/// each side, i.e. an effective window of `2^(layers+1) - 1`. It is run as the cascade rather than as one median of
+/// that whole window on purpose: a single wide median's majority rule only keeps a structure at least half the window
+/// THICK (a 3-px trail under a 9-px window is 27 of 81 rejected pixels — a minority), so one wide median would erase
+/// exactly the thin trails this stage exists to keep, while the cascade keeps them (3 px survives windows 3 and 5).
 ///
 /// **What survives, exactly.** A band survives `layers` when it is at least
 /// `2^layers / 2 + 1` pixels thick, the majority rule's own threshold: 3 px
@@ -814,10 +778,8 @@ fn median_pass(mask: &mut [u8], hsum: &mut [u8], w: usize, h: usize, radius: usi
     }
 }
 
-/// A group's processed (`.rejl`) bitmaps, read back as the engine's
-/// [`RejectionBitSource`] (M4c Task 3): one entry per INCLUDED frame, in
-/// the engine's own frame order — the same order [`RejBitmapSet`] was
-/// created with.
+/// A group's processed (`.rejl`) bitmaps, read back as the engine's [`RejectionBitSource`]: one entry per INCLUDED
+/// frame, in the engine's own frame order — the same order [`RejBitmapSet`] was created with.
 ///
 /// Only the planes that actually carry bits are kept in RAM: a frame with
 /// nothing forced (the overwhelming majority — a night with one satellite

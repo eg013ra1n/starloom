@@ -1,7 +1,7 @@
-//! Per-frame, per-channel measurement of calibrated frames (spec §4.1; the one yardstick, §5.2): ONE star list per
-//! frame (the one path's [`crate::star_measure::measure_plane`], or on a Bayer mosaic its green sites), the PSF fits, the
-//! Horvitz-Thompson sums the weights read, the large-scale background residual, MRS noise, the normalization statistics
-//! and the classic SNR weight — everything the weighting, selection and normalization stages consume. Reads through
+//! Per-frame, per-channel measurement of calibrated frames: ONE star list per frame (the one path's
+//! [`crate::star_measure::measure_plane`], or on a Bayer mosaic its green sites), the PSF fits, the Horvitz-Thompson
+//! sums the weights read, the large-scale background residual, MRS noise, the normalization statistics and the
+//! classic SNR weight — everything the weighting, selection and normalization stages consume. Reads through
 //! `PlaneReader`, one plane at a time.
 //!
 //! A mono frame is measured as one White plane; an OSC frame on its calibrated mosaic ([`MosaicInput`]); a three-plane
@@ -38,26 +38,25 @@ use crate::star_measure as sm;
 // untouched.
 pub use crate::star_measure::domain::{NoiseSource, ADU_SCALE};
 
-/// The dials of one plane's star measurement. The star profile, the seed detectors and the populations of the released
-/// path are gone with it (the one yardstick, Task 11a): a frame is measured by the one path at the star limit
-/// [`Self::max_stars`].
+/// The dials of one plane's star measurement. The star profile, the seed detectors and the populations of the
+/// released pathare gone with it: a frame is measured by the one path at the star limit [`Self::max_stars`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeasureOptions {
-    /// The star limit N, counted in VOTERS (spec §4.6; the stacking limit, range 10 to 1 000 000). A run passes the config's value
-    /// (stacking default 9000); there is no `Default`.
+    /// The star limit N, counted in VOTERS (the stacking limit, range 10 to 1 000 000). A run passes the config's
+    /// value (stacking default 9000); there is no `Default`.
     pub max_stars: usize,
-    /// The floor on the star limit's block: what registration keeps (`registration.maxStars` and its fit-SNR
-    /// cut; Athenaeum #37). Registration reads the block of a list the limit cut, so a limit under twice its
-    /// budget would hand it fewer stars than it asks for: whatever the budget is against ⌈N / 2⌉, rule D's block is
-    /// visited until it holds ⌈N / 2⌉ voters and that many fits registration keeps ([`sm::BlockFloor`], read at the
-    /// precision a stored list holds), and the rest keeps its own `N − ⌈N / 2⌉` voters over what is left. A frame whose
-    /// first ⌈N / 2⌉ voters already hold the budget in kept fits has the limit alone's list, bit for bit; a frame where
-    /// many voters fail registration's cut gets a longer block, so its figures are not the limit alone's. The default
-    /// (what a payload written before this field reads as) asks nothing. A frame can thus carry more measured stars than
+    /// The floor on the star limit's block: what registration keeps (`registration.maxStars` and its fit-SNR cut).
+    /// Registration reads the block of a list the limit cut, so a limit under twice its budget would hand it fewer
+    /// stars than it asks for: whatever the budget is against ⌈N / 2⌉, rule D's block is visited until it holds ⌈N /
+    /// 2⌉ voters and that many fits registration keeps ([`sm::BlockFloor`], read at the precision a stored list
+    /// holds), and the rest keeps its own `N − ⌈N / 2⌉` voters over what is left. A frame whose first ⌈N / 2⌉ voters
+    /// already hold the budget in kept fits has the limit alone's list, bit for bit; a frame where many voters fail
+    /// registration's cut gets a longer block, so its figures are not the limit alone's. The default (what a payload
+    /// written before this field reads as) asks nothing. A frame can thus carry more measured stars than
     /// [`Self::max_stars`]. [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)
-    /// builds it and [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options) sets
-    /// it; a test or a probe states its own.
+    /// builds it and [`AlgorithmConfig::measure_options`](crate::stacking::config::AlgorithmConfig::measure_options)
+    /// sets it; a test or a probe states its own.
     #[serde(default)]
     pub block_floor: sm::BlockFloor,
     /// The scale (dispersion) estimator behind the plane's normalization location and scale (`location`, `scale`).
@@ -83,44 +82,37 @@ impl MeasureOptions {
 
 /// Default for [`MeasureOptions::detection_threshold`] and
 /// [`crate::stacking::config::MeasurementConfig::detection_threshold`]: the star-measurement module's own
-/// ([`sm::DEFAULT_THRESHOLD`], 6), the one yardstick's.
+/// ([`sm::DEFAULT_THRESHOLD`], 6).
 pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 
 /// The version of starloom's own measure numerics: the adapter's mapping of the module's one list onto a
 /// [`PlaneMeasurement`]. rustafits' `MEASURE_VERSION` stays the version of the star fit.
 ///
-/// A change to the numbers this stage produces that is not a star-fit change bumps this constant, so the caches see it
-/// without a rustafits bump. Athenaeum's core folds it into the measurement, registration and normalization hashes
+/// A change to the numbers this stage produces that is not a star-fit change bumps this constant, so the caches see
+/// it without a rustafits bump. Athenaeum's core folds it into the measurement, registration and normalization hashes
 /// only when it is not 1 (so no hash changes at 1). The golden test `stage_goldens` keys the measure, register,
 /// normalization and integrate rows on it. 2 = the one star list per frame (Horvitz-Thompson sums, `Option` figures).
-/// 3 = the flux sums (`tflux`, `tmean_flux` and their RCR) take no fit flagged `SATURATED` (Athenaeum #35).
-/// 4 = a binding star limit's list changes under the block's floor (Athenaeum #37): the block runs on until it holds
-/// registration's budget of fits it keeps (at every positive budget, at any limit), so the rest is drawn over what is
-/// left, and the clipped stars fitted apart carry `BLOCK`; a frame whose first ⌈N / 2⌉ voters already hold the budget in
-/// kept fits, and a list that is whole, are the same bits.
-/// 5 = the channel carries the frame's gross facts (Athenaeum #29): the judged seeds, the streak share and cover
-/// (rustafits' `star_measure::streak`) and the ring census, which stacking's Measure now asks for; no figure moves, the
-/// payload does.
-/// 6 = the channel carries the frame's elongation in pixels (Athenaeum #29 part 2; rustafits'
-/// `FrameAggregates::elongation_px`, the median long axis less short axis over the shape voters): the payload gains one
-/// field, no figure moves.
-/// 7 = the noise a fit reads on a calibrated plane follows the position (Athenaeum issue #42; rustafits'
+/// 3 = the flux sums (`tflux`, `tmean_flux` and their RCR) take no fit flagged `SATURATED`. 4 = a binding star
+/// limit's list changes under the block's floor: the block runs on until it holds registration's budget of fits it
+/// keeps (at every positive budget, at any limit), so the rest is drawn over what is left, and the clipped stars
+/// fitted apart carry `BLOCK`; a frame whose first ⌈N / 2⌉ voters already hold the budget in kept fits, and a list
+/// that is whole, are the same bits. 5 = the channel carries the frame's gross facts: the judged seeds, the streak
+/// share and cover (rustafits' `star_measure::streak`) and the ring census, which stacking's Measure now asks for; no
+/// figure moves, the payload does. 6 = the channel carries the frame's elongation in pixels (rustafits'
+/// `FrameAggregates::elongation_px`, the median long axis less short axis over the shape voters): the payload gains
+/// one field, no figure moves. 7 = the noise a fit reads on a calibrated plane follows the position (rustafits'
 /// `MEASURE_VERSION` 12, `domain::noise_by_position`): a star's window, pre-screen, fit and vote SNR read the plane's
-/// noise times the local noise shape, so the fits of a calibrated plane move (a raw plane's do not). The stages that read
-/// them move with it.
-/// 8 = never released (used by work that was dropped).
-/// 9 = a calibrated file that states its camera's ceiling (`CEILING_CARD`) is judged for clipped stars against it
-/// (Athenaeum issue #47; rustafits' `MEASURE_VERSION` 14).
-/// 10 = every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (Athenaeum issues #82
-/// and #83; `.athf` 5): the lists move, no figure of a channel does.
-/// 11 = the block's floor asks nothing of a star's shape (Athenaeum issue #86): on a frame where many of the first
-/// ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list of such a frame
-/// moves; every other list is the same bits.
+/// noise times the local noise shape, so the fits of a calibrated plane move (a raw plane's do not). The stages that
+/// read them move with it. 8 = never released (used by work that was dropped). 9 = a calibrated file that states its
+/// camera's ceiling (`CEILING_CARD`) is judged for clipped stars against it (rustafits' `MEASURE_VERSION` 14). 10 =
+/// every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (`.athf` 5): the lists
+/// move, no figure of a channel does. 11 = the block's floor asks nothing of a star's shape: on a frame where many of
+/// the first ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list
+/// of such a frame moves; every other list is the same bits.
 pub const MEASURE_STAGE_VERSION: u32 = 11;
 
-/// Wall time of one plane's read (perf tier 1 Task 0).
-/// Skipped by serde: the cached `metrics` artifact payload must not change
-/// shape, and a timing is not a measurement.
+/// Wall time of one plane's read. Skipped by serde: the cached `metrics` artifact payload must not change shape, and
+/// a timing is not a measurement.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MeasureTimings {
     /// Milliseconds spent reading the plane.
@@ -147,21 +139,20 @@ pub struct ChannelMeasurement {
     /// refusals and are not here; they are a log value of the measurement (`"frame star list measured"`), not a field.
     /// `0` in a payload written before that task.
     pub stars_refused: usize,
-    /// `stars_refused` by `star_measure::RefusalReason`, keyed by its camelCase name (`{"quality": 12, "duplicate": 3}`);
-    /// empty in a payload written before Plan A Task 4. The unfitted seeds are not in it.
+    /// `stars_refused` by `star_measure::RefusalReason`, keyed by its camelCase name (`{"quality": 12, "duplicate":
+    /// 3}`); empty in a payload written by an old version. The unfitted seeds are not in it.
     pub refused_by_reason: BTreeMap<String, usize>,
     /// Of `stars_fitted`, the fits not flagged saturated (F-3), by the same weights.
     pub stars_unsaturated: f64,
     /// The median β of the frame's shape voters (the one path's figure); `None` when the frame is not measured, and may
     /// be `None` on a measured frame (too few shape voters).
     pub beta: Option<f64>,
-    /// The plane's aperture correction `c` (F-5, Plan A Task 10; kept here by Plan B B0, PB-1 / R-B2): the median
-    /// growth-curve ratio over its isolated unsaturated stars, copied from the star-measurement module's report at the
-    /// one place the channel is built (an OSC mosaic's is its reported, never applied, green-site value). It scales the
-    /// stars' signals one to one and so enters the weights as `c^2`. `None` at floor (i) (fewer than 5 ratios: `c = 1`
-    /// was applied and one `warn!` fired), under 10 voters (no ring read), and in a payload written before B0; then never
-    /// serialized, so those payloads stay byte-identical. A plane with no fit at all (`stars_fitted == 0`) is `None` too
-    /// but is NOT floor (i) (R-PB0-4). Not in any stage hash.
+    /// The plane's aperture correction `c`: the median growth-curve ratio over its isolated unsaturated stars, copied
+    /// from the star-measurement module's report at the one place the channel is built (an OSC mosaic's is its
+    /// reported, never applied, green-site value). It scales the stars' signals one to one and so enters the weights
+    /// as `c^2`. `None` at floor (i) (fewer than 5 ratios: `c = 1` was applied and one `warn!` fired), under 10
+    /// voters (no ring read), and in an old payload; then never serialized. A plane with no fit at all (`stars_fitted
+    /// == 0`) is `None` too but is NOT floor (i). Not in any stage hash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture_correction: Option<f64>,
     /// `aperture_correction` is the frame's REPORTED value and was never applied: an OSC mosaic's green-site `c` (the
@@ -170,8 +161,8 @@ pub struct ChannelMeasurement {
     /// everywhere else, so a payload written before this field decodes with its signals carrying `c`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub aperture_correction_reported_only: bool,
-    /// The standard error of [`Self::aperture_correction`] as the median of its ratios
-    /// (`1.2533 * 1.4826 * MAD / sqrt(n)`, Plan A Task 13b). `Some` exactly when `aperture_correction` is.
+    /// The standard error of [`Self::aperture_correction`] as the median of its ratios (`1.2533 * 1.4826 * MAD /
+    /// sqrt(n)`). `Some` exactly when `aperture_correction` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture_se: Option<f64>,
     /// The qualifying stars [`Self::aperture_correction`] is the median over (at most 64, at least 5). `Some` exactly
@@ -181,23 +172,22 @@ pub struct ChannelMeasurement {
     /// The aperture correction `c` this plane borrowed from the group's other planes of the same channel because it had
     /// none of its own (dimensionless).
     ///
-    /// Plan B B4 (R-PB4-5): the group channel's median kept `c` a plane at floor (i) took as its stand-in, set by the
-    /// group fold ([`ChannelMeasurement::take_group_c`]) after the plane was measured and persisted: `tflux`,
-    /// `tmean_flux` carry it once, `psf_signal_weight`, `psf_snr` twice. `aperture_correction` itself stays `None`
-    /// (the module's measurement as kept). In memory only: never in the `metrics` artifact (the fold re-derives it every
-    /// run), so `None` and never serialized wherever the fold did not substitute.
+    /// The group channel's median kept `c` a plane at floor (i) took as its stand-in, set by the group fold
+    /// ([`ChannelMeasurement::take_group_c`]) after the plane was measured and persisted: `tflux`, `tmean_flux` carry
+    /// it once, `psf_signal_weight`, `psf_snr` twice. `aperture_correction` itself stays `None` (the module's
+    /// measurement as kept). In memory only: never in the `metrics` artifact (the fold re-derives it every run), so
+    /// `None` and never serialized wherever the fold did not substitute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture_correction_group: Option<f64>,
     /// The frame's light against its group's anchor, in normalized units.
     ///
-    /// One per frame (spec 5.4; Athenaeum issue #82): the median ratio of this frame's disc sums to the anchor's over
-    /// the stars the two share, times the anchor's summed `signal` (with the group's `c` stand-in;
-    /// [`crate::stacking::common_set::CommonFlux`]). The same value on every plane of the frame. `psf_signal_weight` /
-    /// `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5, so these three fields tell where
-    /// the weight came from. `Some` only on a frame that was reweighed; `None` (and never serialized) at Measure time, in
-    /// the `metrics` artifact, on a frame with no light or in a group that fell back (PD-6), and for the weight modes
-    /// outside the PSF family. In memory and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload
-    /// stays byte-identical.
+    /// One per frame: the median ratio of this frame's disc sums to the anchor's over the stars the two share, times
+    /// the anchor's summed `signal` (with the group's `c` stand-in; [`crate::stacking::common_set::CommonFlux`]). The
+    /// same value on every plane of the frame. `psf_signal_weight` / `psf_snr` are recomputed from it (and
+    /// `common_tmean_flux`) at the end of stage 5, so these three fields tell where the weight came from. `Some` only
+    /// on a frame that was reweighed; `None` (and never serialized) at Measure time, in the `metrics` artifact, on a
+    /// frame with no light or in a group that fell back, and for the weight modes outside the PSF family. In memory
+    /// and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload stays byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_tflux: Option<f64>,
     /// The mean-flux twin of [`Self::common_tflux`]: it over the median FWTM area of the frame's own voters; `Some`
@@ -214,10 +204,10 @@ pub struct ChannelMeasurement {
     /// The frame's star eccentricity (0 is round, towards 1 is elongated): the median debiased eccentricity of the shape
     /// voters. `None` = not measured.
     pub eccentricity: Option<f64>,
-    /// The frame's star elongation, in image pixels (the smear): the median over the shape voters of each star's long-axis
-    /// FWHM less its short-axis FWHM before the pixel's box (rustafits' `FrameAggregates::elongation_px`). The frame's one
-    /// list's figure, equal on every channel; `None` exactly where [`Self::eccentricity`] is, and in a payload written
-    /// before it (Athenaeum #29, `MEASURE_STAGE_VERSION` 6).
+    /// The frame's star elongation, in image pixels (the smear): the median over the shape voters of each star's
+    /// long-axis FWHM less its short-axis FWHM before the pixel's box (rustafits' `FrameAggregates::elongation_px`).
+    /// The frame's one list's figure, equal on every channel; `None` exactly where [`Self::eccentricity`] is, and in
+    /// a payload written before it (`MEASURE_STAGE_VERSION` 6).
     pub elongation_px: Option<f64>,
     /// TFlux: the total flux of the frame's accepted stars not flagged saturated (model flux times the aperture correction `c`) as a
     /// Horvitz-Thompson sum (Σ w · signal), in normalized units; one input of the PSF Signal Weight.
@@ -226,7 +216,7 @@ pub struct ChannelMeasurement {
     /// (the winsorization over the kept fits not flagged saturated) times its weight, in normalized units; one input of the PSF Signal
     /// Weight.
     pub tmean_flux: f64,
-    /// Mean fluxes RCR flagged in the PSF-signal totals (spec §1.1), over the kept fits.
+    /// Mean fluxes RCR flagged in the PSF-signal totals, over the kept fits.
     pub mean_flux_rejected: usize,
     /// The frame's list is whole: the star limit visited every candidate, so every weight is 1 and the sums are the
     /// plain ones.
@@ -274,8 +264,8 @@ pub struct ChannelMeasurement {
     /// PSF SNR of the frame (see [`psf_signal::psf_snr`]), once per frame as the weight; dimensionless, 0 when it cannot
     /// be computed.
     pub psf_snr: f64,
-    /// The frame's judged seeds (Athenaeum #29; rustafits' `PlaneMeasurement::judged`): every seed of its list whose fit
-    /// window was tried, accepted or refused. Equal on every channel (the one list). 0 in a payload written before it.
+    /// The frame's judged seeds (rustafits' `PlaneMeasurement::judged`): every seed of its list whose fit window was
+    /// tried, accepted or refused. Equal on every channel (the one list). 0 in a payload written before it.
     pub judged: usize,
     /// The frame's streak share (rustafits' `PlaneMeasurement::streak_share`): the judged seeds the fit refused as a
     /// streak (`Line`, `Runaway`, `CentreAtRim`, `CentreMoved`), weighted by the star limit's design weights; `None` when
@@ -293,8 +283,8 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
-    /// Wall time of this plane's read (perf tier 1 Task 0).
-    /// Not part of the cached `metrics` artifact payload — a timing, not a measurement.
+    /// Wall time of this plane's read. Not part of the cached `metrics` artifact payload — a timing, not a
+    /// measurement.
     #[serde(skip)]
     pub timings: MeasureTimings,
 }
@@ -306,9 +296,9 @@ impl Serialize for ChannelMeasurement {
 }
 
 impl<'de> Deserialize<'de> for ChannelMeasurement {
-    /// Decodes a payload of any age. A payload written before the one yardstick wrote `0.0` for the FWHM and
-    /// eccentricity of a frame it did not measure; a measured FWHM is never 0, so a `0.0` FWHM is "not measured" and
-    /// takes the eccentricity with it (a measured round star keeps its `0.0` eccentricity).
+    /// Decodes a payload of any age. A payload of 0.3.0 wrote `0.0` for the FWHM and eccentricity of a frame it did
+    /// not measure; a measured FWHM is never 0, so a `0.0` FWHM is "not measured" and takes the eccentricity with it
+    /// (a measured round star keeps its `0.0` eccentricity).
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut c = ChannelMeasurement::deserialize(deserializer)?;
         if c.fwhm_px.is_some_and(|f| f <= 0.0) {
@@ -331,22 +321,22 @@ impl ChannelMeasurement {
 }
 
 impl ChannelMeasurement {
-    /// A plane at floor (i) (R-PB0-4, Task 11x A2): a MEASURED plane (its figures exist: 10 or more voters) whose signals
-    /// carry the applied `c` and whose own `c` is missing, so the module's "fewer than 5" warn fired on it and `c = 1`
-    /// was applied. A frame under ten voters is not measured and never floor; an OSC channel's `c` is reported, never
-    /// applied ([`Self::aperture_correction_reported_only`]), so it is never floor either.
+    /// A plane at floor (i): a MEASURED plane (its figures exist: 10 or more voters) whose signals carry the applied
+    /// `c` and whose own `c` is missing, so the module's "fewer than 5" warn fired on it and `c = 1` was applied. A
+    /// frame under ten voters is not measured and never floor; an OSC channel's `c` is reported, never applied
+    /// ([`Self::aperture_correction_reported_only`]), so it is never floor either.
     pub fn at_floor(&self) -> bool {
         self.fwhm_px.is_some() && !self.aperture_correction_reported_only && self.aperture_correction.is_none()
     }
 
     /// Whether the group fold gives this plane the group channel's `c` ([`Self::take_group_c`]): a plane at floor (i)
-    /// ([`Self::at_floor`]), or a plane whose frame did not measure (under [`sm::MIN_VOTERS`] voters: no ring was read, so
-    /// no `c`) but kept fits (`stars_fitted > 0`) whose `c` was never applied elsewhere (not
+    /// ([`Self::at_floor`]), or a plane whose frame did not measure (under [`sm::MIN_VOTERS`] voters: no ring was
+    /// read, so no `c`) but kept fits (`stars_fitted > 0`) whose `c` was never applied elsewhere (not
     /// [`Self::aperture_correction_reported_only`], no own `c`). Such a frame stays in the stack under the PSF-family
-    /// weights (Athenaeum issue #38); its fits' `signal` is the model flux alone, exactly a floor plane's, so the group's
-    /// `c` is the same stand-in (R-PB4-5). A plane with no fit at all weighs 0 and takes nothing. Only the substitution
-    /// reads this: [`Self::at_floor`], [`channel_c_inputs`] and [`channel_c_summary`] are unchanged, so a not-measured
-    /// plane donates no `c` and is not counted at floor.
+    /// weights; its fits' `signal` is the model flux alone, exactly a floor plane's, so the group's `c` is the same
+    /// stand-in. A plane with no fit at all weighs 0 and takes nothing. Only the substitution reads this:
+    /// [`Self::at_floor`], [`channel_c_inputs`] and [`channel_c_summary`] are unchanged, so a not-measured plane
+    /// donates no `c` and is not counted at floor.
     pub fn takes_group_c(&self) -> bool {
         self.at_floor()
             || (self.fwhm_px.is_none()
@@ -357,10 +347,9 @@ impl ChannelMeasurement {
 
     /// Substitutes the channel's group-median aperture correction `c` for this plane's missing one.
     ///
-    /// Plan B B4 (R-PB4-5): take the group channel's median kept `c` `m` as this plane's stand-in. `tflux` and
-    /// `tmean_flux` scale by `m`, `psf_signal_weight` (TFlux x TMeanFlux) and `psf_snr` (TFlux squared) by `m * m` -
-    /// exactly the effect of `c`, no refit. `aperture_correction` stays `None`; `m` is recorded in
-    /// `aperture_correction_group`.
+    /// Take the group channel's median kept `c` `m` as this plane's stand-in. `tflux` and `tmean_flux` scale by `m`,
+    /// `psf_signal_weight` (TFlux x TMeanFlux) and `psf_snr` (TFlux squared) by `m * m` - exactly the effect of `c`,
+    /// no refit. `aperture_correction` stays `None`; `m` is recorded in `aperture_correction_group`.
     pub fn take_group_c(&mut self, m: f64) {
         self.tflux *= m;
         self.tmean_flux *= m;
@@ -373,10 +362,10 @@ impl ChannelMeasurement {
 /// Gives every plane of one colour channel that has no measured aperture correction the median `c` of the planes that
 /// do.
 ///
-/// Plan B B4 (R-PB4-5), one channel of a group: when at least two planes carry a measured `c`, every plane at floor (i)
-/// takes the median of those `c`s ([`ChannelMeasurement::take_group_c`]), and so does every plane of a frame under ten
-/// voters that kept fits ([`ChannelMeasurement::takes_group_c`], Athenaeum issue #38). Returns `Some((m, planes substituted))`, or
-/// `None` when nothing was substituted (under two peers, or no plane at floor). Pure: the caller logs.
+/// One channel of a group: when at least two planes carry a measured `c`, every plane at floor (i) takes the median
+/// of those `c`s ([`ChannelMeasurement::take_group_c`]), and so does every plane of a frame under ten voters that
+/// kept fits ([`ChannelMeasurement::takes_group_c`]). Returns `Some((m, planes substituted))`, or `None` when nothing
+/// was substituted (under two peers, or no plane at floor). Pure: the caller logs.
 pub fn substitute_group_c(planes: &mut [&mut ChannelMeasurement]) -> Option<(f64, usize)> {
     let kept = channel_c_inputs(planes.iter().map(|p| &**p));
     let summary = channel_c_summary(&kept);
@@ -392,8 +381,9 @@ pub fn substitute_group_c(planes: &mut [&mut ChannelMeasurement]) -> Option<(f64
     (n > 0).then_some((m, n))
 }
 
-/// One channel's aperture corrections over a group's measured members (Plan B B0, PB-1): what the per-(group, channel)
-/// `"measure: aperture correction resolved per channel"` info reports. A pure summary, so it is testable without a run.
+/// One channel's aperture corrections over a group's measured members (PB-1): what the per-(group, channel)
+/// `"measure: aperture correction resolved per channel"` info reports. A pure summary, so it is testable without a
+/// run.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ChannelCSummary {
     /// The planes of this channel that carry a measured `c`.
@@ -409,11 +399,11 @@ pub struct ChannelCSummary {
     pub max: Option<f64>,
 }
 
-/// The inputs of [`channel_c_summary`] for one channel: its plane in each measured member, `Some((c, se, stars))` for a
-/// plane that carries a measured `c`, `None` for a plane at floor (i). A plane with no `c` that is not at floor
+/// The inputs of [`channel_c_summary`] for one channel: its plane in each measured member, `Some((c, se, stars))` for
+/// a plane that carries a measured `c`, `None` for a plane at floor (i). A plane with no `c` that is not at floor
 /// ([`ChannelMeasurement::at_floor`]: a frame under ten voters, whose ring was never read; a defocused, trailed or
-/// starless plane; an OSC channel whose `c` was never applied) is left out (R-PB0-4): `count` is the planes where the
-/// "fewer than 5" `warn!` fired, as PB-1 and the logging dictionary say.
+/// starless plane; an OSC channel whose `c` was never applied) is left out: `count` is the planes where the "fewer
+/// than 5" `warn!` fired, as PB-1 and the logging dictionary say.
 pub fn channel_c_inputs<'a>(
     planes: impl IntoIterator<Item = &'a ChannelMeasurement>,
 ) -> Vec<Option<(f64, f64, usize)>> {
@@ -508,11 +498,9 @@ impl FrameMeasurement {
     pub fn is_measured(&self) -> bool {
         !self.channels.is_empty() && self.channels.iter().all(|c| c.fwhm_px.is_some())
     }
-    /// Mean over planes of `ChannelMeasurement::median` — the frame's sky
-    /// background level, native `[0, 1]` units. This is the `sky[i]`
-    /// `crate::stacking::weights::sky_penalized_order` penalizes the
-    /// normalization anchor / LN-reference-member ranking on (spec §4.4,
-    /// ruling R-M3-17 v2).
+    /// Mean over planes of `ChannelMeasurement::median` — the frame's sky background level, native `[0, 1]` units.
+    /// This is the `sky[i]` `crate::stacking::weights::sky_penalized_order` penalizes the normalization anchor /
+    /// LN-reference-member ranking on.
     pub fn mean_median(&self) -> f64 {
         self.mean_of(|c| c.median)
     }
@@ -535,8 +523,8 @@ impl FrameMeasurement {
     }
 }
 
-/// One plane's [`ChannelMeasurement`] plus the [`StarFit`]s the frame's list kept (spec §2.2.1). A multi-plane frame's
-/// planes carry the SAME list (the frame's one list, on every channel).
+/// One plane's [`ChannelMeasurement`] plus the [`StarFit`]s the frame's list kept. A multi-plane frame's planes carry
+/// the SAME list (the frame's one list, on every channel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaneMeasurement {
     /// The plane's measurement.
@@ -677,9 +665,9 @@ fn list_plane(n_planes: usize) -> usize {
 /// list's and equal on every channel; the noise-family fields are each plane's own (the list plane's are the module's;
 /// the mosaic's list is read on its green phase, and the planes read their own).
 ///
-/// `pixel_noise` is the caller's statement for every plane of the image (ruling C-10): `White` for a calibrated sensor
-/// frame (the Measure stage's mono plane), `Mixed` for a master (integrated, drizzled) or any debayered / resampled
-/// image. `gain_e_per_unit` is the frame's e- per calibrated unit (spec §11), `None` = the module's own reading.
+/// `pixel_noise` is the caller's statement for every plane of the image: `White` for a calibrated sensor frame (the
+/// Measure stage's mono plane), `Mixed` for a master (integrated, drizzled) or any debayered / resampled image.
+/// `gain_e_per_unit` is the frame's e- per calibrated unit, `None` = the module's own reading.
 ///
 /// `plane(p)` hands plane `p`, in its native units. A plane other than the list's is read once, the list's once for the
 /// list and again for its own noise only when the list was a mosaic's.
@@ -701,9 +689,10 @@ pub fn measure_planes_diagnosed<'a, E>(
     measure_planes_in_domain(n_planes, w, h, opts, pool, pixel_noise, domain, mosaic, &|_| None, plane)
 }
 
-/// [`measure_planes_diagnosed`] of planes on a canvas their frames do not fill (a master, an LN reference; `Mixed` noise,
-/// no stated gain): `covered(p)` names the pixels of plane `p` that hold data, one flag per pixel; `None` = all. A pixel outside it holds the canvas' fill, not data: the noise, the sky, the background, the
-/// star list and every fit read the covered pixels only (Athenaeum issue #129).
+/// [`measure_planes_diagnosed`] of planes on a canvas their frames do not fill (a master, an LN reference; `Mixed`
+/// noise, no stated gain): `covered(p)` names the pixels of plane `p` that hold data, one flag per pixel; `None` =
+/// all. A pixel outside it holds the canvas' fill, not data: the noise, the sky, the background, the star list and
+/// every fit read the covered pixels only.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 #[allow(clippy::too_many_arguments)]
@@ -1011,9 +1000,9 @@ impl<'a> ReadGuard<'a> {
 
 
 /// The measurement every `measure_frame*` entry point runs, with the frame's gain given by the caller: `gain` is the
-/// frame's e- per calibrated unit, or `None` (the module then reads the frame's own: spec §4.3). The frame's ONE star
-/// list is measured on `mosaic`'s green sites when the frame has its calibrated mosaic, else on its only plane (mono) or
-/// its plane 1 (an image of several planes); it comes back as the second item and is on every channel's fields.
+/// frame's e- per calibrated unit, or `None` (the module then reads the frame's own). The frame's ONE star list is
+/// measured on `mosaic`'s green sites when the frame has its calibrated mosaic, else on its only plane (mono) or its
+/// plane 1 (an image of several planes); it comes back as the second item and is on every channel's fields.
 ///
 /// An integer-sample file (the camera's own counts) is read by the module's own raw reader and measured as Analysis does:
 /// a Bayer file on its green sites, a colour file on its plane 1, a mono file on its plane; a `mosaic` given with it is

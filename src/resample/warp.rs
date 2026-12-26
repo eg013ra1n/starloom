@@ -1,8 +1,6 @@
-//! Inverse-mapped gather: for every output pixel, map its centre back into
-//! the source through the frame's inverse map and evaluate the separable
-//! kernel there. Outside the source's sampled domain the output is NaN —
-//! the integration engine already treats a non-finite sample as "missing"
-//! with per-frame accounting (spec §3.4).
+//! Inverse-mapped gather: for every output pixel, map its centre back into the source through the frame's inverse map
+//! and evaluate the separable kernel there. Outside the source's sampled domain the output is NaN — the integration
+//! engine already treats a non-finite sample as "missing" with per-frame accounting.
 
 use rayon::prelude::*;
 
@@ -298,14 +296,11 @@ fn sample_border(
     }
 }
 
-/// One interpolated sample at source coordinates `(x, y)`; NaN outside
-/// `[0, w−1] × [0, h−1]`. Picks the interior fast path
-/// (`sample_interior`) when every tap the generic path would read is in
-/// bounds without clamping, else falls back to `sample_border` — the two
-/// share the same weight formula, tap order and renormalisation branch
-/// (only [`taps_for`] computes weights; Task 6 (W1) does not touch that
-/// arithmetic), so the choice of path can only change how fast the answer
-/// arrives, never what it is.
+/// One interpolated sample at source coordinates `(x, y)`; NaN outside `[0, w−1] × [0, h−1]`. Picks the interior fast
+/// path (`sample_interior`) when every tap the generic path would read is in bounds without clamping, else falls back
+/// to `sample_border` — the two share the same weight formula, tap order and renormalisation branch (only
+/// [`taps_for`] computes weights), so the choice of path can only change how fast the answer arrives, never what it
+/// is.
 pub fn sample_at(src: &Plane, x: f64, y: f64, interp: Interpolation, clamping: f32) -> f32 {
     if !(x.is_finite() && y.is_finite()) {
         return f32::NAN;

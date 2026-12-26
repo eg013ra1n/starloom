@@ -1,4 +1,4 @@
-//! Banded FITS reader + decode-and-spill fallback (spec §4).
+//! Banded FITS reader + decode-and-spill fallback.
 //!
 //! Plain uncompressed single-HDU FITS files (the common camera-output case)
 //! get direct positional reads of row bands straight off disk. Anything else
@@ -41,8 +41,8 @@ pub enum Told {
     PixelsUnit,
 }
 
-/// What the samples a [`BandSource`] hands out for one frame are worth (Athenaeum issue #70): the file's scale record
-/// (`astroimage::scale`) in the file's stored values.
+/// What the samples a [`BandSource`] hands out for one frame are worth: the file's scale record (`astroimage::scale`)
+/// in the file's stored values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleScale {
     /// The sample that stands for 1.0: `value01 = sample / full`.
@@ -81,8 +81,8 @@ impl SampleScale {
         astroimage::scale::file_gain(1.0, self.shift) * self.counts
     }
 
-    /// The ceiling a calibrated or converted copy states, as a sample: a frame in 16-bit counts whose clip leaves room
-    /// above it (Athenaeum issue #47).
+    /// The ceiling a calibrated or converted copy states, as a sample: a frame in 16-bit counts whose clip leaves
+    /// room above it.
     pub fn stated_ceiling(&self) -> Option<f64> {
         self.ceiling.filter(|&c| self.counts == 65535.0 && c * (self.counts / self.full) <= CEILING_MAX_RAW)
     }
@@ -403,22 +403,17 @@ impl BandSource {
     /// That order is load-bearing — `bad_samples_per_frame` is indexed by it,
     /// and so is the per-pixel combine's column.
     ///
-    /// Workers are assigned round-robin (`i % workers`), fix round 1 (I2),
-    /// not contiguous chunks: a contiguous `n.div_ceil(workers)`-sized split
-    /// silently under-fills whenever `workers` doesn't divide `n` evenly —
-    /// 100 paths at `workers=32` gives chunk size 4, hence only 25 non-empty
-    /// chunks, a 22% shortfall on exactly the network case this concurrency
-    /// exists for. Round-robin always produces `min(n, workers)` non-empty
-    /// groups.
+    /// Workers are assigned round-robin (`i % workers`), not in contiguous chunks: a contiguous
+    /// `n.div_ceil(workers)`-sized split silently under-fills whenever `workers` doesn't divide `n` evenly — 100
+    /// paths at `workers=32` gives chunk size 4, hence only 25 non-empty chunks, a 22% shortfall on exactly the
+    /// network case this concurrency exists for. Round-robin always produces `min(n, workers)` non-empty groups.
     pub fn open(paths: &[PathBuf], scratch_dir: &Path, concurrency: usize) -> Result<BandSource, IntegrationError> {
         Self::open_with_cancel(paths, scratch_dir, concurrency, &NEVER_CANCELLED)
     }
 
-    /// `open` with the caller's cancel flag (review 2026-09-06 F2): each probe
-    /// worker checks it between files, the assembly loop checks it before
-    /// every decode-and-spill (a spill decodes a whole frame, ~100 MB, on
-    /// this thread), and a raised flag comes back as `Cancelled` — never as
-    /// a half-built source.
+    /// `open` with the caller's cancel flag: each probe worker checks it between files, the assembly loop checks it
+    /// before every decode-and-spill (a spill decodes a whole frame, ~100 MB, on this thread), and a raised flag
+    /// comes back as `Cancelled` — never as a half-built source.
     pub fn open_with_cancel(
         paths: &[PathBuf],
         scratch_dir: &Path,
@@ -534,12 +529,10 @@ impl BandSource {
         self.readers.iter().map(|r| r.layout().kind).collect()
     }
 
-    /// Source bytes `read_band` actually pulls off disk for one row, summed
-    /// over every frame in this source: `width * bytes_per_sample` per
-    /// frame, where `bytes_per_sample` is `bitpix.unsigned_abs() / 8` for a
-    /// direct FITS reader and 4 (f32) for the decode-and-spill scratch
-    /// fallback. This counts SOURCE bytes — the same bytes a `BandPlanes`
-    /// buffer now holds, since Task 4 stopped widening on read.
+    /// Source bytes `read_band` actually pulls off disk for one row, summed over every frame in this source: `width *
+    /// bytes_per_sample` per frame, where `bytes_per_sample` is `bitpix.unsigned_abs() / 8` for a direct FITS reader
+    /// and 4 (f32) for the decode-and-spill scratch fallback. This counts SOURCE bytes — the same bytes a
+    /// `BandPlanes` buffer holds: nothing is widened on read.
     pub fn bytes_per_row(&self) -> usize {
         self.readers.iter().map(|r| self.width * r.layout().kind.bytes_per_sample()).sum()
     }
@@ -553,9 +546,8 @@ impl BandSource {
     /// ratio is `(4n+8)/(2n+8)` for n frames, not a flat 2x: 1.5x at n=4,
     /// 1.93x at n=50 — asymptotically twice the rows, but only in the limit.
     ///
-    /// Floor of 1: the floor must never override the budget (2026-08-02 audit
-    /// I5) — at very large frame counts a 16-row floor grew band memory
-    /// unbounded. One row per band is slow but bounded.
+    /// Floor of 1: the floor must never override the budget — at very large frame counts a 16-row floor grew band
+    /// memory unbounded. One row per band is slow but bounded.
     pub fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
         let per_row: usize = self
             .readers
@@ -583,48 +575,34 @@ impl BandSource {
         self.read_band_with_progress(y0, rows, out, concurrency, &|_| {}, &NEVER_CANCELLED)
     }
 
-    /// Reads rows `[y0, y0+rows)` of every frame straight into `out`'s own
-    /// per-frame byte buffers — no decode here any more (Task 4): BZERO/BSCALE
-    /// and endianness are applied lazily by [`BandPlanes::sample`] /
-    /// `decode_row_into` / `decode_frame_into` on read.
+    /// Reads rows `[y0, y0+rows)` of every frame straight into `out`'s own per-frame byte buffers — no decode here
+    /// any more: BZERO/BSCALE and endianness are applied lazily by [`BandPlanes::sample`] / `decode_row_into` /
+    /// `decode_frame_into` on read.
     ///
-    /// `concurrency` comes from `IoPolicy` (Task 5) and is deliberately NOT
-    /// the rayon pool's width. A rayon pool caps parallelism at its own
-    /// thread count, which is derived from CPU cores — and a network mount is
-    /// latency-bound, so it needs MORE outstanding reads than the machine has
-    /// cores to fill the link at all. Scoped OS threads give a pool-independent
-    /// count — `min(frame_count, concurrency)` in flight, exactly, via
-    /// round-robin assignment (fix round 1, I2; a contiguous chunk split
-    /// under-fills whenever `concurrency` doesn't divide the frame count) —
-    /// cost ~10-20 us to spawn against a band read measured in seconds, and
-    /// are safe to use from inside a `pool.install(..)` (they are not rayon
-    /// workers, so they cannot deadlock against the pool that called in).
-    /// Taking `&self` (not `&mut self`) is what makes that safe: several
-    /// bands, or several frames of one band, can be read from the same
-    /// shared `BandSource` at once because there is no cursor to race —
-    /// every read through a `Reader` is positional.
+    /// `concurrency` comes from `IoPolicy` and is deliberately NOT the rayon pool's width. A rayon pool caps
+    /// parallelism at its own thread count, which is derived from CPU cores — and a network mount is latency-bound,
+    /// so it needs MORE outstanding reads than the machine has cores to fill the link at all. Scoped OS threads give
+    /// a pool-independent count — `min(frame_count, concurrency)` in flight, exactly, via round-robin assignment (a
+    /// contiguous chunk split under-fills whenever `concurrency` doesn't divide the frame count) — cost ~10-20 us to
+    /// spawn against a band read measured in seconds, and are safe to use from inside a `pool.install(..)` (they are
+    /// not rayon workers, so they cannot deadlock against the pool that called in). Taking `&self` (not `&mut self`)
+    /// is what makes that safe: several bands, or several frames of one band, can be read from the same shared
+    /// `BandSource` at once because there is no cursor to race — every read through a `Reader` is positional.
     ///
-    /// `on_bytes` (fix round 2, I2) is called with the byte count just read,
-    /// once per frame, the instant that frame's positional read completes —
-    /// including from inside the parallel workers below when `concurrency >
-    /// 1`, each holding its own copy of the same `&on_bytes` reference. This
-    /// is the only granularity below "one call per band" a reader has to
-    /// give: once a set's bands are counted in single digits (Task 6 cut
-    /// them from 40 to as few as 2), a caller that only hears from this
-    /// method at band END has nothing to report for however long that one
-    /// band takes. Never called from the per-pixel combine — only from this
-    /// read loop, one call per (frame, band). `on_bytes` must be `Sync`
-    /// because of that concurrent-worker use.
+    /// `on_bytes` is called with the byte count just read, once per frame, the instant that frame's positional read
+    /// completes — including from inside the parallel workers below when `concurrency > 1`, each holding its own copy
+    /// of the same `&on_bytes` reference. This is the only granularity below "one call per band" a reader has to
+    /// give: once a set's bands are counted in single digits (often as few as 2), a caller that only hears from this
+    /// method at band END has nothing to report for however long that one band takes. Never called from the per-pixel
+    /// combine — only from this read loop, one call per (frame, band). `on_bytes` must be `Sync` because of that
+    /// concurrent-worker use.
     ///
-    /// `cancel` (review 2026-09-06 F2) is checked by every worker between
-    /// frames, so a Cancel takes effect within one frame's read rather than
-    /// one band's (a band can be gigabytes). A worker that hits a read error
-    /// raises a shared abort so its siblings stop within one frame too — the
-    /// caller is about to discard the band either way. A raised cancel comes
-    /// back as `Cancelled` unless a real error happened first; the error wins,
-    /// because it is the one the operator has to act on. A worker that
-    /// skipped frames because of a cancel is always reported as `Cancelled`,
-    /// never as `Ok` — the band is never left half-filled behind an `Ok`.
+    /// `cancel` is checked by every worker between frames, so a Cancel takes effect within one frame's read rather
+    /// than one band's (a band can be gigabytes). A worker that hits a read error raises a shared abort so its
+    /// siblings stop within one frame too — the caller is about to discard the band either way. A raised cancel comes
+    /// back as `Cancelled` unless a real error happened first; the error wins, because it is the one the operator has
+    /// to act on. A worker that skipped frames because of a cancel is always reported as `Cancelled`, never as `Ok` —
+    /// the band is never left half-filled behind an `Ok`.
     pub fn read_band_with_progress(
         &self,
         y0: usize,
@@ -804,26 +782,19 @@ impl BandSource {
 
 /// One band of every frame, held in the SOURCE's own sample format.
 ///
-/// Before 2026-09-06 the band was `Vec<Vec<f32>>`, so a BITPIX 16 camera file
-/// was widened on the way in and every band cost twice what the data does.
-/// Holding raw bytes halves band memory for the common case, which buys MORE
-/// rows for the same budget — not a flat 2x (see [`BandSource::band_rows_for_budget`]
-/// for the real, headroom-adjusted ratio), i.e. fewer read rounds. The
-/// widening happens per sample inside the parallel combine, where it is
-/// nearly free.
+/// A `Vec<Vec<f32>>` would widen a BITPIX 16 camera file on the way in, and every band would cost twice what the data
+/// does. Holding raw bytes halves band memory for the common case, which buys MORE rows for the same budget — not a
+/// flat 2x (see [`BandSource::band_rows_for_budget`] for the real, headroom-adjusted ratio), i.e. fewer read rounds.
+/// The widening happens per sample inside the parallel combine, where it is nearly free.
 ///
-/// Per-frame band storage is one of two representations, chosen once per
-/// frame by `is_lane` and never both at once for the same
-/// frame (Task 7, Tier A W3): `bufs[frame]` — the source's own raw bytes,
-/// decoded per sample/run by `SampleKind::decode`/`decode_run` exactly as
-/// before — for every kind that stays on the old path, and `lanes[frame]`
-/// — already-decoded f32 — for `F32Be`/`F32Le`, filled ONCE per band
-/// (`BandSource::read_band_with_progress`'s lane arm, or
-/// `RegisteredSource::read_band_with_progress`'s `put_lane`, which already
-/// had the f32 in hand from `fill_frame` and no longer round-trips it
-/// through bytes to get it there). A lane-kind frame's `bufs[frame]` is
-/// left permanently empty (0 length, 0 capacity) — the two never grow
-/// together, so this costs no more memory than the byte buffer alone did.
+/// Per-frame band storage is one of two representations, chosen once per frame by `is_lane` and never both at once
+/// for the same frame (Tier A W3): `bufs[frame]` — the source's own raw bytes, decoded per sample/run by
+/// `SampleKind::decode`/`decode_run` exactly as before — for every kind that stays on the old path, and
+/// `lanes[frame]` — already-decoded f32 — for `F32Be`/`F32Le`, filled ONCE per band
+/// (`BandSource::read_band_with_progress`'s lane arm, or `RegisteredSource::read_band_with_progress`'s `put_lane`,
+/// which already had the f32 in hand from `fill_frame` and no longer round-trips it through bytes to get it there). A
+/// lane-kind frame's `bufs[frame]` is left permanently empty (0 length, 0 capacity) — the two never grow together, so
+/// this costs no more memory than the byte buffer alone did.
 pub struct BandPlanes {
     bufs: Vec<Vec<u8>>,
     lanes: Vec<Vec<f32>>,

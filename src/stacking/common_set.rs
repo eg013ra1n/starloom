@@ -1,4 +1,4 @@
-//! A frame's light: the stars it shares with one anchor frame of its group, and nothing else (Athenaeum issue #82).
+//! A frame's light: the stars it shares with one anchor frame of its group, and nothing else.
 //!
 //! One anchor per group ([`pick_anchor`]); its bright, isolated voters are the group's candidates ([`candidates`]). A
 //! frame's light over the anchor's is the median, over the candidates it shares with the anchor, of the two aperture
@@ -313,7 +313,7 @@ fn pair_step(widest_fwhm_px: f64) -> usize {
 /// both have the sum at the pair's step (module docs). The ratio is the median of member flux over anchor flux across the shared stars
 /// whose predicted light in the member (anchor flux x ratio) has an SNR of [`CORRECTION_MIN_SNR`] or more over the
 /// member's noise and star size; it starts as the median over all shared stars. A negative disc sum in the member
-/// stays in: it is noise, and cutting it is a bias. `None` (no light) under [`SHARED_MIN_STARS`] stars, or for a member
+/// stays in: it is noise, and cutting it is a bias. `None` (no light) under 3 shared stars, or for a member
 /// with no usable noise, FWHM or voter.
 pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<CommonFlux> {
     if !(member.noise.is_finite() && member.noise > 0.0 && member.fwhm_px.is_finite()) {

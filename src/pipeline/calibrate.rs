@@ -1,26 +1,25 @@
 //! The `calibrate` stage: raw lights to calibrated frames, and the checks that refuse a mismatch before any pixel is
 //! read.
 //!
-//! This mirrors Athenaeum's calibrated-light generation (`resolve_generation_mapped` and `execute_generation`) without
-//! the catalog. For each group: a dark, flat or bias given as raw frames is first built into a master under
-//! `<work>/masters/` ([`build_master`]); then each light is calibrated (dark, else bias; then flat), its hot pixels are
-//! replaced by the master dark's map, an OSC light is debayered, and the frame is written beside the others in the
-//! output folder as plain FITS (or XISF when asked). The lights and the calibration frames may be compressed
-//! (P2-R22).
+//! This mirrors Athenaeum's calibrated-light generation (`resolve_generation_mapped` and `execute_generation`)
+//! without the catalog. For each group: a dark, flat or bias given as raw frames is first built into a master under
+//! `<work>/masters/` ([`build_master`]); then each light is calibrated (dark, else bias; then flat), its hot pixels
+//! are replaced by the master dark's map, an OSC light is debayered, and the frame is written beside the others in
+//! the output folder as plain FITS (or XISF when asked). The lights and the calibration frames may be compressed.
 //!
 //! The header of a calibrated light is Athenaeum's (`build_light_cal_cards`, then the debayer and hot-pixel cards
 //! `execute_generation` appends) with `SLM_*` cards in place of every `ATH_*` card but `ATH_CSRC`: `IMAGETYP`,
 //! `CALSTAT`, the light's copy-through cards ([`COPY_THROUGH_KEYWORDS`]), the three common cards, then `SLM_CSRN`
 //! (the light's file name), `SLM_CDRK` / `SLM_CFLT` / `SLM_CBIA` (the file name of the master applied, no catalog
 //! id), `SLM_CSCL`, `SLM_CFNM`, `SLM_CPED`, `SLM_LCV`, the per-channel flat cards and `SLM_CTRM` when they apply, and
-//! last `SLM_CDBM` and `SLM_CHPX`. No card of Athenaeum's own is read or written (SL-8).
+//! last `SLM_CDBM` and `SLM_CHPX`. No card of Athenaeum's own is read or written.
 //!
-//! [`preflight`] is the whole of the checking, from headers alone (SL-20): a size mismatch, a frame with more than
-//! one plane and a raw calibration set too small for a master are refused, another sub-frame origin and a flat of
-//! another CFA phase are warned about, and a group whose lights cannot be calibrated at all (no master, or a bias
-//! alone with the fallback off) has them excluded with Athenaeum's reason, as its run excludes them. [`calibrate`]
-//! runs it first, so a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that
-//! decodes a pixel runs on the context's pool (SL-9).
+//! [`preflight`] is the whole of the checking, from headers alone: a size mismatch, a frame with more than one plane
+//! and a raw calibration set too small for a master are refused, another sub-frame origin and a flat of another CFA
+//! phase are warned about, and a group whose lights cannot be calibrated at all (no master, or a bias alone with the
+//! fallback off) has them excluded with Athenaeum's reason, as its run excludes them. [`calibrate`] runs it first, so
+//! a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that decodes a pixel
+//! runs on the context's pool.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,7 +84,7 @@ pub struct CalibratedFrameReport {
 /// What a `calibrate` run did.
 #[derive(Debug, Clone, Default)]
 pub struct CalibrateReport {
-    /// The calibrated frames, in the order every later stage keeps (P2-R10: `DATE-OBS`, then input position).
+    /// The calibrated frames, in the order every later stage keeps (`DATE-OBS`, then input position).
     pub frames: Vec<CalibratedFrameReport>,
     /// The masters built from raw calibration frames, under `<work>/masters/`.
     pub masters: Vec<MasterReport>,
@@ -307,8 +306,8 @@ fn check(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Result<Checked> 
     Ok(Checked { warnings, facts: cache, excluded })
 }
 
-/// Checks every group's lights and calibration frames against each other from their headers alone, before any pixel is
-/// read (SL-20), and returns the warnings; [`preflight_with`] with the default options.
+/// Checks every group's lights and calibration frames against each other from their headers alone, before any pixel
+/// is read, and returns the warnings; [`preflight_with`] with the default options.
 pub fn preflight(groups: &[CalGroup]) -> Result<Vec<String>> {
     preflight_with(groups, &CalibratedLightOptions::default())
 }
@@ -338,7 +337,7 @@ pub fn preflight(groups: &[CalGroup]) -> Result<Vec<String>> {
 ///
 /// Exposure, temperature, filter and gain are not checked. Only the bias a light is calibrated with (none when there
 /// is a dark) is checked. A compressed frame is read for its logical header, so its size is the image's; a gzip file
-/// is inflated to find it, which takes seconds per frame (P2-R22), and a truncated one fails here, naming it.
+/// is inflated to find it, which takes seconds per frame, and a truncated one fails here, naming it.
 pub fn preflight_with(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Result<Vec<String>> {
     check(groups, opts).map(|c| c.warnings)
 }
@@ -726,9 +725,9 @@ fn remove_parts(parts: impl IntoIterator<Item = PathBuf>) {
 /// bias; a bias alone with [`BiasFallback::SkipFrame`]) are excluded with its reason as a warning each and nothing is
 /// written for them; when no light is left the run fails. The products are built beside their destinations and moved
 /// into place together with the entry ([`commit_stage`]), so a failure (a truncated gzip light, a cancel) leaves no
-/// product and no entry. The entry's products are the calibrated frames in the frame order of P2-R10 (`DATE-OBS`, then
-/// input position, across the calibrated lights of all groups), and its `sources` hold each raw light's facts, keyed by
-/// the product.
+/// product and no entry. The entry's products are the calibrated frames in the frame order (`DATE-OBS`, then input
+/// position, across the calibrated lights of all groups), and its `sources` hold each raw light's facts, keyed by the
+/// product.
 ///
 /// An OSC light that is debayered always leaves its calibrated, hot-pixel-corrected CFA mosaic beside it as
 /// `c_<name>.fits` ([`keeps_mosaic_for_measure`]: the mono spelling of the same name, always plain FITS, the mosaic's
@@ -738,9 +737,9 @@ fn remove_parts(parts: impl IntoIterator<Item = PathBuf>) {
 /// frame it does not describe, because the calibrate that writes a frame writes its mosaic.
 ///
 /// Lights are calibrated on the context's pool, as many at once as its memory budget allows; everything that decodes
-/// a pixel runs there (SL-9). A hot-pixel map is measured once per master dark and a flat-normalization divisor
-/// resolved once per (flat, mosaic phase) for the whole run. The command clears the scratch folder (`<work>/.tmp/`)
-/// when it starts ([`begin_writing`](crate::pipeline::begin_writing)).
+/// a pixel runs there. A hot-pixel map is measured once per master dark and a flat-normalization divisor resolved
+/// once per (flat, mosaic phase) for the whole run. The command clears the scratch folder (`<work>/.tmp/`) when it
+/// starts ([`begin_writing`](crate::pipeline::begin_writing)).
 pub fn calibrate(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,

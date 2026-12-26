@@ -1,5 +1,5 @@
-//! FITS 4.0 header cards: grammar validation + 80-byte record serialization.
-//! Fixed-format values (FITS 4.0 §4.2); long strings via the CONTINUE convention (§4.2.1.2).
+//! FITS 4.0 header cards: grammar validation + 80-byte record serialization. Fixed-format values (FITS 4.0 §4.2);
+//! long strings via the CONTINUE convention.
 
 /// The size of one FITS header card, in bytes (80 ASCII characters).
 pub const CARD_SIZE: usize = 80;

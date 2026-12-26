@@ -1,22 +1,14 @@
-//! The LN reference per group (spec §5.2, M2 Task 4): a low-noise,
-//! resolution-shared integration of the group's best-weighted included
-//! frames, built once and kept in RAM for the LN pass (M2 Task 5 measures
-//! per-frame background/scale against it), and optionally written to
-//! `ln/<group>/reference.fits` as an artifact ([`write_reference`] /
-//! [`read_reference`]).
+//! The LN reference per group: a low-noise, resolution-shared integration of the group's best-weighted included
+//! frames, built once and kept in RAM for the LN pass (every frame's background and scale are measured against it),
+//! and optionally written to `ln/<group>/reference.fits` as an artifact ([`write_reference`] / [`read_reference`]).
 //!
-//! [`build_reference`] shares `crate::stacking::integrate::integrate_planes`
-//! — the ONE `RegisteredSource` per group (ruling R-T4-7: re-pointed at
-//! each plane with `set_plane`) plus `integrate_stack` per plane that
-//! `integrate_group` (Plan 4) also drives — rather than re-implementing it:
-//! the only differences from a normal group integration are the frame
-//! subset (the best `n` by weight, not every included frame), the weights
-//! (all `1.0`, not the group's per-channel weights), the rejection recipe
-//! (always linear-fit `5.0`/`3.5`, not the group's Auto-resolved choice) and
-//! the normalization modes (always plain global `additiveWithScaling` /
-//! `scaleZeroOffset`, never the group's own configured normalization or
-//! `local`, which doesn't exist yet at reference-build time — the reference
-//! is what later frames measure *against*).
+//! [`build_reference`] shares `crate::stacking::integrate::integrate_planes` — the ONE `RegisteredSource` per group
+//! (re-pointed at each plane with `set_plane`) plus `integrate_stack` per plane that `integrate_group` also drives —
+//! rather than re-implementing it: the only differences from a normal group integration are the frame subset (the
+//! best `n` by weight, not every included frame), the weights (all `1.0`, not the group's per-channel weights), the
+//! rejection recipe (always linear-fit `5.0`/`3.5`, not the group's Auto-resolved choice) and the normalization modes
+//! (always plain global `additiveWithScaling` / `scaleZeroOffset`, never the group's own configured normalization or
+//! `local`, which doesn't exist yet at reference-build time — the reference is what later frames measure *against*).
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -46,54 +38,40 @@ pub struct LnReference {
     /// One plane per channel, planar (never interleaved), `width × height`
     /// each — the same layout [`crate::fits_writer::write_fits_f32`] wants.
     pub planes: Vec<Vec<f32>>,
-    /// Indices into the group's frame list that were combined, sorted by
-    /// weight descending (the best-weighted frame first). Not persisted —
-    /// [`write_reference`] stamps no card for it, so [`read_reference`]
-    /// always comes back with this empty; a caller that needs the
-    /// provenance keeps its own record of the selection (Task 9's run
-    /// summary), it doesn't re-derive it from the file.
+    /// Indices into the group's frame list that were combined, sorted by weight descending (the best-weighted frame
+    /// first). Not persisted — [`write_reference`] stamps no card for it, so [`read_reference`] always comes back
+    /// with this empty; a caller that needs the provenance keeps its own record of the selection (a run summary,
+    /// say), it doesn't re-derive it from the file.
     pub frames_used: Vec<usize>,
 }
 
-/// Builds the group's LN reference (spec §5.2): the best `n` of `included`
-/// by [`crate::stacking::weights::FrameWeight::normalized_mean`], integrated
-/// through `integrate_planes` with equal (`1.0`) weights,
-/// [`Rejection::LinearFitClip`] `{ sigma_low: 5.0, sigma_high: 3.5 }`,
-/// output normalization [`OutputNormalization::AdditiveWithScaling`] and
-/// rejection normalization [`RejectionNormalization::ScaleZeroOffset`] — the
-/// group's own configured combination/rejection/normalization
-/// (`input.integration`/`input.normalization`) are never consulted for any
-/// of those four choices, only for `range_low`/`range_high`, which
-/// `integrate_planes` always reads from `input.integration` regardless of
-/// caller. Anchored on `input.reference` — the same frame `integrate_group`
-/// itself normalizes the group against — whether or not that frame is one
-/// of the `n` selected: the anchor is only ever read for its measurement,
-/// never required to be part of the combined subset.
+/// Builds the group's LN reference: the best `n` of `included` by
+/// [`crate::stacking::weights::FrameWeight::normalized_mean`], integrated through `integrate_planes` with equal
+/// (`1.0`) weights, [`Rejection::LinearFitClip`] `{ sigma_low: 5.0, sigma_high: 3.5 }`, output normalization
+/// [`OutputNormalization::AdditiveWithScaling`] and rejection normalization
+/// [`RejectionNormalization::ScaleZeroOffset`] — the group's own configured combination/rejection/normalization
+/// (`input.integration`/`input.normalization`) are never consulted for any of those four choices, only for
+/// `range_low`/`range_high`, which `integrate_planes` always reads from `input.integration` regardless of caller.
+/// Anchored on `input.reference` — the same frame `integrate_group` itself normalizes the group against — whether or
+/// not that frame is one of the `n` selected: the anchor is only ever read for its measurement, never required to be
+/// part of the combined subset.
 ///
-/// `included` is the group's frame list AFTER the weight-floor drop (spec
-/// §6.2); fewer than 3 members (or fewer than 3 once `n` is applied — only
-/// possible if the caller passes `n < 3`) is refused outright with
-/// [`IntegrationError::BadInput`]. Ruling R3: a group with fewer than 3
-/// included frames falls back to global normalization with a warning,
-/// never a hard failure — but that fallback is the CALLER's job (Task 5),
-/// not this function's; `build_reference` only ever reports the refusal.
+/// `included` is the group's frame list AFTER the weight-floor drop; fewer than 3 members (or fewer than 3 once `n`
+/// is applied — only possible if the caller passes `n < 3`) is refused outright with [`IntegrationError::BadInput`].
+/// Ruling R3: a group with fewer than 3 included frames falls back to global normalization with a warning, never a
+/// hard failure — but that fallback is the CALLER's job, not this function's; `build_reference` only ever reports the
+/// refusal.
 ///
-/// Ruling R-M3-17 v2 (spec §4.4): `input.reference` — the anchor this
-/// function's member integration normalizes to — is chosen SKY-PENALIZED
-/// by the run (`stacking::weights::sky_penalized_order`), never just the
-/// set's own registration reference. `included`'s own ranking is likewise
-/// the run's business, not this function's: `build_reference` still ranks
-/// whatever `included` it is handed by raw weight internally (unchanged)
-/// and takes the best `n` of THAT — the caller (`stacking::run::
-/// run_group_normalization`) achieves "best `n` by sky-penalized score"
-/// not by changing this function, but by narrowing `included` to already
-/// be exactly that top-`n` sky-penalized set before calling in, so the
-/// internal by-weight re-sort only reorders those `n` (a no-op on which
-/// members end up in `frames_used`).
-/// `validate_group_input` runs first — the same reference-range and
-/// per-frame channel-count checks `integrate_group` performs, shared so a
-/// malformed `GroupInput` is refused here too instead of indexing out of
-/// bounds inside `integrate_planes`.
+/// `input.reference` — the anchor this function's member integration normalizes to — is chosen SKY-PENALIZED by the
+/// run (`stacking::weights::sky_penalized_order`), never just the set's own registration reference. `included`'s own
+/// ranking is likewise the run's business, not this function's: `build_reference` still ranks whatever `included` it
+/// is handed by raw weight internally (unchanged) and takes the best `n` of THAT — the caller (`stacking::run::
+/// run_group_normalization`) achieves "best `n` by sky-penalized score" not by changing this function, but by
+/// narrowing `included` to already be exactly that top-`n` sky-penalized set before calling in, so the internal
+/// by-weight re-sort only reorders those `n` (a no-op on which members end up in `frames_used`).
+/// `validate_group_input` runs first — the same reference-range and per-frame channel-count checks `integrate_group`
+/// performs, shared so a malformed `GroupInput` is refused here too instead of indexing out of bounds inside
+/// `integrate_planes`.
 ///
 /// `io` is the run's own [`IoPolicy`] — the same one `integrate_group`
 /// takes, resolved once per run from the user's `integration.band_budget_mb`
@@ -108,7 +86,7 @@ pub struct LnReference {
 /// engine is not surfaced (a no-op is passed through internally), since a
 /// reference build is a small, second-order piece of a group's work.
 ///
-/// A pixel no member frame covers comes out NaN (plan 6b-3 D4/D5), so it is never read as sky.
+/// A pixel no member frame covers comes out NaN, so it is never read as sky.
 ///
 /// Runs on `pool`.
 #[allow(clippy::too_many_arguments)]

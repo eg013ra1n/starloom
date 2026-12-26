@@ -62,7 +62,8 @@ impl Cli {
 #[derive(Debug, Clone, Default, Args)]
 pub struct Levels {
     /// Sets one config value over the file, by dotted camelCase path: `--set integration.minWeight=0.01`. A value is
-    /// JSON when it parses as JSON (`0.2`, `true`, `{"moffat":8}`), else a bare word (`moffat4`). Repeatable.
+    /// JSON when it parses as JSON (`0.2`, `true`, `{"method":"rcr","limit":0.5}`), else a bare
+    /// word (`noise`). Repeatable.
     #[arg(long = "set", value_name = "PATH=VALUE")]
     pub set: Vec<String>,
     /// More on stderr: `-v` adds the info level, `-vv` the debug level. The log file always holds debug.

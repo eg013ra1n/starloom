@@ -1,6 +1,5 @@
-//! Master-frame integration engine (spec §4): banded streaming reads,
-//! per-pixel robust combination, recipe orchestration. Never holds
-//! N full frames in RAM — the working set is N × one band.
+//! Master-frame integration engine: banded streaming reads, per-pixel robust combination, recipe orchestration. Never
+//! holds N full frames in RAM — the working set is N × one band.
 
 pub mod band_budget;
 pub mod banded;

@@ -10,14 +10,14 @@
 //! - `fits/<stem>.p0.athf`: the frame's accepted star fits (its one list), the file registration, weights and normalization reuse;
 //! - with `stars_csv`, `stars/<stem>.p<plane>.csv`: every [`StarFit`] field of every accepted star.
 //!
-//! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection, computed
-//! from the stored measurements. `measure` runs it once; a later command that runs under another weight mode runs it
-//! again over the stored values (P2-R21) and never measures again. The fold lives in `finish` only: reading
+//! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection,
+//! computed from the stored measurements. `measure` runs it once; a later command that runs under another weight mode
+//! runs it again over the stored values and never measures again. The fold lives in `finish` only: reading
 //! `measure.json` returns the values before it, and a report `finish` has folded says so ([`MeasureReport::folded`]).
 //!
-//! Measure reads plain FITS only, as Athenaeum's run does: an XISF or compressed frame is refused with the reason, and
-//! `calibrate` writes plain FITS unless `--format xisf` was given (P2-R11). Everything that decodes a pixel or fits a
-//! star runs on the context's pool (SL-9).
+//! Measure reads plain FITS only, as Athenaeum's run does: an XISF or compressed frame is refused with the reason,
+//! and `calibrate` writes plain FITS unless `--format xisf` was given. Everything that decodes a pixel or fits a star
+//! runs on the context's pool.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -423,24 +423,24 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 /// Measures `frames` (calibrated plain-FITS frames) and writes `<work>/measure/` ([module docs](self)).
 ///
 /// `cfg` is the effective config; the stage reads its `measurement` (the profile, the detection settings, the weight
-/// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in the order
-/// of P2-R10 (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
+/// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in this
+/// order (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
 /// `gain` is `--gain`: the e- per calibrated unit every frame is measured with. Without it a frame's gain is
-/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header (P2-R7), and a run with frames that have none says so once. `stars_csv` adds a CSV of
-/// every accepted star per plane.
+/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have none says so once.
+/// `stars_csv` adds a CSV of every accepted star per plane.
 ///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
-/// frame's own header (P2-R3); the weight keyword is read from the calibrated frame's header. `fwhm_arcsec` in
-/// `measure.csv` needs the pixel size and focal length of those facts and is empty without them.
+/// frame's own header; the weight keyword is read from the calibrated frame's header. `fwhm_arcsec` in `measure.csv`
+/// needs the pixel size and focal length of those facts and is empty without them.
 ///
 /// A frame whose measurement fails, or whose header cannot be read, is excluded with the reason and a warning and the
-/// run goes on; one that is XISF or compressed refuses the whole run (P2-R11), and so does a run in which no frame could
-/// be measured (nothing is written then). A group with fewer than 3 included frames is warned about: Athenaeum's run
-/// skips such a group, and a stack needs the 3. The returned report is what `measure.json` holds: measurements before the fold, weights and selection
-/// after it. The products are built in `<work>/measure.part/` and renamed into place together with the manifest entry
-/// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. Everything that decodes a
-/// pixel or fits a star runs on the context's pool (SL-9).
+/// run goes on; one that is XISF or compressed refuses the whole run, and so does a run in which no frame could be
+/// measured (nothing is written then). A group with fewer than 3 included frames is warned about: Athenaeum's run
+/// skips such a group, and a stack needs the 3. The returned report is what `measure.json` holds: measurements before
+/// the fold, weights and selection after it. The products are built in `<work>/measure.part/` and renamed into place
+/// together with the manifest entry ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written
+/// folder. Everything that decodes a pixel or fits a star runs on the context's pool.
 pub fn measure(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
@@ -757,12 +757,13 @@ fn unfold(report: &mut MeasureReport) {
 /// with no measurement keeps its reason. `group_c` holds the per-plane inputs of the fold.
 ///
 /// `report` holds the module's values, as `measure.json` stores them. The result is marked
-/// [`folded`](MeasureReport::folded) and records the values the fold replaced (each row's [`MeasureFrame::folded_from`]). A report
-/// that is already marked is put back to its measured values first and folded again under `cfg`, so the fold, which
-/// depends on which frames the selection's gross bars leave out, is always the one `cfg` gives: finishing a result under
-/// other bars gives exactly what finishing the measured report under those bars gives. `sources` gives each frame's raw-light facts by the frame's path: the exposure
-/// the exposure weight reads comes from there (P2-R3; a frame with no entry has none), and a caller takes the map from
-/// the manifest ([`source_facts`]). The keyword weight reads the calibrated frame's header, as Athenaeum's run does.
+/// [`folded`](MeasureReport::folded) and records the values the fold replaced (each row's
+/// [`MeasureFrame::folded_from`]). A report that is already marked is put back to its measured values first and
+/// folded again under `cfg`, so the fold, which depends on which frames the selection's gross bars leave out, is
+/// always the one `cfg` gives: finishing a result under other bars gives exactly what finishing the measured report
+/// under those bars gives. `sources` gives each frame's raw-light facts by the frame's path: the exposure the
+/// exposure weight reads comes from there (a frame with no entry has none), and a caller takes the map from the
+/// manifest ([`source_facts`]). The keyword weight reads the calibrated frame's header, as Athenaeum's run does.
 pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<FrameFacts>) -> MeasureReport {
     let mut out = report.clone();
     out.config = cfg.clone();

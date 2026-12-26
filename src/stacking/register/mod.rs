@@ -1,10 +1,8 @@
-//! Registration v2 (spec §3): star detection on calibrated frames, a
-//! quad-seeded correspondence search, RANSAC on the configured linear model,
-//! a σ-weighted refit, optional polynomial distortion, per-frame QA and the
-//! optional registered-frame writer. Per-frame services only — grouping,
-//! reference selection, fan-out and persistence of a whole set belong to
-//! the run orchestration. Coordinates are 0-based pixel centres;
-//! `PixelMap::forward` maps subject → reference.
+//! Registration v2: star detection on calibrated frames, a quad-seeded correspondence search, RANSAC on the
+//! configured linear model, a σ-weighted refit, optional polynomial distortion, per-frame QA and the optional
+//! registered-frame writer. Per-frame services only — grouping, reference selection, fan-out and persistence of a
+//! whole set belong to the run orchestration. Coordinates are 0-based pixel centres; `PixelMap::forward` maps subject
+//! → reference.
 
 pub mod align;
 pub mod detect;
@@ -16,26 +14,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::resample::Interpolation;
 
-/// A linear scale outside `[1 / SCALE_TOLERANCE, SCALE_TOLERANCE]` of the
-/// reference fails a frame's registration (spec §3.6, `align::SCALE_RANGE`).
-/// M4b (rulings R-M4b-1/7) shares this same tolerance for the plan-time
-/// pixel-scale warning (`stacking::plan::build_plan`) — a group the warning
-/// flags as "far from the reference" is, by construction, the same
-/// situation the per-frame registration gate would refuse a frame over, so
-/// both read one constant rather than risking two numbers drifting apart.
+/// A linear scale outside `[1 / SCALE_TOLERANCE, SCALE_TOLERANCE]` of the reference fails a frame's registration
+/// (`align::SCALE_RANGE`).
 pub const SCALE_TOLERANCE: f64 = 1.25;
 
-/// The acceptance window one frame's fitted linear scale must land in
-/// (M4b Task 2, ruling R-M4b-2). M1 compared every frame against a fixed
-/// `[0.8, 1.25]`, which silently assumed the whole set shares one pixel
-/// scale; a set that genuinely mixes scales expects a RATIO, so the window
-/// is centred on the frame's own implied ratio to the reference and keeps
-/// the same [`SCALE_TOLERANCE`] either side of it.
+/// The acceptance window one frame's fitted linear scale must land in. A set that mixes pixel scales expects a RATIO,
+/// so the window is centred on the frame's own implied ratio to the reference and keeps the same [`SCALE_TOLERANCE`]
+/// either side of it.
 ///
-/// The ratio is `frame / reference` when both scales are known, finite and
-/// positive — otherwise 1.0, which reproduces `align::SCALE_RANGE` bit for
-/// bit, so a set whose frames carry no pixel scale at all behaves exactly
-/// as it did before M4b.
+/// The ratio is `frame / reference` when both scales are known, finite and positive — otherwise 1.0, which reproduces
+/// `align::SCALE_RANGE` bit for bit.
 pub fn scale_gate_for(frame_scale: Option<f64>, reference_scale: Option<f64>) -> (f64, f64) {
     let ratio = scale_ratio_for(frame_scale, reference_scale);
     (ratio / SCALE_TOLERANCE, ratio * SCALE_TOLERANCE)
@@ -44,13 +32,10 @@ pub fn scale_gate_for(frame_scale: Option<f64>, reference_scale: Option<f64>) ->
 /// The scale ratio [`scale_gate_for`] centres its window on: `frame /
 /// reference` when both scales are known, finite and positive, else 1.0.
 ///
-/// It is public because the WCS-seed trigger (rulings R-T2-1, R-T6-4) has
-/// to read the SAME number the gate is built from — deciding "is a scale
-/// step expected here?" by comparing the resulting window against
-/// `align::SCALE_RANGE` would be exact float equality on a quotient of two
-/// measured quantities, and two plate solves of one rig disagree by
-/// anything from a part in ten thousand to well over a percent. One rule,
-/// two readers, no way for them to disagree; see
+/// It is public because the WCS-seed trigger has to read the SAME number the gate is built from — deciding "is a
+/// scale step expected here?" by comparing the resulting window against `align::SCALE_RANGE` would be exact float
+/// equality on a quotient of two measured quantities, and two plate solves of one rig disagree by anything from a
+/// part in ten thousand to well over a percent. One rule, two readers, no way for them to disagree; see
 /// `wcs_seed::ratio_wants_seed` for the tolerance the trigger applies.
 pub fn scale_ratio_for(frame_scale: Option<f64>, reference_scale: Option<f64>) -> f64 {
     match (frame_scale, reference_scale) {
@@ -71,12 +56,11 @@ const LOW_INLIER_SHARE: f64 = 0.5;
 /// means anything.
 const LOW_INLIER_MIN_FRAMES: usize = 3;
 
-/// Finds the frames of one group whose registration kept under half the group's
-/// median refit inliers (robust quad seed RQ-6), a sign of a poor star match.
-/// `rows` is `(frame_id, inliers)` of the group's aligned non-reference frames,
-/// the inlier count being a number of matched stars. Returns `None` under
-/// `LOW_INLIER_MIN_FRAMES` rows, else `(median, flagged)`: the median (the mean
-/// of the two middle values for an even count) and the rows with `inliers < 0.5 * median`, in input order.
+/// Finds the frames of one group whose registration kept under half the group's median refit inliers, a sign of a
+/// poor star match. `rows` is `(frame_id, inliers)` of the group's aligned non-reference frames, the inlier count
+/// being a number of matched stars. Returns `None` under `LOW_INLIER_MIN_FRAMES` rows, else `(median, flagged)`: the
+/// median (the mean of the two middle values for an even count) and the rows with `inliers < 0.5 * median`, in input
+/// order.
 pub fn low_inlier_frames(rows: &[(i64, usize)]) -> Option<(f64, Vec<(i64, usize)>)> {
     if rows.len() < LOW_INLIER_MIN_FRAMES {
         return None;
@@ -121,16 +105,11 @@ pub enum DistortionChoice {
     Polynomial3,
     /// A global polynomial distortion of order 4 over the refit inliers.
     Polynomial4,
-    /// A regularized thin-plate spline over the refit inliers (M4c,
-    /// ruling R-M4c-5): local by construction, so it follows a residual
-    /// field a global polynomial of order 2..=4 cannot. `Auto` never
-    /// picks it; it is always a deliberate user choice.
+    /// A regularized thin-plate spline over the refit inliers: local by construction, so it follows a residual field
+    /// a global polynomial of order 2..=4 cannot. `Auto` never picks it; it is always a deliberate user choice.
     ///
-    /// **What it costs** (ruling R-T4-6e, numbers corrected in fix round
-    /// 3). A spline cannot be evaluated per pixel — 600 logarithms per
-    /// query — so every stage that RESAMPLES a frame builds an 8-px
-    /// displacement grid for it first and hands it back when that frame
-    /// is done.
+    /// **What it costs.** A spline cannot be evaluated per pixel — 600 logarithms per query — so every stage that
+    /// RESAMPLES a frame builds an 8-px displacement grid for it first and hands it back when that frame is done.
     ///
     /// Size, from `TpsGrid::build`'s own formula (`ceil(span / 8) + 2`
     /// samples per axis over the node box inflated by `DOMAIN_MARGIN`):
@@ -141,24 +120,18 @@ pub enum DistortionChoice {
     ///
     /// | stage | grids per frame |
     /// | ---- | ---- |
-    /// | registration writer | 1 (unconditional since perf tier A Task 6a — see below) |
-    /// | local normalization | 0 (reads the materialized registered artifact — no warp); 1 per PLANE on the Task 6a fallback (the artifact is missing/stale for this frame) |
-    /// | integration | 0 (same materialized read; one source per group when it falls back, ruling R-T4-7) |
-    /// | drizzle | 1 per PLANE (the plane loop is the outer one; drizzle still reads the calibrated frame through the forward map, untouched by Task 6a) |
+    /// | registration writer | 1 |
+    /// | local normalization | 0 (reads the materialized registered artifact — no warp); 1 per PLANE on the fallback (the artifact is missing/stale for this frame) |
+    /// | integration | 0 (same materialized read; one source per group when it falls back) |
+    /// | drizzle | 1 per PLANE (the plane loop is the outer one; drizzle still reads the calibrated frame through the forward map) |
     ///
-    /// The table above (and the "3 by default"/"7 by default"/"≈ 19
-    /// minutes" totals a v0.6.3 acceptance run measured from it) predates
-    /// perf tier A Task 6a, which made the registered artifact a REQUIRED
-    /// output — Normalize and Integrate now read it verbatim instead of
-    /// re-warping the calibrated frame, so in the ordinary case (the
-    /// artifact is fresh) they build NO grid at all; only the registration
-    /// writer's own build and drizzle's still apply. A frame whose
-    /// materialized artifact is missing or stale falls back to warping on
-    /// the fly for that one stage, at which point its grid cost reverts to
-    /// this table's original count. The resident-grid ceiling this doc goes
-    /// on to describe (one inverse grid per frame for the length of a
-    /// group's integration) still holds — Task 6a changes how many grids
-    /// get BUILT, not how many are held at once.
+    /// The table above holds for a caller that warps on the fly. Where the registered artifact is a required output,
+    /// Normalize and Integrate read it verbatim instead of re-warping the calibrated frame, so in the ordinary case
+    /// (the artifact is fresh) they build NO grid at all; only the registration writer's own build and drizzle's
+    /// still apply. A frame whose materialized artifact is missing or stale falls back to warping on the fly for that
+    /// one stage, at which point its grid cost reverts to this table's original count. The resident-grid ceiling this
+    /// doc goes on to describe (one inverse grid per frame for the length of a group's integration) still holds:
+    /// fewer grids are BUILT, not fewer held at once.
     ///
     /// Registration itself pays nothing extra: its residual statistics,
     /// its star re-pairing and the local distortion loop all evaluate the
@@ -183,13 +156,10 @@ impl DistortionChoice {
     }
 }
 
-/// Which geometry a run's masters are delivered in (spec §3.8, M4b ruling
-/// R-M4b-4).
+/// Which geometry a run's masters are delivered in.
 ///
-/// `CoRegistered` is M1–M4a's behaviour generalized: ONE reference for the
-/// whole set, every group resampled into its geometry, so every master of
-/// the run shares one pixel grid (and one WCS) whatever pixel scale its own
-/// frames were shot at.
+/// `CoRegistered`: ONE reference for the whole set, every group resampled into its geometry, so every master of the
+/// run shares one pixel grid (and one WCS) whatever pixel scale its own frames were shot at.
 ///
 /// `Native` gives each group its own reference — the group's best-weighted
 /// member, two-pass re-picked per group — and therefore its own geometry
@@ -208,8 +178,8 @@ pub enum RegistrationGeometry {
     Native,
 }
 
-/// Registration's cut on the stars it reads. It is a cut on noise alone: a star's shape is not asked, because a frame's own
-/// trailing is common to its stars (Athenaeum #86; a stored `maxEccentricity` is ignored). There is no detection sigma:
+/// Registration's cut on the stars it reads. It is a cut on noise alone: a star's shape is not asked, because a
+/// frame's own trailing is common to its stars (a stored `maxEccentricity` is ignored). There is no detection sigma:
 /// registration reads the frame's measured star list, so `minSnr` is the sensitivity dial.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -235,21 +205,16 @@ pub struct RegistrationConfig {
     /// Whether the whole set shares one reference geometry (co-registered, the default) or each group gets
     /// its own (native).
     ///
-    /// M4b (ruling R-M4b-4): co-registered (the default — one reference and
-    /// one geometry for the whole set) or native (a reference and a
-    /// geometry per group). `#[serde(default)]` rides the struct-level
-    /// `default`, so every stored config written before M4b decodes as
-    /// co-registered and no `STACKING_CONFIG_VERSION` bump is needed.
+    /// Co-registered (the default — one reference and one geometry for the whole set) or native (a reference and a
+    /// geometry per group). A stored config without the field decodes as co-registered.
     pub geometry: RegistrationGeometry,
     /// The linear model fitted between a frame and the reference; auto picks it from the number of
     /// correspondences.
     pub model: ModelChoice,
     /// The non-linear distortion fitted on top of the linear model.
     pub distortion: DistortionChoice,
-    /// The thin-plate spline's regularization weight `λ` (M4c, ruling
-    /// R-M4c-5) — `0.0` is the interpolating spline, which lands on every
-    /// inlier exactly, and a larger value trades node fidelity for a
-    /// smoother surface that generalizes between them.
+    /// The thin-plate spline's regularization weight `λ` — `0.0` is the interpolating spline, which lands on every
+    /// inlier exactly, and a larger value trades node fidelity for a smoother surface that generalizes between them.
     ///
     /// Unit: px² of the NORMALIZED frame. The kernel is evaluated on
     /// coordinates divided by the node cloud's own diagonal, so `|φ|` is
@@ -261,21 +226,15 @@ pub struct RegistrationConfig {
     /// Read only by [`DistortionChoice::Tps`]; ignored by every other
     /// choice.
     ///
-    /// **The shipped default is `0.5`** (ruling R-T7-1), measured rather
-    /// than guessed: at the 600-node cap on the acceptance set's real
-    /// 26 Mpx frames the hold-out rms was 0.145 / 0.203 px (mono / OSC)
-    /// at `λ = 0`, **0.099 / 0.156 px at `λ = 0.5`** and 0.102 / 0.165 px
-    /// at `λ = 2`. `λ = 0` interpolates the star-position noise — it
-    /// lands every inlier exactly and generalizes worst of the three — so
-    /// the interpolating spline is a deliberate choice now, not what a
-    /// default run gets.
+    /// **The shipped default is `0.5`**, measured rather than guessed: at the 600-node cap on real 26 Mpx frames the
+    /// hold-out rms was 0.145 / 0.203 px (mono / OSC) at `λ = 0`, **0.099 / 0.156 px at `λ = 0.5`** and 0.102 / 0.165
+    /// px at `λ = 2`. `λ = 0` interpolates the star-position noise — it lands every inlier exactly and generalizes
+    /// worst of the three — so the interpolating spline is a deliberate choice now, not what a default run gets.
     pub tps_smoothing: f64,
-    /// The local distortion loop (M4c, ruling R-M4c-7): after the first
-    /// map, up to `align::LOCAL_DISTORTION_ROUNDS` rounds of re-pairing
-    /// every subject star THROUGH the current map at a widening
-    /// tolerance, fitting a corrector homography on what is left and
-    /// refitting the distortion around it. Needs a distortion model to
-    /// refit, so it is a no-op with `distortion: off`.
+    /// The local distortion loop: after the first map, up to `align::LOCAL_DISTORTION_ROUNDS` rounds of re-pairing
+    /// every subject star THROUGH the current map at a widening tolerance, fitting a corrector homography on what is
+    /// left and refitting the distortion around it. Needs a distortion model to refit, so it is a no-op with
+    /// `distortion: off`.
     pub local_distortion: bool,
     /// The resampling kernel used when a frame is warped into the reference geometry.
     pub interpolation: Interpolation,
@@ -300,13 +259,9 @@ pub struct RegistrationConfig {
     pub fail_on_max_rms: bool,
     /// The star detection cuts.
     pub detection: DetectionConfig,
-    /// Vestigial since perf tier A Task 6a: the registered artifact became
-    /// the run's REQUIRED per-frame output (Normalize/Integrate read it in
-    /// place of re-warping) and is now written unconditionally — this
-    /// field no longer gates that write. Kept in the schema/UI (the
-    /// `RegisterPanel` "Write registered frames" toggle) only because
-    /// removing it is a command-surface change out of that task's scope; it
-    /// has no observable effect any more.
+    /// Has no effect here: the registered artifact became the run's REQUIRED per-frame output (Normalize/Integrate
+    /// read it in place of re-warping) and is now written unconditionally — this field no longer gates that write.
+    /// Kept so that stored configs keep their shape.
     pub write_registered_frames: bool,
 }
 

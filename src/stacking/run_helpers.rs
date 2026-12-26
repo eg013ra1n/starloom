@@ -22,10 +22,9 @@ pub fn map_scale(map: &PixelMap, width: usize, height: usize) -> f64 {
     (a * d - b * c).abs().sqrt()
 }
 
-/// Whether a Bayer drizzle deposits each colour's own samples from the calibrated CFA mosaic (M4d Task 1, rulings
-/// R-M4d-1/2): an OSC group (`osc`) whose drizzle is on, asked to deposit each colour's own samples, AND whose lights
-/// are actually being debayered. A mono group ignores `drizzle.bayer` silently: there is no mosaic to deposit from and
-/// nothing about the run changes.
+/// Whether a Bayer drizzle deposits each colour's own samples from the calibrated CFA mosaic: an OSC group (`osc`)
+/// whose drizzle is on, asked to deposit each colour's own samples, AND whose lights are actually being debayered. A
+/// mono group ignores `drizzle.bayer` silently: there is no mosaic to deposit from and nothing about the run changes.
 ///
 /// This is drizzle's CFA deposit only. Whether a mosaic is KEPT is [`keeps_mosaic_for_measure`]'s question, and its
 /// answer is always at least this one's (every debayered OSC frame keeps its mosaic, a Bayer drizzle or not), so a
@@ -52,11 +51,11 @@ pub fn keeps_mosaic_for_measure(osc: bool, debayer_osc: bool) -> bool {
     osc && debayer_osc
 }
 
-/// The result of one [`pick_ln_anchor`] call (ruling R-M3-17 v2 + its coverage addendum, fix round 1 Important 3):
-/// `idx` is always a valid index into the slices the pick was called with: a group with `>= 3` members always gets an
-/// anchor, restoring the guarantee [`best_by_weight`] gives a non-empty candidate set. `coverage_dropped` and
-/// `sky_fallback` are `Some(count)` when the pick had to relax ITS OWN filter to reach that guarantee (fewer than 3
-/// members covered the reference geometry; or every covering member's background was non-finite or non-positive).
+/// The result of one [`pick_ln_anchor`] call: `idx` is always a valid index into the slices the pick was called with:
+/// a group with `>= 3` members always gets an anchor, restoring the guarantee [`best_by_weight`] gives a non-empty
+/// candidate set. `coverage_dropped` and `sky_fallback` are `Some(count)` when the pick had to relax ITS OWN filter
+/// to reach that guarantee (fewer than 3 members covered the reference geometry; or every covering member's
+/// background was non-finite or non-positive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchorPick {
     /// The anchor's index into the candidate slices.
@@ -67,10 +66,10 @@ pub struct AnchorPick {
     pub sky_fallback: Option<usize>,
 }
 
-/// The normalization anchor of a group (ruling R-M3-17 v2): among the members whose registered footprint covers the
-/// reference rectangle (`coverage[i] >= MIN_REFERENCE_COVERAGE`), the one [`sky_penalized_order`] ranks first. The four
-/// slices are parallel, one entry per member: the frame weights, the minimum star counts, the mean background of each
-/// frame and the covered fraction of the reference rectangle ([`crate::stacking::weights::reference_coverage`]).
+/// The normalization anchor of a group: among the members whose registered footprint covers the reference rectangle
+/// (`coverage[i] >= MIN_REFERENCE_COVERAGE`), the one [`sky_penalized_order`] ranks first. The four slices are
+/// parallel, one entry per member: the frame weights, the minimum star counts, the mean background of each frame and
+/// the covered fraction of the reference rectangle ([`crate::stacking::weights::reference_coverage`]).
 ///
 /// The coverage filter is dropped for a group where fewer than 3 members would pass it, rather than ranking among too
 /// few candidates to mean anything. When the ranking comes back empty (every admissible background non-finite or
@@ -88,12 +87,12 @@ pub fn pick_ln_anchor(
     pick_ln_anchor_among(weights, star_counts, sky, coverage, &vec![true; weights.len()])
 }
 
-/// The members a coverage-filtered pick reads, in the one order every LN path keeps (Athenaeum issue #38, Codex r2):
-/// first the eligibility (`eligible`, [`crate::stacking::weights::pick_eligible`]), then the coverage filter over the eligible
-/// members alone (`coverage[i] >= MIN_REFERENCE_COVERAGE`). The filter is dropped when fewer than 3 eligible members pass
-/// it, and the mask is then the eligible members as they are; the second value is the number that passed, `Some` only when
-/// the filter was dropped. A frame that is not eligible is never counted, so a member that is about to be filtered out
-/// cannot keep the filter alive for a group it would leave short.
+/// The members a coverage-filtered pick reads, in the one order every LN path keeps: first the eligibility
+/// (`eligible`, [`crate::stacking::weights::pick_eligible`]), then the coverage filter over the eligible members
+/// alone (`coverage[i] >= MIN_REFERENCE_COVERAGE`). The filter is dropped when fewer than 3 eligible members pass it,
+/// and the mask is then the eligible members as they are; the second value is the number that passed, `Some` only
+/// when the filter was dropped. A frame that is not eligible is never counted, so a member that is about to be
+/// filtered out cannot keep the filter alive for a group it would leave short.
 pub fn coverage_member_mask(coverage: &[f64], eligible: &[bool]) -> (Vec<bool>, Option<usize>) {
     let mask: Vec<bool> = coverage.iter().zip(eligible).map(|(&c, &e)| e && c >= MIN_REFERENCE_COVERAGE).collect();
     let passing = mask.iter().filter(|&&ok| ok).count();
@@ -104,9 +103,9 @@ pub fn coverage_member_mask(coverage: &[f64], eligible: &[bool]) -> (Vec<bool>, 
     }
 }
 
-/// [`pick_ln_anchor`] over the members `eligible` allows (Athenaeum issue #38, Codex r1: a not-measured frame is eligible
-/// only when no measured frame is, [`crate::stacking::weights::pick_eligible`]): a member that is not eligible is never
-/// ranked, counted by the coverage filter or taken by its fallback.
+/// [`pick_ln_anchor`] over the members `eligible` allows (a not-measured frame is eligible only when no measured
+/// frame is, [`crate::stacking::weights::pick_eligible`]): a member that is not eligible is never ranked, counted by
+/// the coverage filter or taken by its fallback.
 pub fn pick_ln_anchor_among(
     weights: &[FrameWeight],
     star_counts: &[usize],

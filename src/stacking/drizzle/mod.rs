@@ -1,26 +1,17 @@
-//! Drizzle stage (M3, spec §7). `geom` is the pure geometry the stage
-//! driver calls per source pixel: the reference ↔ output-grid coordinate
-//! map, a source pixel's shrunk "drop" corners, forward-mapping those
-//! corners subject → reference → output grid through a frame's `PixelMap`,
-//! exact convex-quad ∩ unit-pixel clipping (rulings R-M3-1/R-M3-2), and the
-//! 16×16 tabulated-kernel micro-drop table for the `circle`/`gaussian`
-//! kernels (R-M3-3).
+//! Drizzle stage. `geom` is the pure geometry the stage driver calls per source pixel: the reference ↔ output-grid
+//! coordinate map, a source pixel's shrunk "drop" corners, forward-mapping those corners subject → reference → output
+//! grid through a frame's `PixelMap`, exact convex-quad ∩ unit-pixel clipping, and the 16×16 tabulated-kernel
+//! micro-drop table for the `circle`/`gaussian` kernels.
 //!
-//! [`drizzle_group`] (M3 Task 3) is the stage driver itself: per plane, per
-//! included frame, it reads the whole calibrated plane once, and — for
-//! every finite non-zero, non-rejected source sample — deposits its
-//! (possibly locally-normalized) value onto the scaled output grid through
-//! the configured kernel, banded over [`DRIZZLE_BAND_ROWS`] output rows in
-//! parallel (ruling R-M3-6). `I / W` where `W > 0` is level-preserving
-//! (ruling R-M3-2); `W / max(W)` is the weight map when
+//! [`drizzle_group`] is the stage driver itself: per plane, per included frame, it reads the whole calibrated plane
+//! once, and — for every finite non-zero, non-rejected source sample — deposits its (possibly locally-normalized)
+//! value onto the scaled output grid through the configured kernel, banded over [`DRIZZLE_BAND_ROWS`] output rows in
+//! parallel. `I / W` where `W > 0` is level-preserving; `W / max(W)` is the weight map when
 //! [`DrizzleInput::write_weight_map`] is on.
 //!
-//! M4d Task 1 (ruling R-M4d-2) adds Bayer drizzle: with a
-//! [`DrizzleFrame::cfa`] source, every output plane is deposited from the
-//! frame's ONE calibrated CFA mosaic and a source pixel only reaches the
-//! plane of its own colour ([`geom::cfa_plane_of`]) — registration,
-//! weights, rejection and LN are untouched, all still the debayered run's
-//! in reference geometry.
+//! Bayer drizzle: with a [`DrizzleFrame::cfa`] source, every output plane is deposited from the frame's ONE
+//! calibrated CFA mosaic and a source pixel only reaches the plane of its own colour ([`geom::cfa_plane_of`]) —
+//! registration, weights, rejection and LN are untouched, all still the debayered run's in reference geometry.
 
 pub mod geom;
 pub mod phase_table;
@@ -48,31 +39,26 @@ use crate::stacking::rej::RejBitmap;
 
 pub use crate::stacking::config::DrizzleKernel;
 
-/// Output rows processed per parallel band (ruling R-M3-6). The last band
-/// of a group is shorter when `out_height` is not a multiple of this.
+/// Output rows processed per parallel band. The last band of a group is shorter when `out_height` is not a multiple
+/// of this.
 pub const DRIZZLE_BAND_ROWS: usize = 512;
 
-/// One included frame's plane data, weights and per-frame normalization —
-/// everything [`drizzle_group`] needs to deposit it, already resolved by
-/// the caller (`stacking::run`, a later task).
+/// One included frame's plane data, weights and per-frame normalization — everything [`drizzle_group`] needs to
+/// deposit it, already resolved by the caller (`stacking::run`).
 pub struct DrizzleFrame<'a> {
-    /// The calibrated frame on disk (f32, 1 or 3 planes) — its OWN native
-    /// geometry, read from the file itself (B1, M3 final fix wave): since
-    /// the 2026-09-10 owner decision grouping is camera-agnostic, a group's
-    /// members may differ in native geometry from the run's reference (and
-    /// from each other) — `drizzle_group` only requires `channels` to
-    /// match `DrizzleInput::channels`; `map` (subject → reference) carries
-    /// every frame correctly onto the shared output grid regardless of its
-    /// own width/height.
+    /// The calibrated frame on disk (f32, 1 or 3 planes) — its OWN native geometry, read from the file itself:
+    /// grouping does not look at the camera, so a group's members may differ in native geometry from the run's
+    /// reference (and from each other) — `drizzle_group` only requires `channels` to match `DrizzleInput::channels`;
+    /// `map` (subject → reference) carries every frame correctly onto the shared output grid regardless of its own
+    /// width/height.
     pub path: &'a Path,
     /// Subject → reference mapping (registration v2's `PixelMap`).
     pub map: &'a PixelMap,
     /// Per-plane normalized weight; ignored (treated as `1.0`) when
     /// [`DrizzleInput::use_weights`] is `false`.
     pub weight: &'a [f64],
-    /// Per-plane global OUTPUT normalization pair — the fallback ruling
-    /// R-M3-5 uses whenever local normalization is off, unavailable for
-    /// this run, or this frame has no LN grids.
+    /// Per-plane global OUTPUT normalization pair — the fallback used whenever local normalization is off,
+    /// unavailable for this run, or this frame has no LN grids.
     pub output_pair: &'a [NormalizationPair],
     /// Per-channel local-normalization grids in reference geometry, when
     /// LN ran for this frame (`None` otherwise — a frame with no sidecar
@@ -83,27 +69,20 @@ pub struct DrizzleFrame<'a> {
     pub rej: Option<&'a Path>,
     /// The calibrated CFA mosaic this frame deposits from under Bayer drizzle, when set.
     ///
-    /// M4d Task 1 (ruling R-M4d-2): Bayer drizzle. When set, EVERY output
-    /// plane is deposited from this ONE single-plane calibrated CFA mosaic
-    /// instead of from `path`'s interpolated planes, and a source pixel
-    /// only reaches the plane of its own colour
-    /// ([`geom::cfa_plane_of`]). Requires a 3-channel group; `None` is the
-    /// debayered deposit M1–M4c always did.
+    /// Bayer drizzle. When set, EVERY output plane is deposited from this ONE single-plane calibrated CFA mosaic
+    /// instead of from `path`'s interpolated planes, and a source pixel only reaches the plane of its own colour
+    /// ([`geom::cfa_plane_of`]). Requires a 3-channel group; `None` is the debayered deposit.
     ///
-    /// Everything else stays the DEBAYERED run's, in reference geometry:
-    /// the `map`, the weights, the `.rej` lookup and the LN grids (math
-    /// §6.4 — "alignment data still come from the registration of the
-    /// debayered frame"). The mosaic and the debayered frame share one
-    /// geometry by construction (the debayer runs at native resolution),
-    /// so the same `map` carries both.
+    /// Everything else stays the DEBAYERED run's, in reference geometry: the `map`, the weights, the `.rej` lookup
+    /// and the LN grids ("alignment data still come from the registration of the debayered frame"). The mosaic and
+    /// the debayered frame share one geometry by construction (the debayer runs at native resolution), so the same
+    /// `map` carries both.
     pub cfa: Option<CfaSource<'a>>,
 }
 
-/// The calibrated CFA mosaic one frame deposits from under Bayer drizzle
-/// (M4d Task 1, ruling R-M4d-2): the `calibrated_mosaic` artifact's path
-/// and the mosaic's phase-corrected pattern (the same value the debayer
-/// itself was given, so the two can never disagree about which pixel is
-/// red).
+/// The calibrated CFA mosaic one frame deposits from under Bayer drizzle: the `calibrated_mosaic` artifact's path and
+/// the mosaic's phase-corrected pattern (the same value the debayer itself was given, so the two can never disagree
+/// about which pixel is red).
 #[derive(Debug, Clone, Copy)]
 pub struct CfaSource<'a> {
     /// Path of the calibrated CFA mosaic file (single plane).
@@ -117,19 +96,16 @@ pub struct DrizzleInput<'a> {
     /// Included frames only, in the engine's own order — no min-weight
     /// filtering happens here, the caller already did it.
     pub frames: &'a [DrizzleFrame<'a>],
-    /// Reference geometry (the group's un-scaled width/height/channels):
-    /// the output grid is this, scaled by `scale`; the `.rej` rejection
-    /// bitmaps and the LN grids are in this geometry too. B1 (M3 final fix
-    /// wave): a frame in `frames` no longer needs to match this — only its
-    /// own `channels` must match `channels` below; its own native geometry
-    /// is read from the file (see [`DrizzleFrame::path`]'s doc).
+    /// Reference geometry (the group's un-scaled width/height/channels): the output grid is this, scaled by `scale`;
+    /// the `.rej` rejection bitmaps and the LN grids are in this geometry too. A frame in `frames` no longer needs to
+    /// match this — only its own `channels` must match `channels` below; its own native geometry is read from the
+    /// file (see [`DrizzleFrame::path`]'s doc).
     pub width: usize,
     /// Reference height in pixels.
     pub height: usize,
     /// Number of planes (1 mono, 3 colour).
     pub channels: usize,
-    /// Output-grid multiplier (ruling R-M3-10: 1, 2 or 3 — not enforced
-    /// here, the plan gate is the range check).
+    /// Output-grid multiplier (1, 2 or 3 — not enforced here, the plan gate is the range check).
     pub scale: u32,
     /// The drop's side as a fraction of an input pixel (the drizzle `pixfrac`; dimensionless).
     pub drop_shrink: f64,
@@ -149,25 +125,19 @@ pub struct DrizzleInput<'a> {
     pub write_weight_map: bool,
     /// Whether to count, per output pixel and plane, the frames that contributed there.
     ///
-    /// Plan 6b-3 D9 (spec §5.8): count, per output pixel and plane, the
-    /// frames whose deposit raised `W` there, into [`DrizzleOutput::coverage`].
-    /// Counted by comparing each band's `W` before and after the frame's
-    /// deposit, so `deposit_band` is untouched; a drop whose weight is below
-    /// `W`'s f32 resolution at that pixel is not counted.
+    /// Count, per output pixel and plane, the frames whose deposit raised `W` there, into
+    /// [`DrizzleOutput::coverage`]. Counted by comparing each band's `W` before and after the frame's deposit, so
+    /// `deposit_band` is untouched; a drop whose weight is below `W`'s f32 resolution at that pixel is not counted.
     pub write_coverage: bool,
     /// Whether the statistics are measured on the master's own covered area (a grid drizzle) instead of every pixel
     /// a drop reached.
     ///
-    /// Plan 6b-3 ruling (b), fix round 1: a grid drizzle. When set, every
-    /// plane's [`DrizzleStats`] fwhm/eccentricity/noise are measured on
-    /// [`Self::stats_area`] scaled by the drizzle factor (the master's own,
-    /// already-validated covered area: the same sky as the master's
-    /// statistics, `CropRect::scaled`'s lattice model). Set with no
-    /// `stats_area` it is the DEFENSIVE arm — unreachable on a grid once the
-    /// master passed its own floor — and fails with
-    /// [`DrizzleError::BadInput`] (the caller keeps the master). Off:
-    /// the whole plane (a frame set). Either way a pixel no drop reached holds
-    /// 0 for want of data and is never read (Athenaeum issue #129).
+    /// A grid drizzle. When set, every plane's [`DrizzleStats`] fwhm/eccentricity/noise are measured on
+    /// [`Self::stats_area`] scaled by the drizzle factor (the master's own, already-validated covered area: the same
+    /// sky as the master's statistics, `CropRect::scaled`'s lattice model). Set with no `stats_area` it is the
+    /// DEFENSIVE arm — unreachable on a grid once the master passed its own floor — and fails with
+    /// [`DrizzleError::BadInput`] (the caller keeps the master). Off: the whole plane (a frame set). Either way a
+    /// pixel no drop reached holds 0 for want of data and is never read.
     pub stats_on_covered: bool,
     /// The master's covered area in MASTER pixels
     /// ([`crate::stacking::integrate::GroupOutput::measure_area`]); read only
@@ -175,28 +145,19 @@ pub struct DrizzleInput<'a> {
     pub stats_area: Option<&'a crate::stacking::crop::CoveredArea>,
     /// How the drizzled master's FWHM, eccentricity and noise are measured.
     pub measure: &'a MeasureOptions,
-    /// Injected total system RAM, in bytes, for the memory refusal (ruling R-M3-7,
-    /// ruling R-M3-12): `None` probes
-    /// [`crate::integration::band_budget::total_ram_bytes`] — the run
-    /// always passes `None`; tests inject a small value to exercise the
-    /// refusal without needing a huge geometry. The run is allowed half of the
-    /// total; when the total is unknown (the probe returns `None` too) it is
-    /// allowed a flat 4 GiB (4,294,967,296 bytes).
+    /// Injected total system RAM, in bytes, for the memory refusal: `None` probes
+    /// [`crate::integration::band_budget::total_ram_bytes`] — the run always passes `None`; tests inject a small
+    /// value to exercise the refusal without needing a huge geometry. The run is allowed half of the total; when the
+    /// total is unknown (the probe returns `None` too) it is allowed a flat 4 GiB (4,294,967,296 bytes).
     pub ram_total_bytes: Option<u64>,
-    /// Forces the exact per-pixel clip everywhere, even where Tier C item
-    /// C2's phase table would apply (ruling C-3). **The run never sets
-    /// this** — `stacking::run` passes `false` and there is no config key
-    /// for it. It exists so the `drizzle_probe` can time the two overlap
-    /// arms against each other INTERLEAVED in one process (ruling R-TA-9:
-    /// only interleaved before/after brackets are comparable on a machine
-    /// that drifts 10-15 % across a session), rather than through two
-    /// binaries or an environment variable nothing type-checks.
+    /// Forces the exact per-pixel clip everywhere, even where Tier C item C2's phase table would apply. **The run
+    /// never sets this** — `stacking::run` passes `false` and there is no config key for it. It exists so a benchmark
+    /// can time the two overlap arms in one process.
     pub force_exact_overlap_for_measurement: bool,
 }
 
-/// Per-group drizzle statistics — the `stacking_run_groups` / provenance
-/// facing summary (a later task writes this into the run's persisted
-/// record; `ts_export.rs` registration is that task's, not this one's).
+/// Per-group drizzle statistics — the `stacking_run_groups` / provenance facing summary (the caller writes this into
+/// the run's persisted record; `ts_export.rs` registration is that task's, not this one's).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -232,10 +193,9 @@ pub struct DrizzleStats {
     pub noise: Vec<f64>,
     /// Per plane, the fraction of output pixels with `W > 0`.
     pub coverage: Vec<f64>,
-    /// Time the deposit loop WAITED for a frame's input (source plane and
-    /// rejection bitmap). Task 13c L2: the next frame is read by a helper
-    /// thread while the current one deposits, so this is the part of the
-    /// read the overlap did not hide, not the read's full duration.
+    /// Time the deposit loop WAITED for a frame's input (source plane and rejection bitmap). The next frame is read
+    /// by a helper thread while the current one deposits, so this is the part of the read the overlap did not hide,
+    /// not the read's full duration.
     pub read_ms: u64,
     /// Time spent depositing frames into the output grid, in milliseconds.
     pub deposit_ms: u64,
@@ -281,10 +241,8 @@ pub enum DrizzleError {
     Cancelled,
     /// The pass would need more memory than it is allowed.
     ///
-    /// Ruling R-M3-7: `need` bytes estimated, `have` the refusal threshold
-    /// (half of a probed total, or the 4 GiB floor when the total is
-    /// unknown) — the caller (a later task) formats the user-facing
-    /// message and leaves the group's `master_path` alone.
+    /// `need` bytes estimated, `have` the refusal threshold (half of a probed total, or the 4 GiB floor when the
+    /// total is unknown) — the caller formats the user-facing message and leaves the group's `master_path` alone.
     Memory {
         /// Bytes the pass estimates it needs.
         need: u64,
@@ -326,43 +284,27 @@ impl From<IntegrationError> for DrizzleError {
     }
 }
 
-/// Peak RAM [`drizzle_group`] needs — ruling R-M3-7, AMENDED by ruling
-/// R-M3-16 (was R-M3-15 through fix round 1; renumbered B5, M3 final fix
-/// wave, which folds in two more allocations the review found still
-/// unaccounted: a second plane-sized working copy inside `measure_plane`
-/// (written for the single-pass detector's `lum` buffer, which no longer
-/// exists; the allowance is kept) — and one frame's `RejBitmap` held in RAM
-/// while `deposit_band` reads it (`channels * height * ceil(width / 64) * 8`
-/// bytes; at most one is ever live at a time — a fresh frame's bitmap
-/// replaces the last). Fix round 1's own amendment (originally R-M3-15)
-/// after review found the ORIGINAL formula under-counted real peak by up to
-/// ~75%, omitting two allocations the driver actually makes: the
-/// weight-map planes (real peak when `write_weight_map` is on — the shipped
-/// default) and `measure_plane`'s own ADU-scaled copy of the plane it is
-/// currently measuring, alive at the same time as `data`/`weight_all`/the
-/// last `i_buf`/`w_buf`. The full accounting: the `channels` output-data
-/// planes plus the one `I`/`W` accumulator pair alive at a time
-/// (`(channels + 2) * out_w * out_h * 4` bytes); the `channels` weight-map
-/// planes when `write_weight_map` is set (`channels * out_w * out_h * 4`);
-/// `measure_plane`'s scaled copy (`out_w * out_h * 4`); the detector's own
-/// `lum` copy of that same plane (`out_w * out_h * 4`); one full-resolution
-/// source plane in RAM (`width * height * 4`); when `ln` is set, two more
-/// reference-geometry planes for the per-frame `A`/`B` grids
-/// (`2 * width * height * 4`); and, when `use_rejection` is set, one
-/// reference-geometry `RejBitmap`, two of them under the same prefetch
-/// (`2 * channels * height * ceil(width / 64) * 8`); and, when `write_coverage`
-/// is set, `(channels + 1)` count planes (`(channels + 1) * out_w * out_h * 4`:
-/// the kept planes plus the one being counted).
+/// Peak RAM [`drizzle_group`] needs. It counts a second plane-sized working copy inside `measure_plane` (written for
+/// the single-pass detector's `lum` buffer, which no longer exists; the allowance is kept), and one frame's
+/// `RejBitmap` held in RAM while `deposit_band` reads it (`channels * height * ceil(width / 64) * 8` bytes; at most
+/// one is ever live at a time — a fresh frame's bitmap replaces the last); the weight-map planes (the real peak when
+/// `write_weight_map` is on, the default); and `measure_plane`'s own ADU-scaled copy of the plane it is currently
+/// measuring, alive at the same time as `data`/`weight_all`/the last `i_buf`/`w_buf`. The full accounting: the
+/// `channels` output-data planes plus the one `I`/`W` accumulator pair alive at a time (`(channels + 2) * out_w *
+/// out_h * 4` bytes); the `channels` weight-map planes when `write_weight_map` is set (`channels * out_w * out_h *
+/// 4`); `measure_plane`'s scaled copy (`out_w * out_h * 4`); the detector's own `lum` copy of that same plane
+/// (`out_w * out_h * 4`); one full-resolution source plane in RAM (`width * height * 4`); when `ln` is set, two more
+/// reference-geometry planes for the per-frame `A`/`B` grids (`2 * width * height * 4`); and, when `use_rejection` is
+/// set, one reference-geometry `RejBitmap`, two of them under the same prefetch (`2 * channels * height * ceil(width
+/// / 64) * 8`); and, when `write_coverage` is set, `(channels + 1)` count planes (`(channels + 1) * out_w * out_h *
+/// 4`: the kept planes plus the one being counted).
 ///
-/// Not counted (plan 6b-3, in the C-22 manner): the crop copy a grid drizzle
-/// makes while measuring a plane on the covered rectangle (at most one
-/// `out_w * out_h * 4` plane, alive only inside `measure_plane`, which
-/// already holds two such copies), and the coverage-on band snapshots (one
-/// `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread). Nor are the masks
-/// of the reached pixels (one byte per output pixel and plane) and the masked
-/// copy the noise is read from: the copy lives while the planes are measured,
-/// when the `I`/`W` pair counted above is gone, and an earlier plane's mask is
-/// an eighth of one plane's pair.
+/// Not counted (in the C-22 manner): the crop copy a grid drizzle makes while measuring a plane on the covered
+/// rectangle (at most one `out_w * out_h * 4` plane, alive only inside `measure_plane`, which already holds two such
+/// copies), and the coverage-on band snapshots (one `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread). Nor
+/// are the masks of the reached pixels (one byte per output pixel and plane) and the masked copy the noise is read
+/// from: the copy lives while the planes are measured, when the `I`/`W` pair counted above is gone, and an earlier
+/// plane's mask is an eighth of one plane's pair.
 pub fn estimate_memory_bytes(
     width: usize,
     height: usize,
@@ -703,13 +645,10 @@ fn deposit_tabulated(
     }
 }
 
-/// Per plane, per included frame, banded forward deposition (rulings
-/// R-M3-1..R-M3-7): allocates the `I`/`W` output-geometry accumulators,
-/// reads each frame's plane once, resolves its rejection bitmap and/or LN
-/// grids, and deposits every source pixel's drop through
-/// `deposit_band` — banded over [`DRIZZLE_BAND_ROWS`] output rows in
-/// parallel on `pool`. Refuses up front (ruling R-M3-7) before any
-/// output-geometry allocation happens.
+/// Per plane, per included frame, banded forward deposition: allocates the `I`/`W` output-geometry accumulators,
+/// reads each frame's plane once, resolves its rejection bitmap and/or LN grids, and deposits every source pixel's
+/// drop through `deposit_band` — banded over [`DRIZZLE_BAND_ROWS`] output rows in parallel on `pool`. Refuses up
+/// front before any output-geometry allocation happens.
 pub fn drizzle_group(
     input: &DrizzleInput<'_>,
     pool: &rayon::ThreadPool,

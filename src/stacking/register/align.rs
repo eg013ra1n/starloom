@@ -1,8 +1,6 @@
-//! Subject → reference alignment (spec §3.2–3.3, §3.6): a quad-matched
-//! seed (or, from M4b, a seed handed in from the two frames' plate solves
-//! — see [`super::wcs_seed`]), KD-tree correspondences, RANSAC on the
-//! configured linear model, a σ-weighted refit, optional polynomial
-//! distortion and the QA gates. Pure geometry over star lists; no I/O.
+//! Subject → reference alignment: a quad-matched seed (or a seed handed in from the two frames' plate solves — see
+//! [`super::wcs_seed`]), KD-tree correspondences, RANSAC on the configured linear model, a σ-weighted refit, optional
+//! polynomial distortion and the QA gates. Pure geometry over star lists; no I/O.
 
 use std::fmt;
 
@@ -23,36 +21,26 @@ use crate::geometry::{
     TPS_MAX_NODES, TPS_MIN_NODES,
 };
 
-/// The version of what [`align`] returns for an unchanged star list, folded
-/// into the registration stage hash (`alignVersion`,
-/// `stacking::config::registration_subtree`; robust quad seed RQ-5) because
-/// no config field moves when the seed or the acceptance gate does. Policy:
-/// one bump per merged plan that changes what `align` returns for the same
-/// star lists, whatever the number of changes in it — the robust quad seed
-/// and the coverage gate share version 1; version 2 is the quad seed's retry
-/// on the brightest stars of each list (issue #4), which registers frames
-/// whose whole lists gave no seed and leaves every other frame's bits; version 3 is registration's star list reading
-/// the fits flagged clipped beside the block and applying no absolute amplitude cut (Athenaeum #37), which changes the
-/// stars a map is fitted on and so its bits; version 4 is that list with no cut on a star's shape (Athenaeum #86), which
-/// registers evenly trailed frames and changes the stars a map is fitted on. A bump re-registers every set once and re-normalizes and re-integrates
-/// what reads it.
+/// The version of what [`align`] returns for an unchanged star list, folded into the registration stage hash
+/// (`alignVersion`, `stacking::config::registration_subtree`) because no config field moves when the seed or the
+/// acceptance gate does. Version 1 is the robust quad seed and the coverage gate; version 2 is the quad seed's retry
+/// on the brightest stars of each list, which registers frames whose whole lists gave no seed and leaves every other
+/// frame's bits; version 3 is registration's star list reading the fits flagged clipped beside the block and applying
+/// no absolute amplitude cut, which changes the stars a map is fitted on and so its bits; version 4 is that list with
+/// no cut on a star's shape, which registers evenly trailed frames and changes the stars a map is fitted on. A bump
+/// re-registers every set once and re-normalizes and re-integrates what reads it.
 pub const ALIGN_VERSION: u32 = 4;
 /// Quad-ratio tolerance of the seed matcher (the plate solver's default).
 pub const QUAD_TOLERANCE: f64 = 0.007;
 /// RANSAC and the QA gates need at least this many inliers.
 pub const MIN_INLIERS: usize = 8;
-/// A linear scale outside this range fails the frame (spec §3.6). M4b:
-/// derived from the shared [`SCALE_TOLERANCE`] rather than a second literal
-/// — bit-identical to the old `(0.8, 1.25)` tuple (`1.0 / 1.25 == 0.8`
-/// exactly in `f64`; pinned by
-/// `tests::scale_range_matches_the_tolerance_constant`), so every existing
-/// test that pins this gate keeps passing unchanged.
+/// A linear scale outside this range fails the frame. Derived from the shared [`SCALE_TOLERANCE`]: `(0.8, 1.25)`.
 pub const SCALE_RANGE: (f64, f64) = (1.0 / SCALE_TOLERANCE, SCALE_TOLERANCE);
 /// `model: auto` — homography from this many correspondences …
 pub const AUTO_HOMOGRAPHY_MIN: usize = 30;
 /// … affine from this many, similarity below.
 pub const AUTO_AFFINE_MIN: usize = 12;
-/// `distortion: auto` needs this many refit inliers (spec §3.3).
+/// `distortion: auto` needs this many refit inliers.
 pub const AUTO_DISTORTION_MIN_INLIERS: usize = 200;
 /// `distortion: auto` also requires the inliers' convex hull to cover this
 /// fraction of the matched pairs' hull (the RANSAC overlap index — a
@@ -64,22 +52,18 @@ pub const AUTO_DISTORTION_MIN_OVERLAP: f64 = 0.6;
 /// nothing about the rest of the frame — on the real data the low-coverage
 /// OSC subject scores 0.5, the well-covered ones 0.69–1.0.
 pub const AUTO_DISTORTION_MIN_REGULARITY: f64 = 0.6;
-/// Refit clipping (spec §3.2 step 4).
+/// Refit clipping.
 pub const CLIP_SIGMA: f64 = 3.0;
 /// Joint fits: the second round's affine correction is ≈ identity and
 /// only re-centres the polynomial around the re-balanced linear model.
 pub const DISTORTION_ROUNDS: usize = 2;
-/// A thin-plate spline needs this many refit inliers before it is fitted
-/// at all (M4c Task 4, the plan's `4 · MIN_INLIERS`). Below it the spline
-/// would interpolate a handful of stars and say nothing whatsoever about
-/// the rest of the frame, so the linear model is kept instead — the same
-/// stance `min_pairs_for` takes for the polynomial arm, at the scale a
-/// LOCAL model needs.
+/// A thin-plate spline needs this many refit inliers before it is fitted at all (the plan's `4 · MIN_INLIERS`). Below
+/// it the spline would interpolate a handful of stars and say nothing whatsoever about the rest of the frame, so the
+/// linear model is kept instead — the same stance `min_pairs_for` takes for the polynomial arm, at the scale a LOCAL
+/// model needs.
 pub const TPS_MIN_INLIERS: usize = 4 * MIN_INLIERS;
 
-/// What a frame's distortion layer actually turned out to be — the third
-/// state `Option<u8>` could not carry once M4c added a model with no
-/// order (ruling R-M4c-6).
+/// What a frame's distortion layer actually turned out to be — a polynomial has an order, a spline has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DistortionFit {
     /// No distortion layer: the linear model alone.
@@ -123,9 +107,8 @@ pub enum AlignError {
     },
     /// The quad matcher found too few matches to seed a transform.
     ///
-    /// M4b: `after_wcs` marks a quad-seed failure that followed a
-    /// plate-solve seed the aligner had already tried and refused — the
-    /// frame's stored reason would otherwise lose that fact entirely.
+    /// `after_wcs` marks a quad-seed failure that followed a plate-solve seed the aligner had already tried and
+    /// refused — the frame's stored reason would otherwise lose that fact entirely.
     NoSeed {
         /// Quad matches the matcher found (too few to seed a transform).
         matches: usize,
@@ -146,12 +129,10 @@ pub enum AlignError {
     Degenerate,
     /// The fitted linear scale lies outside the acceptance window.
     ///
-    /// M4b: `expected` is the scale ratio the gate was centred on (1.0 for
-    /// a same-scale set, the frame's own `pixel_scale / reference scale`
-    /// otherwise — see [`super::scale_gate_for`]). The applied window is
-    /// `expected` ± [`SCALE_TOLERANCE`], which is what [`fmt::Display`]
-    /// prints, so the message names the gate the frame was actually judged
-    /// against rather than a constant that may not have been used.
+    /// `expected` is the scale ratio the gate was centred on (1.0 for a same-scale set, the frame's own `pixel_scale
+    /// / reference scale` otherwise — see [`super::scale_gate_for`]). The applied window is `expected` ±
+    /// [`SCALE_TOLERANCE`], which is what [`fmt::Display`] prints, so the message names the gate the frame was
+    /// actually judged against rather than a constant that may not have been used.
     ScaleOutOfRange {
         /// The fitted linear scale (subject to reference, unitless).
         scale: f64,
@@ -167,9 +148,8 @@ pub enum AlignError {
     },
     /// The map's inliers cover too small a share of the overlap.
     ///
-    /// RQ-10: the map's inliers cover `coverage` of the cells of the 4 x 4
-    /// grid over the overlap that hold an eligible star the judged map
-    /// pairs, `cells` of them (see [`coverage`]), under [`MIN_COVERAGE`].
+    /// The map's inliers cover `coverage` of the cells of the 4 x 4 grid over the overlap that hold an eligible star
+    /// the judged map pairs, `cells` of them (see [`coverage`]), under [`MIN_COVERAGE`].
     LowCoverage {
         /// Share (0 to 1) of the eligible grid cells the inliers cover.
         coverage: f64,
@@ -223,26 +203,22 @@ impl fmt::Display for AlignError {
 
 impl std::error::Error for AlignError {}
 
-/// Where an alignment's initial transform came from (M4b, ruling
-/// R-M4b-3). It rides in [`Alignment`] and in [`model_name`] so a stored
+/// Where an alignment's initial transform came from. It rides in [`Alignment`] and in [`model_name`] so a stored
 /// `registration_results.model` says which of the two produced the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedKind {
-    /// The quad matcher over both star lists (the M1–M4a path).
+    /// The quad matcher over both star lists.
     Quads,
     /// A transform handed in by the caller, built from the two frames'
     /// stored plate solves.
     Wcs,
 }
 
-/// Which seed [`align`] tries FIRST when the caller hands it a hint (M4b,
-/// ruling R-T6-9). Either way the other one is the fallback, so a hint is
-/// never the only thing standing between a frame and its alignment — and
-/// neither is the quad matcher.
+/// Which seed [`align`] tries FIRST when the caller hands it a hint. Either way the other one is the fallback, so a
+/// hint is never the only thing standing between a frame and its alignment — and neither is the quad matcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SeedPolicy {
-    /// The M1 order, byte-identical for every frame the quads carry: the
-    /// quad matcher leads and the hint is only reached when it fails.
+    /// The quad matcher leads and the hint is only reached when it fails.
     #[default]
     QuadFirst,
     /// The hint leads. For a frame whose own pixel scale says a real step
@@ -259,19 +235,16 @@ pub struct Alignment {
     pub map: PixelMap,
     /// The linear model that was fitted (similarity, affine or homography).
     pub model: LinearKind,
-    /// Which distortion layer the frame ended up with (M4c): none, a
-    /// polynomial of that order, or a thin-plate spline.
+    /// Which distortion layer the frame ended up with: none, a polynomial of that order, or a thin-plate spline.
     pub distortion: DistortionFit,
-    /// Which seed produced the initial transform (M4b).
+    /// Which seed produced the initial transform.
     pub seed: SeedKind,
     /// Quad matches behind a [`SeedKind::Quads`] seed; 0 for a WCS seed,
     /// which pairs nothing to arrive at its transform.
     pub seed_matches: usize,
-    /// Correspondences in the final pairing (the seed's, the step-4b
-    /// re-paired set, or — after a KEPT local distortion round (M4c) —
-    /// that round's own widened pairing, since that is the population
-    /// [`Alignment::inliers`] and [`Alignment::inlier_ratio`] came out
-    /// of).
+    /// Correspondences in the final pairing (the seed's, the step-4b re-paired set, or — after a KEPT local
+    /// distortion round — that round's own widened pairing, since that is the population [`Alignment::inliers`] and
+    /// [`Alignment::inlier_ratio`] came out of).
     pub pairs: usize,
     /// Growth of the correspondence count from the re-pairing pass through
     /// the refit model (0 when the seed already paired the field, or when
@@ -301,23 +274,19 @@ pub struct Alignment {
     pub overlap: f64,
     /// Share of the cells of a 4 × 4 grid over the frame that hold at least one inlier (0 to 1, unitless).
     pub regularity: f64,
-    /// How much of the paired overlap the refit inliers cover (RQ-10,
-    /// [`coverage`]): at least [`MIN_COVERAGE`] for any frame that registered.
+    /// How much of the paired overlap the refit inliers cover ([`coverage`]): at least [`MIN_COVERAGE`] for any frame
+    /// that registered.
     pub coverage: f64,
     /// RANSAC samples drawn for the final linear fit.
     pub ransac_iterations: usize,
     /// Sigma-clip rounds inside the weighted refit (at most 5).
     pub refit_rounds: usize,
-    /// Rounds of the local distortion loop whose corrector was actually
-    /// FITTED (M4c, ruling R-M4c-7; semantics settled by R-T4-1): the
-    /// round's re-pairing produced at least [`MIN_INLIERS`]
-    /// correspondences AND its corrector's RANSAC succeeded. A round that
-    /// then CONVERGED counts — it did the work and found nothing left to
-    /// fix; a round the pairing or the RANSAC ended before a corrector
-    /// existed does not. Bounded by
-    /// [`super::local_loop::LOCAL_DISTORTION_ROUNDS`]; 0 when
-    /// `registration.localDistortion` is off, which is the default, and 0
-    /// when there is no distortion layer for the loop to refit.
+    /// Rounds of the local distortion loop whose corrector was actually FITTED: the round's re-pairing produced at
+    /// least [`MIN_INLIERS`] correspondences AND its corrector's RANSAC succeeded. A round that then CONVERGED counts
+    /// — it did the work and found nothing left to fix; a round the pairing or the RANSAC ended before a corrector
+    /// existed does not. Bounded by [`super::local_loop::LOCAL_DISTORTION_ROUNDS`]; 0 when
+    /// `registration.localDistortion` is off, which is the default, and 0 when there is no distortion layer for the
+    /// loop to refit.
     ///
     /// Kept separate from [`Alignment::refit_rounds`], which has always
     /// meant the σ-clip rounds inside one
@@ -363,10 +332,8 @@ pub fn auto_distortion_order(
         .then_some(3)
 }
 
-/// `registration_results.model`: the linear kind's serde name, plus
-/// `+polynomial<o>` or `+tps` when a distortion was fitted, plus `+wcs`
-/// (M4b) when the alignment started from a plate-solve seed rather than
-/// the quads.
+/// `registration_results.model`: the linear kind's serde name, plus `+polynomial<o>` or `+tps` when a distortion was
+/// fitted, plus `+wcs` when the alignment started from a plate-solve seed rather than the quads.
 ///
 /// `+wcs` stays LAST whatever the distortion is — `homography+tps+wcs`,
 /// never `homography+wcs+tps`. The frames table splits the trailing
@@ -403,12 +370,11 @@ fn min_pairs_for(order: u8) -> usize {
     (o + 1) * (o + 2)
 }
 
-/// A quad match whose quad centres lie within this many pixels of a fit's
-/// image counts as that fit's consensus (RQ-1). Absolute, not scaled by the
-/// field: the true matches of a sharp frame sit within 0.3 px of the truth.
+/// A quad match whose quad centres lie within this many pixels of a fit's image counts as that fit's consensus.
+/// Absolute, not scaled by the field: the true matches of a sharp frame sit within 0.3 px of the truth.
 pub const SEED_TOL_PX: f64 = 5.0;
-/// The consensus loop re-admits matches within this multiple of the kept
-/// set's median residual, never below [`SEED_TOL_PX`] (RQ-1 (c)).
+/// The consensus loop re-admits matches within this multiple of the kept set's median residual, never below
+/// [`SEED_TOL_PX`].
 pub const SEED_LO_MEDIAN_FACTOR: f64 = 5.0;
 /// At most this many least-squares fits behind a consensus seed.
 pub const SEED_LO_MAX_FITS: usize = 5;
@@ -502,7 +468,7 @@ fn fit_kept(
     fit_affine(&subset, image_quads, catalog_quads)
 }
 
-/// The quad seed that survives a share of false matches (RQ-1, RQ-2).
+/// The quad seed that survives a share of false matches.
 ///
 /// The plain fit over every match is today's call; a false quad match (a
 /// star pattern that recurs elsewhere in the reference) drags it 40-50 px
@@ -786,19 +752,17 @@ fn seed_affine(
     })
 }
 
-/// The coverage index's grid over the overlap (RQ-10 (b)): 4 x 4 cells.
+/// The coverage index's grid over the overlap: 4 x 4 cells.
 pub const COVERAGE_GRID: usize = 4;
-/// The grid over the reference that decides which subject stars can be
-/// judged at all (RQ-10 (a)): 16 x 16 cells.
+/// The grid over the reference that decides which subject stars can be judged at all: 16 x 16 cells.
 pub const REFERENCE_OCCUPANCY_GRID: usize = 16;
-/// A map whose inliers cover less of the overlap than this is refused
-/// (RQ-10): 12 of 16 cells on a dense, fully paired overlap.
+/// A map whose inliers cover less of the overlap than this is refused: 12 of 16 cells on a dense, fully paired
+/// overlap.
 pub const MIN_COVERAGE: f64 = 0.75;
 
-/// How much of the overlap a map's inliers cover (RQ-10 (a), (b), (c″)), in
-/// subject pixels. Returns `(coverage, cells)`: the share of the 4 x 4 grid's
-/// cells holding a *paired* eligible star that also hold an inlier, and the
-/// number of cells holding a paired eligible star.
+/// How much of the overlap a map's inliers cover, in subject pixels. Returns `(coverage, cells)`: the share of the 4
+/// x 4 grid's cells holding a *paired* eligible star that also hold an inlier, and the number of cells holding a
+/// paired eligible star.
 ///
 /// - A subject star is *eligible* when `map` lands it inside the reference
 ///   frame (no clamping into edge cells) in a 16 x 16 reference cell that
@@ -1439,9 +1403,8 @@ struct TpsOutcome {
     notes: Vec<String>,
 }
 
-/// Every inlier a node? Then one in [`TPS_HOLDOUT_STRIDE`] of them is
-/// held back from a second fit, and THAT fit's error on them is what the
-/// frame reports (ruling R-T4-4). 5 = the ruling's 80/20 split.
+/// Every inlier a node? Then one in [`TPS_HOLDOUT_STRIDE`] of them is held back from a second fit, and THAT fit's
+/// error on them is what the frame reports. 5 = an 80/20 split.
 pub const TPS_HOLDOUT_STRIDE: usize = 5;
 
 /// One distortion fit's result, as step 5 and the local distortion loop
@@ -1582,20 +1545,15 @@ pub(crate) struct SeedRefusal {
     pub reason: String,
 }
 
-/// `hint` (M4b) is an optional subject → reference transform the caller
-/// already believes — today the [`super::wcs_seed`] affine built from both
-/// frames' plate solves. It is only ever used once it has paired at least
-/// [`MIN_INLIERS`] stars within [`seed_radius_px`] of the reference's own,
-/// and `policy` says whether it leads or covers for the quad matcher
-/// (ruling R-T6-9). Whichever leads, the other gets ONE turn if it fails,
-/// and a warning records the switch. A frame with no hint takes exactly
-/// the M1 path, quad seed and error messages alike.
+/// `hint` is an optional subject → reference transform the caller already believes — today the [`super::wcs_seed`]
+/// affine built from both frames' plate solves. It is only ever used once it has paired at least [`MIN_INLIERS`]
+/// stars within [`seed_radius_px`] of the reference's own, and `policy` says whether it leads or covers for the quad
+/// matcher. Whichever leads, the other gets ONE turn if it fails, and a warning records the switch. A frame with no
+/// hint takes the quad seed's path, quad seed and error messages alike.
 ///
-/// A seed also fails when its map is not carried by the overlap (RQ-10):
-/// the last check of `fit_from_seed` is [`coverage`] against
-/// [`MIN_COVERAGE`], and a refusal takes the same one turn each way. A
-/// frame refused both ways fails with [`AlignError::LowCoverage`]; one that
-/// passes keeps the map, warnings and error texts it had before the gate.
+/// A seed also fails when its map is not carried by the overlap: the last check of `fit_from_seed` is [`coverage`]
+/// against [`MIN_COVERAGE`], and a refusal takes the same one turn each way. A frame refused both ways fails with
+/// [`AlignError::LowCoverage`]; one that passes keeps the map, warnings and error texts it had before the gate.
 ///
 /// `scale_gate` is the window the refitted linear scale must land in —
 /// [`super::scale_gate_for`] centres it on the frame's own expected ratio

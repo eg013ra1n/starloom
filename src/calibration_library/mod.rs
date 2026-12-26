@@ -1,15 +1,14 @@
-//! Calibration library: the parameter types (base) and the light-calibration math (`engine`) (Tasks 4 and 5).
+//! Calibration library: the parameter types (base) and the light-calibration math (`engine`).
 
 pub mod options;
 pub mod params;
 
-/// The version of the light-calibration math. A change to the pixel arithmetic in `light_cal` or `cosmetic` bumps
-/// it; a dependent application watches it with a tripwire test (spec SL-19).
+/// The version of the light-calibration math. A change to the pixel arithmetic in `light_cal` or `cosmetic` bumps it;
+/// a dependent application watches it with a tripwire test.
 pub const LIGHT_CAL_VERSION: u32 = 2;
 
-/// Header keywords copied verbatim from the source LIGHT frame's own
-/// on-disk cards. Categorized per spec §7 ("WCS cards, optics, DATE-OBS,
-/// session cards, BAYERPAT/XBAYROFF/YBAYROFF"):
+/// Header keywords copied verbatim from the source LIGHT frame's own on-disk cards. By category (WCS cards, optics,
+/// `DATE-OBS`, session cards, the Bayer cards):
 ///
 /// - WCS: the plate-solve solution, if the source carries one.
 /// - Optics/acquisition: the equivalent of what `build_master_cards`
@@ -18,10 +17,9 @@ pub const LIGHT_CAL_VERSION: u32 = 2;
 ///   FILTER, … — taken here directly from the raw source cards since a
 ///   calibrated light has no structured equivalent input.
 /// - Session/target: OBJECT, coordinates, site, observer.
-/// - Bayer/CFA geometry (mosaic preserved un-debayered per §2). ROWORDER
-///   belongs to this group: the CFA pattern is only interpretable together
-///   with the row direction it was declared in, so dropping it flips the
-///   phase (and the colors) of every consumer that debayers the output.
+/// - Bayer/CFA geometry (the mosaic is kept un-debayered). ROWORDER belongs to this group: the CFA pattern is only
+///   interpretable together with the row direction it was declared in, so dropping it flips the phase (and the
+///   colors) of every consumer that debayers the output.
 ///
 /// Anything not listed here (IMAGETYP, CALSTAT, the caller's provenance cards) is either
 /// replaced or freshly derived by the caller's card builder, never copied

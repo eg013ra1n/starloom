@@ -1,14 +1,13 @@
 //! Resolves the working-memory budget for banded integration.
 //!
-//! Until 2026-09-06 this was a compile-time `256 * 1024 * 1024`. Profiling
+//! This was once a compile-time `256 * 1024 * 1024`. Profiling
 //! (<https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-06-master-integration-io-profiling.md>)
-//! measured that constant costing 5.3x on a 100-frame set: it yields 105-row
-//! bands, so the reader crosses all 100 files forty times and gets 22 MB/s off
-//! a drive that sustains 243 MB/s. The budget is a property of the machine,
-//! so it is resolved from the machine.
+//! measured that constant costing 5.3x on a 100-frame set: it yields 105-row bands, so the reader crosses all 100
+//! files forty times and gets 22 MB/s off a drive that sustains 243 MB/s. The budget is a property of the machine, so
+//! it is resolved from the machine.
 
-/// The pre-2026-09-06 constant. The policy is floored here so it can never
-/// make any machine slower than it already is.
+/// The fixed budget of old versions. The policy is floored here so it can never make any machine slower than it
+/// already is.
 pub const MIN_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// 100 frames of 26 Mpx as `u16` is 5.2 GB; 8 GiB is where a large machine

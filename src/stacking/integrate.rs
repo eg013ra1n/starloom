@@ -1,11 +1,8 @@
-//! Group integration driver (spec §9.2, §6.3): the `integration:`/
-//! `normalization:` configuration, the Auto rejection rule resolved per
-//! group size, and `integrate_group` — which turns Plan 2's per-frame
-//! measurements and weights into the rejection/output normalization pairs
-//! the weighted engine (`integration::engine::integrate_stack`) needs,
-//! opens each plane through a `RegisteredSource` (spec §6.1's hybrid
-//! materialization — transforms persist, pixels do not), and folds the
-//! per-plane `StackOutput`s into one `GroupOutput`.
+//! Group integration driver: the `integration:`/ `normalization:` configuration, the Auto rejection rule resolved per
+//! group size, and `integrate_group` — which turns the per-frame measurements and weights into the rejection/output
+//! normalization pairs the weighted engine (`integration::engine::integrate_stack`) needs, opens each plane through a
+//! `RegisteredSource` (transforms persist, pixels do not), and folds the per-plane `StackOutput`s into one
+//! `GroupOutput`.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -44,7 +41,7 @@ use crate::stacking::weights::{best_by_weight, pick_eligible, star_count_ranks, 
 /// The integration settings of a stacking run: how samples are combined and rejected, the weight floor and the range
 /// limits.
 ///
-/// spec §9.2 `integration:`; every field defaulted, camelCase on the wire.
+/// The `integration` section; every field defaulted, camelCase on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -54,8 +51,8 @@ pub struct IntegrationConfig {
     pub combination: Combination,
     /// Which pixel-rejection method the master uses; `Auto` picks one by the group's frame count.
     pub rejection: RejectionChoice,
-    /// The weight floor (spec §6.2): a frame whose lowest per-channel
-    /// normalized weight falls below this is dropped from the group.
+    /// The weight floor: a frame whose lowest per-channel normalized weight falls below this is dropped from the
+    /// group.
     pub min_weight: f64,
     /// Range rejection on the raw pixel value: reject `raw <= range_low`; `None` (the default) rejects nothing for
     /// being low. A calibrated sample below zero is noise around a dark sky, and a pixel a registered frame does not
@@ -66,8 +63,7 @@ pub struct IntegrationConfig {
     pub range_high: Option<f64>,
     /// Also return per-pixel rejection maps (counts of rejected samples) with the master (default off).
     pub write_rejection_maps: bool,
-    /// Large-scale (structure-aware) pixel rejection, M4c (spec §6.2,
-    /// ruling R-M4c-4).
+    /// Large-scale (structure-aware) pixel rejection.
     #[serde(default)]
     pub large_scale: LargeScaleRejection,
 }
@@ -89,20 +85,15 @@ impl Default for IntegrationConfig {
 /// Large-scale (structure-aware) pixel rejection: removes a satellite trail or similar structure as a whole instead of
 /// leaving per-pixel speckle.
 ///
-/// spec §9.2 `integration.largeScale:` (M4c, ruling R-M4c-4). When
-/// `enabled`, integration runs TWICE: the first pass writes every included
-/// frame's per-pixel rejection bitmap, those bitmaps are filtered to the
-/// structures big enough to be real (a satellite trail, an aircraft) and
-/// grown by `growth` px, and the second pass forces exactly those samples
-/// out before any per-pixel algorithm runs — so a trail is removed as the
-/// one object it is, not as the speckle the per-pixel tests leave of it.
+/// The `integration.largeScale` section. When `enabled`, integration runs TWICE: the first pass writes every included
+/// frame's per-pixel rejection bitmap, those bitmaps are filtered to the structures big enough to be real (a
+/// satellite trail, an aircraft) and grown by `growth` px, and the second pass forces exactly those samples out
+/// before any per-pixel algorithm runs — so a trail is removed as the one object it is, not as the speckle the
+/// per-pixel tests leave of it.
 ///
-/// **One bit, no side split.** The spec's own `low`/`high` pair collapses
-/// into this single `enabled` (ruling R-M4c-4): the per-frame bitmap format
-/// is one bit per pixel — rejected or not — so it does not carry which SIDE
-/// a rejection fell on, and processing the two sides separately is not a
-/// distinction this data can express. A format bump to carry it would buy a
-/// difference no acceptance test can see.
+/// **One bit, no side split.** There is one `enabled` and no `low`/`high` pair: the per-frame bitmap format is one
+/// bit per pixel — rejected or not — so it does not carry which SIDE a rejection fell on, and processing the two
+/// sides separately is not a distinction this data can express.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -132,18 +123,14 @@ impl Default for LargeScaleRejection {
 /// The normalization settings of a stacking run: how frames are matched to the reference for the final combine and for
 /// the rejection tests, plus the local-normalization block.
 ///
-/// spec §9.2 `normalization:` — `rejection == `[`RejectionNormalization::Local`]`
-/// (M2) means `integrate_group` applies the per-frame LN grids
-/// (`GroupInput.ln`) as the rejection-normalization pair instead of a
-/// global one; a frame with no grid falls back to its own global pair (see
-/// [`integrate_planes`]'s own doc). Note the asymmetry between the two
-/// normalization axes: local *output* normalization is `local.enabled`, a
-/// boolean sibling of `output` — when it doesn't apply, `output` is still
-/// there to fall back to. Local *rejection* normalization is instead a
-/// **variant of** `RejectionNormalization` itself (`Local`), so there is no
-/// separate field left to fall back to — `stats::rejection_pair` resolves
-/// `Local` to the same pair `ScaleZeroOffset` would give it, by construction
-/// rather than by a fallback field.
+/// The `normalization` section. `rejection == `[`RejectionNormalization::Local`]` means `integrate_group` applies the
+/// per-frame LN grids (`GroupInput.ln`) as the rejection-normalization pair instead of a global one; a frame with no
+/// grid falls back to its own global pair (see [`integrate_planes`]'s own doc). Note the asymmetry between the two
+/// normalization axes: local *output* normalization is `local.enabled`, a boolean sibling of `output` — when it
+/// doesn't apply, `output` is still there to fall back to. Local *rejection* normalization is instead a **variant
+/// of** `RejectionNormalization` itself (`Local`), so there is no separate field left to fall back to —
+/// `stats::rejection_pair` resolves `Local` to the same pair `ScaleZeroOffset` would give it, by construction rather
+/// than by a fallback field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -152,18 +139,16 @@ pub struct NormalizationConfig {
     pub output: OutputNormalization,
     /// How each frame is matched to the reference for the rejection tests (default `local`).
     pub rejection: RejectionNormalization,
-    /// Informational at this layer: the estimator that produced the
-    /// stage-3 location/scale is `MeasureOptions::scale_estimator` — the
-    /// orchestrator (Plan 5) keeps the two equal.
+    /// Informational at this layer: the estimator that produced the stage-3 location/scale is
+    /// `MeasureOptions::scale_estimator` — the orchestrator keeps the two equal.
     #[cfg_attr(feature = "ts", ts(as = "crate::integration::stats::ScaleEstimatorTs"))]
     pub scale_estimator: ScaleEstimator,
-    /// Local (small-scale) normalization settings (spec §5.2, M2).
+    /// Local (small-scale) normalization settings.
     #[serde(default)]
     pub local: LocalNormalizationConfig,
 }
 
-/// How the LN scale is chosen (spec 2026-10-04 §2): derived from the LN
-/// geometry (`auto`, the default) or the stored `scale` (`fixed`).
+/// How the LN scale is chosen: derived from the LN geometry (`auto`, the default) or the stored `scale` (`fixed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -184,7 +169,7 @@ impl LnScaleMode {
     }
 }
 
-/// The star selection for the LN scale (spec 2026-10-04 §3, L-11).
+/// The star selection for the LN scale (L-11).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -205,16 +190,14 @@ impl Default for LnStarSelection {
 }
 
 impl LnStarSelection {
-    /// No selection at all: every matched pair, in rank order. Tests and the
-    /// probe's legacy arm only (P-13); never stored — it is not valid JSON.
+    /// No selection at all: every matched pair, in rank order. Tests only; never stored — it is not valid JSON.
     pub const OFF: LnStarSelection = LnStarSelection {
         min_peak_snr: f64::NEG_INFINITY,
         max_stars: u32::MAX,
     };
 }
 
-/// The LN scale's flux definition (spec 2026-10-04 §4): the PSF fit's own
-/// signal, or a common circular aperture (F1).
+/// The LN scale's flux definition: the PSF fit's own signal, or a common circular aperture (F1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -237,8 +220,7 @@ impl LnFluxEstimator {
     }
 }
 
-/// F1's circle (spec 2026-10-04 §4.1): 2 or 3 x FWHM, or 2 x FWHM with the
-/// growth-curve correction.
+/// F1's circle: 2 or 3 x FWHM, or 2 x FWHM with the growth-curve correction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -267,13 +249,10 @@ impl LnAperture {
 /// The local-normalization settings: whether each frame is matched to the reference region by region (not only by one
 /// global level and scale), and how that scale and its stars are chosen.
 ///
-/// spec §9.2 `normalization.local:` (M2). `enabled` turns LN into the
-/// OUTPUT normalization for a group; `local_scale` (a scale SPLINE over
-/// the stride grid, not just the frame-global `A`) went live in M4c
-/// (ruling R-M4c-8, `ln::scale::fit_local_scale` + `ln::a_grid`) and stays
-/// `false` by default — it only means anything while `enabled` is on;
-/// every other field is carried so the block round-trips through a stored
-/// config unchanged.
+/// The `normalization.local` section. `enabled` turns LN into the OUTPUT normalization for a group; `local_scale` (a
+/// scale SPLINE over the stride grid, not just the frame-global `A`, `ln::scale::fit_local_scale` + `ln::a_grid`)
+/// stays `false` by default — it only means anything while `enabled` is on; every other field is carried so the block
+/// round-trips through a stored config unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -283,9 +262,9 @@ pub struct LocalNormalizationConfig {
     /// The local-normalization scale, in pixels, used when `scaleMode` is `fixed`; snapped to the supported list by
     /// `resolve_config`. Read only by `ln::resolve_scale`.
     pub scale: u32,
-    /// How the scale is chosen: derived from the geometry or taken from `scale`. `None` only on a document stored
-    /// before 2026-10 (field-level default, so the struct's own default cannot fill it): `resolve_config` turns it
-    /// into `Some` by the legacy rule L-9.
+    /// How the scale is chosen: derived from the geometry or taken from `scale`. `None` only on a document of an old
+    /// version (field-level default, so the struct's own default cannot fill it): `resolve_config` turns it into
+    /// `Some` by the rule for old documents ([`scale_rule`](crate::stacking::ln::scale_rule)).
     #[serde(default)]
     pub scale_mode: Option<LnScaleMode>,
     /// The automatic scale is the short side of the normalization geometry divided by this (2-8), snapped to the
@@ -296,11 +275,11 @@ pub struct LocalNormalizationConfig {
     /// Whether the scale is a spline over the stride grid instead of one frame-global value (default off; only read
     /// while `enabled`).
     pub local_scale: bool,
-    /// Which matched stars set the scale (spec §3).
+    /// Which matched stars set the scale.
     pub star_selection: LnStarSelection,
-    /// Which flux the scale ratios use (spec 2026-10-04 §4.1).
+    /// Which flux the scale ratios use.
     pub flux_estimator: LnFluxEstimator,
-    /// The common aperture's circle; read only under `commonAperture` (§4.1).
+    /// The common aperture's circle; read only under `commonAperture`.
     pub aperture: LnAperture,
 }
 
@@ -323,10 +302,9 @@ impl Default for LocalNormalizationConfig {
 
 /// The user's pixel-rejection choice: `auto` or one method with its thresholds.
 ///
-/// spec §6.3: the user's rejection choice, resolved to a concrete
-/// [`Rejection`] once the group size is known.
-/// camelCase on the wire; the resolved `Rejection` persisted in master recipes
-/// stays snake_case — the two JSON shapes are not interchangeable.
+/// The user's rejection choice, resolved to a concrete [`Rejection`] once the group size is known. camelCase on the
+/// wire; the resolved `Rejection` persisted in master recipes stays snake_case — the two JSON shapes are not
+/// interchangeable.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(
@@ -368,8 +346,7 @@ pub enum RejectionChoice {
         /// Deviation units above the fitted line at which a sample is rejected.
         sigma_high: f64,
     },
-    /// Min/max clipping (M4c, ruling R-M4c-1). Defaults when chosen:
-    /// `low = 1`, `high = 1`.
+    /// Min/max clipping. Defaults when chosen: `low = 1`, `high = 1`.
     MinMax {
         /// How many of the smallest samples to drop (a count).
         low: usize,
@@ -389,8 +366,7 @@ pub enum RejectionChoice {
         /// The factor that inflates the scale below the centre, so faint samples are rejected less eagerly.
         low_relaxation: f64,
     },
-    /// Robust Chauvenet Rejection (M4c, ruling R-M4c-1). Default when
-    /// chosen: `limit = 0.5` (Chauvenet's criterion).
+    /// Robust Chauvenet Rejection. Default when chosen: `limit = 0.5` (Chauvenet's criterion).
     Rcr {
         /// The expected number of samples at least as extreme as the candidate below which it is rejected (0.5 is
         /// Chauvenet's criterion).
@@ -422,10 +398,9 @@ impl RejectionChoice {
         })
     }
 
-    /// `n < 8` → percentile 0.2/0.1; `8 ≤ n < 20` → Winsorized 4.0/3.0;
-    /// `n ≥ 20` → ESD as [`RejectionChoice::seeded`] has it (Athenaeum #78;
-    /// linear fit 5.0/3.5 before). Every other choice passes its parameters
-    /// through unchanged. Min/max and RCR are user choices only.
+    /// `n < 8` → percentile 0.2/0.1; `8 ≤ n < 20` → Winsorized 4.0/3.0; `n ≥ 20` → ESD as [`RejectionChoice::seeded`]
+    /// has it (linear fit 5.0/3.5 before). Every other choice passes its parameters through unchanged. Min/max and
+    /// RCR are user choices only.
     ///
     /// What the ESD stop means for the ladder: the sharpest frames keep their
     /// star cores, and a sample repeated in many frames (a hot pixel in
@@ -487,9 +462,8 @@ impl RejectionChoice {
     }
 }
 
-/// One frame of a group, ready to integrate: its geometry, its Plan 2
-/// measurement and weight, and the bookkeeping the group-level header
-/// (`DATE-OBS` span, exposure) needs.
+/// One frame of a group, ready to integrate: its geometry, its measurement and weight, and the bookkeeping the
+/// group-level header (`DATE-OBS` span, exposure) needs.
 pub struct StackFrame {
     /// The frame's file (a calibrated light).
     pub path: PathBuf,
@@ -503,21 +477,16 @@ pub struct StackFrame {
     pub exposure_s: f64,
     /// `DATE-OBS` as stored (ISO-8601 text), for the header's earliest/latest.
     pub date_obs: Option<String>,
-    /// The catalog frame id, for the Task 6a fallback warning only — no
-    /// other field on this type carries identity. `integrate_planes`
-    /// carries it into the `frame_id` [`MaterializedFrame`] builds, so
-    /// `RegisteredSource::open_materialized`'s fallback `warn!` (fix round
-    /// 2, ruling R-TA-6 I1) can name the frame it warped instead of
-    /// reading it verbatim.
+    /// The catalog frame id, for the fallback warning only — no other field on this type carries identity.
+    /// `integrate_planes` carries it into the `frame_id` [`MaterializedFrame`] builds, so
+    /// `RegisteredSource::open_materialized`'s fallback `warn!` can name the frame it warped instead of reading it
+    /// verbatim.
     pub frame_id: i64,
-    /// The materialized registered artifact (Task 6a, spec §3.7) — already
-    /// warped into the group's reference geometry, read verbatim by
-    /// `integrate_planes`/`normalize_frame` in place of re-warping `path`
-    /// through `map`. `None` when no fresh artifact was on disk at snapshot
-    /// time (`stacking::run::GroupMember` resolves this once, the same
-    /// `is_fresh` rule every other cached stage uses) — every reader then
-    /// falls back to the on-the-fly warp, exactly as before this field
-    /// existed.
+    /// The materialized registered artifact — already warped into the group's reference geometry, read verbatim by
+    /// `integrate_planes`/`normalize_frame` in place of re-warping `path` through `map`. `None` when no fresh
+    /// artifact was on disk at snapshot time (`stacking::run::GroupMember` resolves this once, the same `is_fresh`
+    /// rule every other cached stage uses) — every reader then falls back to the on-the-fly warp, exactly as before
+    /// this field existed.
     pub registered_path: Option<PathBuf>,
 }
 
@@ -543,32 +512,24 @@ pub struct GroupInput<'a> {
     pub normalization: &'a NormalizationConfig,
     /// Per-frame local-normalization grids, one entry per frame (`None` for a frame that has none).
     ///
-    /// M2 Task 7: per-frame local-normalization grids, indexed like `frames`
-    /// (not like a group's `included`/`frame_indices` subset) — `stacking::run`
-    /// reads these back from cached `.athln` artifacts once stage 6 has run
-    /// for the group; `None` for a frame with no sidecar (LN never ran for
-    /// it, it drives rejection only and its own `normalize_frame` call
-    /// failed, or it overlaps the LN reference on under `ln::LN_MIN_OVERLAP`
-    /// and keeps global normalization — plan 6b-3 D7). The whole field is `None` when local normalization never ran
-    /// for this group at all (disabled, or a ruling-R3-shaped fallback to
-    /// global normalization) — `integrate_group` forwards it verbatim to
-    /// `integrate_planes`, which already treats `None` the same way for
-    /// every M1 caller.
+    /// Per-frame local-normalization grids, indexed like `frames` (not like a group's `included`/`frame_indices`
+    /// subset) — `stacking::run` reads these back from cached `.athln` artifacts once stage 6 has run for the group;
+    /// `None` for a frame with no sidecar (LN never ran for it, it drives rejection only and its own
+    /// `normalize_frame` call failed, or it overlaps the LN reference on under `ln::LN_MIN_OVERLAP` and keeps global
+    /// normalization). The whole field is `None` when local normalization never ran for this group at all (disabled,
+    /// or a fallback to global normalization); `integrate_group` forwards it verbatim to `integrate_planes`, which
+    /// already treats `None` as no grid.
     pub ln: Option<&'a [Option<LnFrameGrids>]>,
     /// The run's rejection-bitmap set for this group, present when drizzle needs the survivor mask.
     ///
-    /// M3 Task 2 (spec §6.2, ruling R-M3-8): the run's per-run rejection-
-    /// bitmap set for this group, when drizzle wants the survivor mask
-    /// (`drizzle.enabled && drizzle.useRejection`) — `stacking::run` (Task
-    /// 5) creates it (sized to the INCLUDED frame count, in engine order)
-    /// before calling `integrate_group`; `None` for every other caller,
-    /// including the LN reference builder, which never writes bitmaps.
-    /// `integrate_group` checks `rej.frames()` against the post-min-weight-
-    /// drop included count before handing it to `integrate_planes`.
+    /// The run's per-run rejection- bitmap set for this group, when drizzle wants the survivor mask (`drizzle.enabled
+    /// && drizzle.useRejection`) — `stacking::run` creates it (sized to the INCLUDED frame count, in engine order)
+    /// before calling `integrate_group`; `None` for every other caller, including the LN reference builder, which
+    /// never writes bitmaps. `integrate_group` checks `rej.frames()` against the post-min-weight- drop included count
+    /// before handing it to `integrate_planes`.
     pub rej: Option<&'a RejBitmapSet>,
-    /// Whether the large-scale SECOND pass should write a bitmap set of its
-    /// own (`rej/<…>/pass2/`, ruling R-T3-1) — i.e. whether anything will
-    /// ever READ it.
+    /// Whether the large-scale SECOND pass should write a bitmap set of its own (`rej/<…>/pass2/`) — i.e. whether
+    /// anything will ever READ it.
     ///
     /// The only reader is the Drizzle stage, which is handed pass 2's files
     /// instead of pass 1's precisely because they describe the master it is
@@ -587,68 +548,59 @@ pub struct GroupInput<'a> {
     pub second_pass_bitmaps: bool,
     /// Whether to count, per output pixel, how many frames cover it (plane 0).
     ///
-    /// Plan 6b-3 D4, spec §5.7: keep plane 0's geometric coverage in
-    /// [`GroupOutput::coverage`] — the coverage map, and the crop's
-    /// rectangle. `false` for every caller that wants neither.
+    /// Keep plane 0's geometric coverage in [`GroupOutput::coverage`] — the coverage map, and the crop's rectangle.
+    /// `false` for every caller that wants neither.
     pub coverage_map: bool,
     /// Whether to measure the master's statistics on covered pixels only (for a grid master).
     ///
-    /// Plan 6b-3 D4 refinement (review I1): measure the master's statistics
-    /// (`master_location`, `_scale`, `_noise`, `_psf_snr`, `snr_gain`, FWHM,
-    /// eccentricity) on covered pixels only — a grid master's uncovered
-    /// pixels are 0.0 and would read as data. Implies the plane-0 count.
-    /// They are the pixels at least half the group's included frames cover
-    /// (`ceil(n / 2)`), whatever their outline, falling back to one frame when
-    /// those hold no rectangle of [`MIN_STATS_RECT_PX`] a side (final review
-    /// A1). `false` for a frame set: its statistics read every pixel at least
-    /// one frame covers (Athenaeum issue #129).
+    /// Measure the master's statistics (`master_location`, `_scale`, `_noise`, `_psf_snr`, `snr_gain`, FWHM,
+    /// eccentricity) on covered pixels only — a grid master's uncovered pixels are 0.0 and would read as data.
+    /// Implies the plane-0 count. They are the pixels at least half the group's included frames cover (`ceil(n /
+    /// 2)`), whatever their outline, falling back to one frame when those hold no rectangle of [`MIN_STATS_RECT_PX`]
+    /// a side. `false` for a frame set: its statistics read every pixel at least one frame covers.
     pub stats_on_covered: bool,
     /// The group's anchor star set per plane, as (column, row) positions in the master's pixel grid.
     ///
-    /// Plan D D1b (PD-3): the group's anchor star set, one entry per plane, in the DELIVERED grid's pixel
-    /// coordinates (`GroupInput::width` x `height`: the grid the registered frames and the master live on, which
+    /// The group's anchor star set, one entry per plane, in the DELIVERED grid's pixel coordinates
+    /// (`GroupInput::width` x `height`: the grid the registered frames and the master live on, which
     /// `stacking::run::reweigh_groups` reaches by each member's own registration map). `None` entry = the plane fell
-    /// back (PD-6); the whole field is `None` when the group was never reweighed (no aligned member, the LN reference
-    /// builder, the probes; every weight mode builds the set, PD-19 b). The master's PSF SNR and
-    /// [`GroupStats::snr_gain`] read only these stars (see [`common_psf_snr`], `paired_snr_gain`); how the integrate
-    /// side tells the two apart is `log_no_positions`.
+    /// back; the whole field is `None` when the group was never reweighed (no aligned member, the LN reference
+    /// builder, the probes; every weight mode builds the set). The master's PSF SNR and [`GroupStats::snr_gain`] read
+    /// only these stars (see [`common_psf_snr`], `paired_snr_gain`); how the integrate side tells the two apart is
+    /// `log_no_positions`.
     pub common_stars: Option<&'a [Option<Vec<(f64, f64)>>]>,
-    /// Whether the group's weights are the PSF family's ([`crate::stacking::weights::defers_weight_gate`]). Then the group's best sub is picked among
-    /// the frames that measured when one is included ([`pick_eligible`]: Athenaeum issue #38, Codex r1), never a frame under
-    /// ten voters beside them; outside the PSF family every included frame is eligible. `false` for every caller that has
-    /// no such group (the LN reference builder, the probes).
+    /// Whether the group's weights are the PSF family's ([`crate::stacking::weights::defers_weight_gate`]). Then the
+    /// group's best sub is picked among the frames that measured when one is included ([`pick_eligible`]), never a
+    /// frame under ten voters beside them; outside the PSF family every included frame is eligible. `false` for every
+    /// caller that has no such group (the LN reference builder, the probes).
     pub psf_family: bool,
 }
 
-/// [`GroupStats::snr_gain_version`] of a gain measured now: `5` = `4` read on the pixels the master and the best sub both
-/// cover, not on the largest rectangle inside them (Athenaeum issue #129); `4` = `3` read at other positions (the anchor's candidate
-/// stars, not the stars nine tenths of the frames had; Athenaeum issue #82); `3` = the one yardstick's gain (spec 5.6): the master crop
-/// and the warped best sub are each measured on their own star list by the one path (Mixed noise, the stacking star
-/// limit, no width hint), a side reads the weight-1 voters of its own list only (`whole` as stored), and a pair with a
-/// side that is not measured is not measured (gain `0.0`, reason "not measured"). `2` = the paired SNR factor `√(PSF SNR master / PSF SNR
-/// best sub)` read over the group's anchor stars only (Plan D D1b, PD-3, PD-7), both sides on one aperture
-/// correction `c`: a side at floor (i), which carries no `c`, reads with the other side's (`paired_c_stand_ins`; Plan D
-/// D1 fix r4 joined v2 before v2 shipped, so it did not bump). `1` = the same paired factor over every star of the two
-/// images (v0.7.0), each side on its own `c`. Absent (`0`) = the pre-v0.7.0 unpaired power ratio. Bump it when the
-/// formula changes again, and teach `src/components/stacking/snrGain.ts` the new value.
+/// [`GroupStats::snr_gain_version`] of a gain measured now: `5` = `4` read on the pixels the master and the best sub
+/// both cover, not on the largest rectangle inside them; `4` = `3` read at other positions (the anchor's candidate
+/// stars, not the stars nine tenths of the frames had); `3` = the master crop and the warped best sub are each
+/// measured on their own star list by the one path (Mixed noise, the stacking star limit, no width hint), a side
+/// reads the weight-1 voters of its own list only (`whole` as stored), and a pair with a side that is not measured is
+/// not measured (gain `0.0`, reason "not measured"). `2` = the paired SNR factor `√(PSF SNR master / PSF SNR best
+/// sub)` read over the group's anchor stars only, both sides on one aperture correction `c`: a side at floor (i),
+/// which carries no `c`, reads with the other side's (`paired_c_stand_ins`). `1` = the same paired factor over every
+/// star of the two images (v0.7.0), each side on its own `c`. Absent (`0`) = the pre-v0.7.0 unpaired power ratio.
 pub const SNR_GAIN_VERSION: u32 = 5;
 
-/// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
-/// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
-/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 5 = the master's
-/// statistics (noise, sky, star figures) read the covered pixels only; no pixel of the master moves (Athenaeum #129). 4 = Auto rejects by
-/// ESD, not the linear fit, from 20 frames (Athenaeum #78). 3 = no range floor by default: a sample at or below zero
-/// enters the combine (Athenaeum #72).
+/// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it
+/// enters no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens`
+/// test fails until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose. 5 = the master's
+/// statistics (noise, sky, star figures) read the covered pixels only; no pixel of the master moves. 4 = Auto rejects
+/// by ESD, not the linear fit, from 20 frames. 3 = no range floor by default: a sample at or below zero enters the
+/// combine.
 pub const INTEGRATE_VERSION: u32 = 5;
 
 /// The least number of stars the master's PSF SNR and the SNR gain are read on; their `reason` names "under 20 paired".
 const SNR_GAIN_MIN_STARS: usize = 20;
 
-/// The smallest covered rectangle (per side, px) a grid master's statistics
-/// are measured on (plan 6b-3 D4 refinement). The noise and PSF estimators
-/// need a real image: B3-spline smoothing reflects two samples past an edge
-/// (a 1-2 px row panics) and both want at least 100 samples. A narrower
-/// covered rectangle fails the group instead. The covered pixels must hold a
+/// The smallest covered rectangle (per side, px) a grid master's statistics are measured on. The noise and PSF
+/// estimators need a real image: B3-spline smoothing reflects two samples past an edge (a 1-2 px row panics) and both
+/// want at least 100 samples. A narrower covered rectangle fails the group instead. The covered pixels must hold a
 /// rectangle this large; the statistics then read all of them.
 pub const MIN_STATS_RECT_PX: usize = 16;
 
@@ -697,11 +649,11 @@ pub struct GroupStats {
     pub master_scale: Vec<f64>,
     /// Per plane, of the included frame with the highest `weight.normalized_mean`.
     pub best_sub_noise: Vec<f64>,
-    /// The master's PSF SNR per plane: over the group's anchor star set when it has one (Plan D D1b, the stars the
-    /// master matches), else over every star of the master. `best_sub_psf_snr` is the best sub's own `psf_snr` - under the
-    /// PSF weight family the anchor-compared value after the reweigh (D1w), else its Measure-time one; outside the family
-    /// (Noise / Formula / Exposure / Keyword / None) always the Measure-time whole-field figure, because no frame is weighed
-    /// on the set there (PD-19 b).
+    /// The master's PSF SNR per plane: over the group's anchor star set when it has one (the stars the master
+    /// matches), else over every star of the master. `best_sub_psf_snr` is the best sub's own `psf_snr` - under the
+    /// PSF weight family the anchor-compared value after the reweigh (D1w), else its Measure-time one; outside the
+    /// family (Noise / Formula / Exposure / Keyword / None) always the Measure-time whole-field figure, because no
+    /// frame is weighed on the set there.
     ///
     /// These two are NOT a ratio pair, and nothing divides them to get [`GroupStats::snr_gain`] (that is
     /// `paired_snr_gain`, on the stars matched in BOTH crops): `master_psf_snr` is a sum over the stars the master
@@ -713,36 +665,24 @@ pub struct GroupStats {
     pub master_psf_snr: Vec<f64>,
     /// The best sub's own PSF SNR per plane (see `master_psf_snr`; dimensionless).
     pub best_sub_psf_snr: Vec<f64>,
-    /// How many times the master's star SNR beats the best sub's, per
-    /// plane — an SNR (amplitude) factor, `√(PSF SNR master / PSF SNR best
-    /// sub)`, since PSF SNR is TFlux²/σ² (a power ratio). The two PSF SNRs
-    /// are a PAIRED measurement (`paired_snr_gain`): the best sub read
-    /// through the same registration warp the master was built from, both
-    /// measured with the same options on the same rectangle — a smoothing
-    /// interpolation lowers a warped image's noise, so a raw sub against
-    /// the master over-states the gain (2026-10-25: set 109 read 751.98×
-    /// and 777.33× for 208 and 160 frames; the ratio was a power ratio of a
-    /// warped master over a raw sub). Since v2 (Plan D D1b) TFlux is summed
-    /// over the group's anchor stars only, and only the stars matched
-    /// and usable in BOTH images: a bright clipped star, or a wider PSF's
-    /// extra flux, no longer moves the figure. Both sides also read on ONE
-    /// aperture correction `c` (v2, Plan D D1 fix r4): a side at floor (i), which
-    /// has none, reads with the other side's (`paired_c_stand_ins`), warned.
-    /// They are not
-    /// `master_psf_snr` / `best_sub_psf_snr` above, which stay each image's
-    /// own measurement. `0.0` (with a warn naming its reason) when the pair
-    /// cannot be measured: no anchor star set for the plane, or fewer
-    /// than [`SNR_GAIN_MIN_STARS`] stars paired.
+    /// How many times the master's star SNR beats the best sub's, per plane — an SNR (amplitude) factor, `√(PSF SNR
+    /// master / PSF SNR best sub)`, since PSF SNR is TFlux²/σ² (a power ratio). The two PSF SNRs are a PAIRED
+    /// measurement (`paired_snr_gain`): the best sub read through the same registration warp the master was built
+    /// from, both measured with the same options on the same rectangle — a smoothing interpolation lowers a warped
+    /// image's noise, so a raw sub against the master over-states the gain. Since v2 TFlux is summed over the group's
+    /// anchor stars only, and only the stars matched and usable in BOTH images: a bright clipped star, or a wider
+    /// PSF's extra flux, no longer moves the figure. Both sides also read on ONE aperture correction `c` (v2): a side
+    /// at floor (i), which has none, reads with the other side's (`paired_c_stand_ins`), warned. They are not
+    /// `master_psf_snr` / `best_sub_psf_snr` above, which stay each image's own measurement. `0.0` (with a warn
+    /// naming its reason) when the pair cannot be measured: no anchor star set for the plane, or fewer than
+    /// 20 stars paired.
     pub snr_gain: Vec<f64>,
-    /// Which formula [`Self::snr_gain`] was measured with:
-    /// [`SNR_GAIN_VERSION`] for the paired SNR factor above (`1` = over every
-    /// star of the two images, v0.7.0; `2` = over the stars nine tenths of the frames had;
-    /// `3` = the one yardstick: each side's own list, weight-1 voters, no width hint; `4` = the positions are the
-    /// anchor's candidate stars).
-    /// A stats document stored before v0.7.0 has no such key and reads `0`: its
-    /// `snr_gain` is the old unpaired power ratio (set 109's 751.98×), so the
-    /// Results panel shows "—" for it instead of passing it off as the same
-    /// metric; a `1` shows "—" too, "measured with an older formula".
+    /// Which formula [`Self::snr_gain`] was measured with: [`SNR_GAIN_VERSION`] for the paired SNR factor above
+    /// (`1` = over every star of the two images, v0.7.0; `2` = over the stars nine tenths of the frames had;`3` = each
+    /// side's own list, weight-1 voters, no width hint; `4` = the positions are the anchor's candidate stars). A
+    /// stats document stored before v0.7.0 has no such key and reads `0`: its `snr_gain` is the old unpaired power
+    /// ratio, so a reader should show nothing for it instead of passing it off as the same metric; a `1` shows "—"
+    /// too, "measured with an older formula".
     #[serde(default)]
     pub snr_gain_version: u32,
     /// The master's star FWHM per plane, in pixels; `None` = the master is not measured (too few voters, or a verdict
@@ -761,19 +701,15 @@ pub struct GroupStats {
     pub combine_ms: u64,
     /// Bytes read from the frame files (summed over planes and passes).
     pub bytes_read: u64,
-    /// Included frames integrated with an LN grid (M2 Task 7) — `0` when the
-    /// caller passes no grids at all (`GroupInput.ln: None`: local
-    /// normalization off for this group, or `stacking::run` never resolved
-    /// any), otherwise the count of included frames whose own `ln[i]` was
-    /// `Some`.
+    /// Included frames integrated with an LN grid — `0` when the caller passes no grids at all (`GroupInput.ln:
+    /// None`: local normalization off for this group, or `stacking::run` never resolved any), otherwise the count of
+    /// included frames whose own `ln[i]` was `Some`.
     pub ln_frames: usize,
     /// The share of all samples that large-scale rejection forced out before the second pass (a fraction, 0 to 1).
     ///
-    /// M4c Task 3: the fraction of all (frame, plane, pixel) samples the
-    /// PROCESSED bitmaps forced out before the second pass's algorithm ran
-    /// — `None` when large-scale rejection did not run for this group at
-    /// all (off, no bitmap set, or the first pass's bitmaps could not be
-    /// trusted; `stacking::run` turns the last two into a run warning).
+    /// The fraction of all (frame, plane, pixel) samples the PROCESSED bitmaps forced out before the second pass's
+    /// algorithm ran — `None` when large-scale rejection did not run for this group at all (off, no bitmap set, or
+    /// the first pass's bitmaps could not be trusted; `stacking::run` turns the last two into a run warning).
     #[serde(default)]
     pub large_scale_rejected_fraction: Option<f64>,
 }
@@ -801,34 +737,28 @@ pub struct GroupOutput {
     pub stats: GroupStats,
     /// The output normalization (scale, offset) each included frame received, per plane.
     ///
-    /// M3 Task 2: per plane (outer, `channels` long), per included frame
-    /// (inner, engine order — same order as `included`), the OUTPUT
-    /// normalization pair `integrate_planes` computed for it (the same
-    /// values it fed `StackParams::output`). Task 3's drizzle driver uses
-    /// this as the ruling-R-M3-5 fallback pair for a frame with no LN grid.
+    /// Per plane (outer, `channels` long), per included frame (inner, engine order — same order as `included`), the
+    /// OUTPUT normalization pair `integrate_planes` computed for it (the same values it fed `StackParams::output`).
+    /// The drizzle uses this as the fallback pair for a frame with no LN grid.
     pub output_pairs: Vec<Vec<NormalizationPair>>,
     /// Whether the large-scale second pass wrote a complete rejection-bitmap set of its own.
     ///
-    /// M4c Task 3, fix round 1 (ruling R-T3-1): the large-scale SECOND pass
-    /// ran AND wrote a complete rejection-bitmap set of its own
-    /// ([`RejBitmapSet::second_pass_path`]). `true` is the ONLY state in
-    /// which those files describe the master this call returned — drizzle
-    /// reads them then, and nothing else (`stacking::run`); `false` covers
-    /// both "no second pass" (the pass-1 `.rej` set still describes the
-    /// master) and "the second pass ran but its own bitmaps are missing or
-    /// incomplete", which the run turns into a drizzle skip rather than
-    /// letting drizzle trust bits that describe a different integration.
+    /// The large-scale SECOND pass ran AND wrote a complete rejection-bitmap set of its own
+    /// ([`RejBitmapSet::second_pass_path`]). `true` is the ONLY state in which those files describe the master this
+    /// call returned — drizzle reads them then, and nothing else (`stacking::run`); `false` covers both "no second
+    /// pass" (the pass-1 `.rej` set still describes the master) and "the second pass ran but its own bitmaps are
+    /// missing or incomplete", which the run turns into a drizzle skip rather than letting drizzle trust bits that
+    /// describe a different integration.
     pub second_pass_rej_ok: bool,
     /// Plane 0's per-pixel count of frames with a finite registered sample
     /// (`Some` when [`GroupInput::coverage_map`] was set). The pass whose
     /// output the master is (the second, when large-scale rejection ran)
     /// supplies it; both passes see the same geometry.
     pub coverage: Option<Vec<f32>>,
-    /// The area the master's statistics were measured on, `Some` only when
-    /// [`GroupInput::stats_on_covered`] was set (a grid master): the pixels at
-    /// least half the frames cover (one frame when those are too few), already
-    /// past [`MIN_STATS_RECT_PX`]. A grid drizzle measures its own statistics on
-    /// the same sky, this area scaled by the drizzle factor (plan 6b-3 ruling (b)).
+    /// The area the master's statistics were measured on, `Some` only when [`GroupInput::stats_on_covered`] was set
+    /// (a grid master): the pixels at least half the frames cover (one frame when those are too few), already past
+    /// [`MIN_STATS_RECT_PX`]. A grid drizzle measures its own statistics on the same sky, this area scaled by the
+    /// drizzle factor.
     pub measure_area: Option<crate::stacking::crop::CoveredArea>,
 }
 
@@ -1595,18 +1525,15 @@ pub(crate) fn integrate_planes<'g>(
     Ok((outputs, output_pairs_out))
 }
 
-/// Which frames join the stack once the min-weight floor is applied, the drop's DECISION (spec §6.2): a frame whose
-/// lowest per-channel normalized weight sits below `min_weight` never joins the
-/// stack; the reference is exempt (dropping it would leave nothing to
-/// normalize the rest against). Returns the included frame indices into
-/// `frames`, in `frames`' own order.
+/// Which frames join the stack once the min-weight floor is applied, the drop's DECISION: a frame whose lowest
+/// per-channel normalized weight sits below `min_weight` never joins the stack; the reference is exempt (dropping it
+/// would leave nothing to normalize the rest against). Returns the included frame indices into `frames`, in `frames`'
+/// own order.
 ///
-/// Extracted (M3 Task 5) so `stacking::run` can compute the SAME set BEFORE
-/// calling [`integrate_group`], to size and order a group's rejection-bitmap
-/// set to match what `integrate_group` will actually integrate — the two
-/// must never disagree about which frames survive the floor, so this is the
-/// only place the rule itself is expressed; both callers pass identical
-/// inputs and get an identical answer, deterministically.
+/// Extracted so `stacking::run` can compute the SAME set BEFORE calling [`integrate_group`], to size and order a
+/// group's rejection-bitmap set to match what `integrate_group` will actually integrate — the two must never disagree
+/// about which frames survive the floor, so this is the only place the rule itself is expressed; both callers pass
+/// identical inputs and get an identical answer, deterministically.
 pub fn included_after_min_weight(
     frames: &[StackFrame],
     reference: usize,
@@ -1627,10 +1554,9 @@ pub fn included_after_min_weight(
         .collect()
 }
 
-/// How many integration passes a group makes: how many times `integrate_planes` runs for it (M4c Task 3,
-/// ruling R-M4c-4): twice when large-scale rejection is on AND the run
-/// created a rejection-bitmap set for the group to derive the structures
-/// from (without one there is nothing to filter), once otherwise.
+/// How many integration passes a group makes: how many times `integrate_planes` runs for it: twice when large-scale
+/// rejection is on AND the run created a rejection-bitmap set for the group to derive the structures from (without
+/// one there is nothing to filter), once otherwise.
 ///
 /// The ONE place the rule is expressed — `stacking::run` calls it too, to
 /// size the Integrate stage's own progress space before `integrate_group`
@@ -1706,11 +1632,9 @@ fn build_forced_source(
     RejForcedSource::load(&paths, w, h, c).map_err(|e| IntegrationError::Decode(format!("{e:#}")))
 }
 
-/// Integrates one group, plane by plane (spec §6.1–6.3): resolves the Auto
-/// rejection rule, drops any frame below the weight floor, builds the
-/// rejection/output normalization pairs from the reference frame's
-/// measurement, and runs the weighted engine once per plane through a
-/// `RegisteredSource`. `frames.len() ≥ 3` after the drop, or this refuses.
+/// Integrates one group, plane by plane: resolves the Auto rejection rule, drops any frame below the weight floor,
+/// builds the rejection/output normalization pairs from the reference frame's measurement, and runs the weighted
+/// engine once per plane through a `RegisteredSource`. `frames.len() ≥ 3` after the drop, or this refuses.
 ///
 /// Runs on `pool`.
 #[allow(clippy::too_many_arguments)]

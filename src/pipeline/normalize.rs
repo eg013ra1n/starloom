@@ -1,11 +1,11 @@
 //! The `normalize` stage: the anchor, the LN reference, its background model and one `.athln` per frame.
 //!
 //! This mirrors Athenaeum's Normalize stage (`run_group_normalization`) for one group, without the catalog, the
-//! artifact cache and the project grid (P2-R3). Under `normalization.local.enabled`, or whenever the rejection
-//! normalization is `local` ([`ln_runs`]), it does what the run does:
+//! artifact cache and the project grid. Under `normalization.local.enabled`, or whenever the rejection normalization
+//! is `local` ([`ln_runs`]), it does what the run does:
 //!
-//! 1. the weights come from [`current_weights`] under the caller's config (P2-R21), and the stack's members are the
-//!    frames it includes that have a transform;
+//! 1. the weights come from [`current_weights`] under the caller's config, and the stack's members are the frames it
+//!    includes that have a transform;
 //! 2. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
 //!    square root of its sky ([`pick_ln_anchor_among`]); the LN reference is integrated from the best `referenceFrames`
 //!    members in that same order, with the anchor's measurement normalizing the others;
@@ -27,14 +27,14 @@
 //!
 //! The stage works from the unwarped calibrated frames and their transforms: the registered copies `register
 //! --write-registered` may have written are not read, because they hold the very pixels the warp gives and a stale
-//! copy would be used without anyone noticing (P2-R24). A frame's id inside the stage is its index among the frames it
-//! was given (the pipeline order), which stands for the catalog id Athenaeum breaks ties on (P2-R10).
+//! copy would be used without anyone noticing. A frame's id inside the stage is its index among the frames it was
+//! given (the pipeline order), which stands for the catalog id Athenaeum breaks ties on.
 //!
-//! Known divergences from Athenaeum's run: there is no project grid, so the masked reference never applies, and with it
-//! the low-overlap rule (it reads a masked reference's overlap), so this stage never writes a
+//! Known divergences from Athenaeum's run: there is no project grid, so the masked reference never applies, and with
+//! it the low-overlap rule (it reads a masked reference's overlap), so this stage never writes a
 //! [`FrameStatus::GlobalLowOverlap`] row; a group of fewer than 3 members is an error, where the run skips it; the
-//! anchor tie breaks on the frame's index in the pipeline order, where the run breaks it on the catalog id (P2-R3, P2-R10). Everything that decodes a pixel or fits a star runs on the context's
-//! pool (SL-9).
+//! anchor tie breaks on the frame's index in the pipeline order, where the run breaks it on the catalog id.
+//! Everything that decodes a pixel or fits a star runs on the context's pool.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -165,10 +165,10 @@ fn load_fits(fits_root: &Path, file: &Path) -> Vec<Vec<StarFit>> {
 /// Normalizes `frames` (calibrated plain-FITS frames `measure` has rows for and `register` has transforms for) against
 /// an LN reference built from the best of them, and writes `<work>/ln/` ([module docs](self)).
 ///
-/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed again
-/// under `cfg` ([`current_weights`], P2-R21). A frame the config includes that has no transform is an error naming it
-/// and `starloom register`; a frame with no row in `measure` is one naming `starloom measure` (P2-R24). Fewer than 3
-/// members is an error too.
+/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed
+/// again under `cfg` ([`current_weights`]). A frame the config includes that has no transform is an error naming it
+/// and `starloom register`; a frame with no row in `measure` is one naming `starloom measure`. Fewer than 3 members
+/// is an error too.
 ///
 /// When local normalization is not asked for ([`ln_runs`]) the stage does nothing: the report's status is
 /// [`NormalizeStatus::NotRequested`], no file is written and no manifest entry is left. When it is asked for and cannot
@@ -180,7 +180,7 @@ fn load_fits(fits_root: &Path, file: &Path) -> Vec<Vec<StarFit>> {
 ///
 /// The products are built in `<work>/ln.part/` and renamed into place together with the manifest entry
 /// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. Everything that decodes a
-/// pixel or fits a star runs on the context's pool (SL-9).
+/// pixel or fits a star runs on the context's pool.
 pub fn normalize(
     ctx: &Ctx<'_>,
     frames: &[PathBuf],

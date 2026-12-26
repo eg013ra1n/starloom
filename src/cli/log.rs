@@ -1,4 +1,4 @@
-//! The command's logs (P2-R19): a `tracing` registry with a stderr layer filtered by `-v`, and a JSON layer into
+//! The command's logs: a `tracing` registry with a stderr layer filtered by `-v`, and a JSON layer into
 //! `<work>/logs/<UTC stamp>-<command>.jsonl` that always takes `debug` for starloom and its two engines.
 
 use std::fs::{File, OpenOptions};

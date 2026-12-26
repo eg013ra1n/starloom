@@ -1,12 +1,9 @@
-//! A `FrameSource` over registered frames, two ways. [`RegisteredSource::open`]
-//! is the hybrid materialization of spec §0/§6.1 (transforms persist, pixels
-//! do not): each band maps its boundary back into every calibrated frame,
-//! reads only that row window, and warps it into the band. Perf tier A Task
-//! 6a added [`RegisteredSource::open_materialized`], which skips the warp
-//! entirely for a frame whose registered artifact is already on disk in the
-//! reference geometry (`register::writer::write_registered_frame` wrote it)
-//! — a plain positional read — falling back per frame to the warp above
-//! when that artifact is missing, unreadable, or the wrong size.
+//! A `FrameSource` over registered frames, two ways. [`RegisteredSource::open`] keeps the transforms and not the
+//! pixels: each band maps its boundary back into every calibrated frame, reads only that row window, and warps it
+//! into the band. [`RegisteredSource::open_materialized`] skips the warp entirely for a frame whose registered
+//! artifact is already on disk in the reference geometry (`register::writer::write_registered_frame` wrote it) — a
+//! plain positional read — falling back per frame to the warp above when that artifact is missing, unreadable, or the
+//! wrong size.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,28 +28,19 @@ pub struct RegisteredFrame {
     pub map: PixelMap,
 }
 
-/// One frame for [`RegisteredSource::open_materialized`] (Task 6a, spec
-/// §3.7/§6.1): `registered_path`, when `Some`, is a materialized registered
-/// artifact — already warped into the source's reference geometry by the
-/// SAME `warp_rows` call the on-the-fly path below uses (`register::writer::
-/// write_registered_frame`) — read verbatim, no warp, when it opens and its
-/// own `(width, height)` match the geometry this source was built with.
-/// When it does not (missing, unreadable, or the wrong size — deleted
-/// mid-run, a cleanup, a foreign file), this frame falls back to
-/// `fallback`: the calibrated frame in its OWN native geometry, warped
-/// through `map` exactly as [`RegisteredFrame`] always has, and the
-/// fallback is logged ONCE, here, at
-/// [`RegisteredSource::open_materialized`] time — never per band read —
-/// naming `frame_id` (fix round 2, ruling R-TA-6 I1) so the warning is
-/// actionable from the log alone, without a path round-trip back to the
-/// catalog.
-/// `registered_path: None` falls back the SAME way but silently: no
-/// artifact was ever expected for this frame (the caller's own freshness
-/// check found none), which is not itself a fault to warn about. A file
-/// that opens with a valid header but fails partway through a later plane
-/// read is NOT this fallback's job — that fails the whole group, same as
-/// any other corrupt input; the Register stage's own freshness check is
-/// what keeps a truncated artifact from reaching this source at all.
+/// One frame for [`RegisteredSource::open_materialized`]: `registered_path`, when `Some`, is a materialized
+/// registered artifact — already warped into the source's reference geometry by the SAME `warp_rows` call the
+/// on-the-fly path below uses (`register::writer:: write_registered_frame`) — read verbatim, no warp, when it opens
+/// and its own `(width, height)` match the geometry this source was built with. When it does not (missing,
+/// unreadable, or the wrong size — deleted mid-run, a cleanup, a foreign file), this frame falls back to `fallback`:
+/// the calibrated frame in its OWN native geometry, warped through `map` exactly as [`RegisteredFrame`] always has,
+/// and the fallback is logged ONCE, here, at [`RegisteredSource::open_materialized`] time — never per band read —
+/// naming `frame_id` so the warning is actionable from the log alone, without a path round-trip back to the catalog.
+/// `registered_path: None` falls back the SAME way but silently: no artifact was ever expected for this frame (the
+/// caller's own freshness check found none), which is not itself a fault to warn about. A file that opens with a
+/// valid header but fails partway through a later plane read is NOT this fallback's job — that fails the whole group,
+/// same as any other corrupt input; the Register stage's own freshness check is what keeps a truncated artifact from
+/// reaching this source at all.
 pub struct MaterializedFrame {
     /// The materialized registered file (already warped into the reference geometry); `None` when none is expected,
     /// so the frame is warped from `fallback` instead.
@@ -200,12 +188,10 @@ impl RegisteredSource {
         )
     }
 
-    /// Task 6a: opens every frame at the group's materialized registered
-    /// artifact when it is usable, falling back per frame (with ONE
-    /// `warn!`) to the on-the-fly warp otherwise — see
-    /// [`MaterializedFrame`]'s own doc for exactly which failures trigger
-    /// the fallback. Same contract as [`Self::open`] otherwise (empty list,
-    /// zero geometry, channel-count/`plane` validation).
+    /// Opens every frame at the group's materialized registered artifact when it is usable, falling back per frame
+    /// (with ONE `warn!`) to the on-the-fly warp otherwise — see [`MaterializedFrame`]'s own doc for exactly which
+    /// failures trigger the fallback. Same contract as [`Self::open`] otherwise (empty list, zero geometry,
+    /// channel-count/`plane` validation).
     pub fn open_materialized(
         frames: &[MaterializedFrame],
         ref_width: usize,
@@ -292,11 +278,9 @@ impl RegisteredSource {
         })
     }
 
-    /// The pool `fill_frame`'s row-parallel warp runs on (perf tier 1 Task
-    /// 2). Without one it lands on rayon's GLOBAL pool — sized by
-    /// `available_parallelism`, invisible to `image_pool` and the admission
-    /// budget — because the band workers are plain `std::thread::scope`
-    /// threads, not pool workers.
+    /// The pool `fill_frame`'s row-parallel warp runs on. Without one it lands on rayon's GLOBAL pool — sized by
+    /// `available_parallelism`, invisible to `image_pool` and the admission budget — because the band workers are
+    /// plain `std::thread::scope` threads, not pool workers.
     pub fn with_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.pool = Some(pool);
         self
@@ -308,29 +292,25 @@ impl RegisteredSource {
         self.pool.as_ref().map(|p| p.current_num_threads())
     }
 
-    /// Hands back every frame's displacement grid (ruling R-T4-6c).
+    /// Hands back every frame's displacement grid.
     ///
     /// Called from [`Drop`], which is the right moment for all three
     /// stages that warp through this type, at the granularity each of
     /// them actually opens a source:
     ///
-    /// - **integration** — one source per GROUP since ruling R-T4-7;
-    ///   `integrate_group` re-points it at each plane with
-    ///   [`RegisteredSource::set_plane`] instead of reopening, so a
-    ///   colour group builds one grid per frame, not one per frame per
-    ///   plane;
+    /// - **integration** — one source per GROUP; `integrate_group` re-points it at each plane with
+    ///   [`RegisteredSource::set_plane`] instead of reopening, so a colour group builds one grid per frame, not one
+    ///   per frame per plane;
     /// - **local normalization** — one source per FRAME, same pattern as
     ///   integration above: `ln::normalize_frame` opens it once and
     ///   re-points it at each channel with [`RegisteredSource::set_plane`]
     ///   instead of reopening, and one per member for the reference build;
     /// - and any other caller, when its own source goes out of scope.
     ///
-    /// Without it a spline map's grid would outlive the source — every
-    /// clone shares ONE cache, and the run's own `GroupMember`/
-    /// `StackFrame` clones keep that cache alive to the end of the run, so
-    /// "the source was dropped" frees nothing by itself. That is exactly
-    /// how 208 frames' inverse grids survived integration and met
-    /// drizzle's forward grids on the acceptance run.
+    /// Without it a spline map's grid would outlive the source — every clone shares ONE cache, and the run's own
+    /// `GroupMember`/ `StackFrame` clones keep that cache alive to the end of the run, so "the source was dropped"
+    /// frees nothing by itself. Without the release the inverse grids of a whole group would still be held when
+    /// drizzle builds its forward grids.
     ///
     /// A no-op for linear and polynomial maps, which have no grids, and for
     /// a `FrameKind::Materialized` entry, which has no map to release at
@@ -354,10 +334,9 @@ impl RegisteredSource {
         self.plane
     }
 
-    /// Re-points this source at another plane of the SAME frames —
-    /// `integrate_group`'s plane loop (ruling R-T4-7). Reopening instead
-    /// would re-open every reader and, since M4c, rebuild every spline
-    /// frame's displacement grid for a frame list that has not changed.
+    /// Re-points this source at another plane of the SAME frames — `integrate_group`'s plane loop. Reopening instead
+    /// would re-open every reader and rebuild every spline frame's displacement grid for a frame list that has not
+    /// changed.
     pub fn set_plane(&mut self, plane: usize) -> Result<(), IntegrationError> {
         if plane >= self.channels {
             return Err(IntegrationError::BadInput(format!(
@@ -369,8 +348,7 @@ impl RegisteredSource {
         Ok(())
     }
 
-    /// Fraction of a frame's height above which a band reads the whole
-    /// plane instead of a window (spec §6.1: 0.6).
+    /// Fraction of a frame's height above which a band reads the whole plane instead of a window (0.6).
     pub fn set_whole_threshold(&mut self, t: f64) {
         self.whole_threshold = t.clamp(0.05, 1.0);
     }

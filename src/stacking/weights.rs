@@ -1,10 +1,7 @@
-//! Frame weights, selection and reference choice (spec §4.2–4.4, math
-//! reference §1.2, §1.5, §2.5, §3.7). Weights are per channel and
-//! normalized by the group maximum per channel; the frame-level weight is
-//! the mean over channels.
-//! This module holds the weight modes, the formulas, frame selection, `best_by_weight`, the sky-penalized order and
-//! the reference-coverage estimator; the two-pass reference pick and the local-normalization field belong to the
-//! caller.
+//! Frame weights, selection and reference choice (math reference §1.2, §1.5, §2.5, §3.7). Weights are per channel and
+//! normalized by the group maximum per channel; the frame-level weight is the mean over channels. This module holds
+//! the weight modes, the formulas, frame selection, `best_by_weight`, the sky-penalized order and the
+//! reference-coverage estimator; the two-pass reference pick and the local-normalization field belong to the caller.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,10 +72,10 @@ pub struct WeightInput<'a> {
     pub exposure_s: Option<f64>,
     /// The configured keyword's value, for `WeightMode::Keyword`.
     pub keyword_value: Option<f64>,
-    /// The user keeps this frame (Athenaeum #29 part 2): the gross bars and the four caps (FWHM, eccentricity,
-    /// elongation, stars) are waived for it, in the selection ([`select_frames`]) and in the weights (a gross frame that
-    /// is kept sets the weight maximum like any frame, [`compute_group_weights`]). Keeping never waives the manual
-    /// exclusion, a missing weight, or the weight gate.
+    /// The user keeps this frame: the gross bars and the four caps (FWHM, eccentricity, elongation, stars) are waived
+    /// for it, in the selection ([`select_frames`]) and in the weights (a gross frame that is kept sets the weight
+    /// maximum like any frame, [`compute_group_weights`]). Keeping never waives the manual exclusion, a missing
+    /// weight, or the weight gate.
     pub kept: bool,
 }
 
@@ -168,9 +165,9 @@ fn formula_ranges(inputs: &[WeightInput], excluded: &[bool], nch: usize) -> Vec<
 }
 
 /// Whether the channel's frame is PSF-measured: its star list gave both the FWHM and the eccentricity (a frame under
-/// [`crate::stacking::measure`]'s minimum voters has neither: `None`, spec 5.2) and it has at least one accepted fit not
-/// flagged saturated (Plan A Task 8 fix wave, review M-3). Without them the channel is out of the formula's FWHM and
-/// eccentricity terms; a 0.0 is never read as the sharpest, roundest frame.
+/// [`crate::stacking::measure`]'s minimum voters has neither: `None`) and it has at least one accepted fit not
+/// flagged saturated. Without them the channel is out of the formula's FWHM and eccentricity terms; a 0.0 is never
+/// read as the sharpest, roundest frame.
 pub fn psf_measured(ch: &ChannelMeasurement) -> bool {
     psf_figures(ch).is_some()
 }
@@ -311,10 +308,9 @@ pub fn compute_weights(
 /// gross bar ([`gross_fault`] under `selection`) sets no maximum (nor a [`WeightMode::Formula`] range), as a frame in
 /// `excluded` does not, and its weight is 0 on every channel. A grossly trailed frame's raw weight can be the group's
 /// largest (its streaks hold the light of round stars), and the 5 % floor ([`weight_gate`]) would then drop healthy
-/// frames; selection drops the gross frame itself under every weight mode ([`select_frames`]), and a path that keeps it
-/// in the stack anyway (a manual reference pin) gives it no weight, never a normalized weight over 1. Athenaeum #29: this
-/// is the path Athenaeum's run gave a frame its catalog had judged trailed (removed there with the catalog read). A frame
-/// the user keeps ([`WeightInput::kept`]) is no gross frame here: it sets the maximum and weighs like any other.
+/// frames; selection drops the gross frame itself under every weight mode ([`select_frames`]), and a path that keeps
+/// it in the stack anyway (a manual reference pin) gives it no weight, never a normalized weight over 1. A frame the
+/// user keeps ([`WeightInput::kept`]) is no gross frame here: it sets the maximum and weighs like any other.
 pub fn compute_group_weights(
     inputs: &[WeightInput],
     mode: WeightMode,
@@ -377,9 +373,9 @@ fn not_measured_sets_no_maximum(
     }
 }
 
-/// The thresholds that exclude a frame from its group: a weight floor, optional limits on FWHM, eccentricity and
-/// star count, and the two gross bars on the frame's own Measure (grossly trailed, grossly defocused; Athenaeum #29,
-/// [`gross_fault`]). A stored config that lacks a field reads its default.
+/// The thresholds that exclude a frame from its group: a weight floor, optional limits on FWHM, eccentricity and star
+/// count, and the two gross bars on the frame's own Measure (grossly trailed, grossly defocused, [`gross_fault`]). A
+/// stored config that lacks a field reads its default.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
@@ -395,37 +391,32 @@ pub struct SelectionConfig {
     pub min_stars: Option<usize>,
     /// Exclude a frame whose mean elongation over its channels exceeds this, in image pixels (the smear: each star's
     /// long-axis FWHM less its short-axis FWHM, the shape voters' median, `ChannelMeasurement::elongation_px`); range
-    /// 0.1 to 20 px (Athenaeum #29 part 2); `None` = no limit (the default). A stored config without the field reads `None`.
+    /// 0.1 to 20 px; `None` = no limit (the default). A stored config without the field reads `None`.
     pub max_elongation_px: Option<f64>,
-    /// A frame whose registration failed is dropped from its group (spec
-    /// §9.2). Read by the run orchestration, not by [`select_frames`] —
-    /// this stage has no registration outcome to check, so the field is
-    /// carried here only so a stored config round-trips.
+    /// A frame whose registration failed is dropped from its group. Read by the run orchestration, not by
+    /// [`select_frames`] — this stage has no registration outcome to check, so the field is carried here only so a
+    /// stored config round-trips.
     pub exclude_on_registration_failure: bool,
-    /// The gross trail bar's streak share (Athenaeum #29): a frame of at least [`GROSS_TRAIL_MIN_JUDGED`] judged seeds is
-    /// grossly trailed when more than this share of them are streaks (`ChannelMeasurement::streak_share`) and the
-    /// streaks cover more than [`Self::streak_cover`] of the field. Range 0.25 to 0.75; default 0.40 (production's bar
-    /// was "more than half of at least 100 seeds cannot be contained in a fit region"; 0.40 also drops Horse C11's
-    /// 70002, s 0.465, and keeps every frame production stacked there, s 0.30 at most: Athenaeum #29's research note,
-    /// bars B1 and B2). `None` = the trail bar is off.
+    /// The gross trail bar's streak share: a frame of at least [`GROSS_TRAIL_MIN_JUDGED`] judged seeds is grossly
+    /// trailed when more than this share of them are streaks (`ChannelMeasurement::streak_share`) and the streaks
+    /// cover more than [`Self::streak_cover`] of the field. Range 0.25 to 0.75; default 0.40 (measured on real
+    /// frames: a trailed one read 0.465, the usable ones 0.30 at most). `None` = the trail bar is off.
     pub max_streak_share: Option<f64>,
-    /// The gross trail bar's cover: the share of the field's area (of the 8 × 8 equal cells, all 64 counted) where the
-    /// streaks are the majority, a cell counting at 5 judged seeds or more (`ChannelMeasurement::streak_cover`), so a
-    /// satellite, a comet's tail or a tree edge (streaks on a line or in a region) does not make a frame trailed: a
-    /// straight line crosses at most 15 cells of the grid, so one line reads at most 15 / 64 = 0.234 whatever the field's
-    /// density; the bound is per line, so two parallel trails can read up to about 30 / 64 (0.47) and a sparse field
-    /// crossed by two satellites can read as grossly trailed (a residual: no research frame came near, the satellite
-    /// frames read 0.17 at most). Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (#29's
-    /// research note, re-read on the 64-cell cover: the gross trails read 0.34 at least). A sparse field (few cells
-    /// with 5 judged seeds) cannot read as grossly trailed by one line: it is left to the label and the user, the safe
-    /// side.
-    /// Read only when [`Self::max_streak_share`] is set.
+    /// The gross trail bar's cover: the share of the field's area (of the 8 × 8 equal cells, all 64 counted) where
+    /// the streaks are the majority, a cell counting at 5 judged seeds or more (`ChannelMeasurement::streak_cover`),
+    /// so a satellite, a comet's tail or a tree edge (streaks on a line or in a region) does not make a frame
+    /// trailed: a straight line crosses at most 15 cells of the grid, so one line reads at most 15 / 64 = 0.234
+    /// whatever the field's density; the bound is per line, so two parallel trails can read up to about 30 / 64
+    /// (0.47) and a sparse field crossed by two satellites can read as grossly trailed (measured satellite frames
+    /// read 0.17 at most). Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (measured gross
+    /// trails read 0.34 at least). A sparse field (few cells with 5 judged seeds) cannot read as grossly trailed by
+    /// one line: it is left to the label and the user, the safe side. Read only when [`Self::max_streak_share`] is
+    /// set.
     pub streak_cover: f64,
-    /// The gross defocus bar (Athenaeum #29): a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`]
-    /// stars is grossly defocused when more than this share of them are rings (`ChannelMeasurement::rings` of
-    /// `ring_tested`; the test is Tokovinin & Heathcote 2006's pupil image). Range 0.3 to 0.9; default 0.5 (#29's research
-    /// note, bar B5: the focus-run donuts read above it, the soft frames and lopsided focus snapshots 0.50 at most).
-    /// `None` = the defocus bar is off.
+    /// The gross defocus bar: a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`] stars is grossly
+    /// defocused when more than this share of them are rings (`ChannelMeasurement::rings` of `ring_tested`; the test
+    /// is Tokovinin & Heathcote 2006's pupil image). Range 0.3 to 0.9; default 0.5 (measured focus-run donuts read
+    /// above it, soft frames 0.50 at most). `None` = the defocus bar is off.
     pub max_ring_share: Option<f64>,
 }
 
@@ -445,15 +436,14 @@ impl Default for SelectionConfig {
     }
 }
 
-/// The reason of a frame whose figures were not measured (spec 5.2).
+/// The reason of a frame whose figures were not measured.
 pub const NOT_MEASURED: &str = "not measured";
 
-/// The fewest judged seeds the gross trail bar reads (Athenaeum #29; production's trail verdict read at least 100
-/// seeds): a frame with fewer is judged by the other rules alone.
+/// The fewest judged seeds the gross trail bar reads (production's trail verdict read at least 100 seeds): a frame
+/// with fewer is judged by the other rules alone.
 pub const GROSS_TRAIL_MIN_JUDGED: usize = 100;
 
-/// The fewest ring-tested stars the gross defocus bar reads (Athenaeum #29): a frame with fewer is judged by the other
-/// rules alone.
+/// The fewest ring-tested stars the gross defocus bar reads: a frame with fewer is judged by the other rules alone.
 pub const GROSS_DEFOCUS_MIN_TESTED: u32 = 10;
 
 /// [`SelectionConfig::max_streak_share`]'s default.
@@ -471,9 +461,9 @@ pub const TRAILED_REASON_PREFIX: &str = "trailed: ";
 /// The start of every grossly defocused frame's reason ([`GrossFault::reason`]).
 pub const DEFOCUSED_REASON_PREFIX: &str = "defocused: ";
 
-/// Which gross bar a frame's own Measure fails (Athenaeum #29, [`gross_fault`]), with the facts that fail it. A frame
-/// that is not measured (under 10 voters) is a separate fact (`FrameMeasurement::is_measured`): a frame can be both, and
-/// a sparse frame (too few judged or tested stars) fails no gross bar.
+/// Which gross bar a frame's own Measure fails ([`gross_fault`]), with the facts that fail it. A frame that is not
+/// measured (under 10 voters) is a separate fact (`FrameMeasurement::is_measured`): a frame can be both, and a sparse
+/// frame (too few judged or tested stars) fails no gross bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GrossFault {
     /// More than [`SelectionConfig::max_streak_share`] of the judged seeds are streaks, over more than
@@ -543,8 +533,8 @@ pub enum DropKind {
     Trailed,
     /// The gross defocus bar ([`SelectionConfig::max_ring_share`]).
     Defocused,
-    /// A set cap met a figure the frame lacks (its star list did not measure). Never for the PSF family alone (Athenaeum
-    /// issue #38: such a frame is judged by its weight).
+    /// A set cap met a figure the frame lacks (its star list did not measure). Never for the PSF family alone (such a
+    /// frame is judged by its weight).
     NotMeasured,
     /// The FWHM cap ([`SelectionConfig::max_fwhm_px`]).
     Fwhm,
@@ -563,9 +553,9 @@ pub enum DropKind {
     NoWeight,
 }
 
-/// A frame the selection drops for its own Measure (Athenaeum #29 part 2): the rule, the frame's figure, the bar it
-/// crossed, and the reason text the selection gives ([`FrameDrop::reason`]). The run and the plan read the same
-/// judgement ([`measurement_drop`]), so they cannot diverge.
+/// A frame the selection drops for its own Measure: the rule, the frame's figure, the bar it crossed, and the reason
+/// text the selection gives ([`FrameDrop::reason`]). The run and the plan read the same judgement
+/// ([`measurement_drop`]), so they cannot diverge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -671,26 +661,24 @@ fn cap_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
     None
 }
 
-/// Why the frame's own Measure drops it under `cfg`, `None` when it passes (Athenaeum #29 part 2): the per-frame rules
-/// of the selection in its order, the gross bars ([`gross_fault`]), then the caps (FWHM, eccentricity, elongation,
-/// stars). A frame whose star list did not measure (under [`crate::stacking::measure`]'s ten voters) is not dropped for
-/// that under any weight mode (Athenaeum issue #38: under the PSF family it is judged by its weight, like any frame); only
-/// a set cap meets its absent figure and drops it as not measured. It never reads the manual exclusion, a missing weight,
-/// the weight gate or a frame the user keeps: the plan reports the drop and marks it kept itself. [`select_frames`] runs
-/// these same rules, with the weight gate between the gross bars and the caps.
+/// Why the frame's own Measure drops it under `cfg`, `None` when it passes: the per-frame rules of the selection in
+/// its order, the gross bars ([`gross_fault`]), then the caps (FWHM, eccentricity, elongation, stars). A frame whose
+/// star list did not measure (under [`crate::stacking::measure`]'s ten voters) is not dropped for that under any
+/// weight mode (under the PSF family it is judged by its weight, like any frame); only a set cap meets its absent
+/// figure and drops it as not measured. It never reads the manual exclusion, a missing weight, the weight gate or a
+/// frame the user keeps: the plan reports the drop and marks it kept itself. [`select_frames`] runs these same rules,
+/// with the weight gate between the gross bars and the caps.
 pub fn measurement_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> {
     gross_drop(m, cfg).or_else(|| cap_drop(m, cfg))
 }
 
-/// One exclusion reason per frame (`None` = included), checked in the
-/// spec's order: manual exclusion, missing weight input, the gross bars
-/// ([`gross_fault`], under every weight mode), the weight gate,
-/// then the optional FWHM / eccentricity / elongation / star-count filters (frame-level:
-/// channel means for FWHM, eccentricity and elongation, the channel minimum for stars). A frame
-/// the user keeps ([`WeightInput::kept`]) skips the gross bars and the four filters. The per-frame rules are
-/// [`measurement_drop`]'s.
-/// `SelectionConfig::exclude_on_registration_failure` is not read here — see
-/// its own doc comment. `weights` are [`compute_group_weights`]' under the same `cfg`, so a gross frame set no maximum.
+/// One exclusion reason per frame (`None` = included), checked in this order: manual exclusion, missing weight input,
+/// the gross bars ([`gross_fault`], under every weight mode), the weight gate, then the optional FWHM / eccentricity
+/// / elongation / star-count filters (frame-level: channel means for FWHM, eccentricity and elongation, the channel
+/// minimum for stars). A frame the user keeps ([`WeightInput::kept`]) skips the gross bars and the four filters. The
+/// per-frame rules are [`measurement_drop`]'s. `SelectionConfig::exclude_on_registration_failure` is not read here —
+/// see its own doc comment. `weights` are [`compute_group_weights`]' under the same `cfg`, so a gross frame set no
+/// maximum.
 pub fn select_frames(
     inputs: &[WeightInput],
     weights: &[FrameWeight],
@@ -700,10 +688,10 @@ pub fn select_frames(
     select_with(inputs, weights, manual_excluded, cfg, false)
 }
 
-/// [`select_frames`] with the weight gate deferred (Plan D D1w, ruling PD-5): the PSF-family weights are recomputed on the
-/// anchor star set at the end of Register, and the 5 % floor ([`weight_gate`]) is applied to THAT weight, so this
-/// early pass refuses a weight of zero only, with its own reason ("weight 0: no PSF signal"). Every other check and
-/// reason is [`select_frames`]'s.
+/// [`select_frames`] with the weight gate deferred: the PSF-family weights are recomputed on the anchor star set at
+/// the end of Register, and the 5 % floor ([`weight_gate`]) is applied to THAT weight, so this early pass refuses a
+/// weight of zero only, with its own reason ("weight 0: no PSF signal"). Every other check and reason is
+/// [`select_frames`]'s.
 pub fn select_frames_deferring_weight_gate(
     inputs: &[WeightInput],
     weights: &[FrameWeight],
@@ -732,11 +720,11 @@ fn select_with(
         .collect()
 }
 
-/// The selection's verdict on one frame that is not excluded manually, as a [`FrameDrop`] (Athenaeum #29 part 2, review
-/// r1): what [`select_frames`] (`defers_weight_gate` false) or [`select_frames_deferring_weight_gate`] (true) returns for
-/// it, rule and figures included; the drop's text is the selection's reason. In order: a missing weight
-/// ([`DropKind::NoWeight`]), the gross bars unless kept, the weight gate ([`DropKind::WeightFloor`]; under the deferring
-/// selection a weight of zero only), then the four caps unless kept. `w` is the frame's [`compute_group_weights`] entry.
+/// The selection's verdict on one frame that is not excluded manually, as a [`FrameDrop`]: what [`select_frames`]
+/// (`defers_weight_gate` false) or [`select_frames_deferring_weight_gate`] (true) returns for it, rule and figures
+/// included; the drop's text is the selection's reason. In order: a missing weight ([`DropKind::NoWeight`]), the
+/// gross bars unless kept, the weight gate ([`DropKind::WeightFloor`]; under the deferring selection a weight of zero
+/// only), then the four caps unless kept. `w` is the frame's [`compute_group_weights`] entry.
 pub fn selection_drop(
     inp: &WeightInput,
     w: Option<&FrameWeight>,
@@ -771,9 +759,9 @@ pub fn selection_drop(
     None
 }
 
-/// The weight floor of [`select_frames`] (spec §4.2): why a frame's normalized weight is below
-/// `SelectionConfig::min_weight_fraction` of the group maximum, `None` when it clears the floor. Factored out so the run
-/// can apply the same floor, with the same text, to the anchor-compared weight after Register (Plan D D1w, PD-5).
+/// The weight floor of [`select_frames`]: why a frame's normalized weight is below
+/// `SelectionConfig::min_weight_fraction` of the group maximum, `None` when it clears the floor. Factored out so the
+/// run can apply the same floor, with the same text, to the anchor-compared weight after Register.
 pub fn weight_gate(w: &FrameWeight, cfg: &SelectionConfig) -> Option<String> {
     (w.normalized_mean < cfg.min_weight_fraction).then(|| {
         format!(
@@ -783,14 +771,14 @@ pub fn weight_gate(w: &FrameWeight, cfg: &SelectionConfig) -> Option<String> {
     })
 }
 
-/// Which frames a pick may choose among (Athenaeum issue #38, Codex r1): one rule for every pick (the auto registration
-/// reference, the two-pass candidates, the LN reference's members, the normalization anchor, the best sub). `admissible`
-/// is the pick's own mask (included, covering, clear of the floor, ...); under the PSF family (`psf_family`,
-/// [`defers_weight_gate`]) a frame whose star list did not measure (no FWHM: under ten voters) stays admissible only when
-/// no measured frame is: where the group has an admissible measured frame, the not-measured ones are filtered out BEFORE
-/// the ranking and before a top N is taken, never merely ranked last. Outside the PSF family, and for a group with no
-/// admissible measured frame (every frame short of voters), `admissible` is returned as it is. A manual pin is no pick and
-/// is not read here.
+/// Which frames a pick may choose among: one rule for every pick (the auto registration reference, the two-pass
+/// candidates, the LN reference's members, the normalization anchor, the best sub). `admissible` is the pick's own
+/// mask (included, covering, clear of the floor, ...); under the PSF family (`psf_family`, [`defers_weight_gate`]) a
+/// frame whose star list did not measure (no FWHM: under ten voters) stays admissible only when no measured frame is:
+/// where the group has an admissible measured frame, the not-measured ones are filtered out BEFORE the ranking and
+/// before a top N is taken, never merely ranked last. Outside the PSF family, and for a group with no admissible
+/// measured frame (every frame short of voters), `admissible` is returned as it is. A manual pin is no pick and is
+/// not read here.
 pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], psf_family: bool) -> Vec<bool> {
     let measured_exists = psf_family
         && measurements.iter().zip(admissible).any(|(m, &a)| a && m.is_measured());
@@ -801,10 +789,10 @@ pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], ps
         .collect()
 }
 
-/// The first step of a reference pick's admissible mask that leaves no frame (Athenaeum issue #38, Codex r3 and the Fable
-/// judge), in the mask's own order: nothing included, then every included frame under the Measure-time weight floor, then
-/// no remaining frame with a usable star list. A restriction of the pick itself (a project's WCS tier) comes after these
-/// and has its own reason. One text for Athenaeum's run and the CLI's `register`.
+/// The first step of a reference pick's admissible mask that leaves no frame, in the mask's own order: nothing
+/// included, then every included frame under the Measure-time weight floor, then no remaining frame with a usable
+/// star list. A restriction of the pick itself (a project's WCS tier) comes after these and has its own reason. One
+/// text for Athenaeum's run and the CLI's `register`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoReference {
     /// No frame is included.
@@ -845,9 +833,9 @@ impl NoReference {
     }
 }
 
-/// The scale a frame that is no member of the anchor star set is weighed on (Athenaeum issue #38): per channel, the
-/// median over the members of their set weight over their Measure-time weight (raw values), and the members' maximum
-/// set weight. Built by [`NotMeasuredScale::of_members`]; read by [`NotMeasuredScale::weigh`].
+/// The scale a frame that is no member of the anchor star set is weighed on: per channel, the median over the members
+/// of their set weight over their Measure-time weight (raw values), and the members' maximum set weight. Built by
+/// [`NotMeasuredScale::of_members`]; read by [`NotMeasuredScale::weigh`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotMeasuredScale {
     /// Per channel: the median over the members of (set weight / Measure-time weight), over the members that have both
@@ -920,18 +908,18 @@ fn deferred_weight_gate(w: &FrameWeight, _cfg: &SelectionConfig) -> Option<Strin
     (w.normalized_mean <= 0.0).then(|| "weight 0: no PSF signal".to_string())
 }
 
-/// Whether `mode`'s weight gate is deferred to the end of Register (Plan D D1w, PD-5): the PSF family, whose weights
-/// are recomputed on the anchor star set. Every other mode is selected as before and its weights are never
-/// recomputed; its groups still get the set, for the SNR gain (Plan D DF-c, PD-19 b).
+/// Whether `mode`'s weight gate is deferred to the end of Register: the PSF family, whose weights are recomputed on
+/// the anchor star set. Every other mode is selected as before and its weights are never recomputed; its groups still
+/// get the set, for the SNR gain.
 pub fn defers_weight_gate(mode: WeightMode) -> bool {
     matches!(mode, WeightMode::PsfSignalWeight | WeightMode::PsfSnr)
 }
 
-/// The kernel's rankings ([`best_by_weight`], [`sky_penalized_order`], `pick_ln_anchor`) compare whole star counts, and a
-/// frame's count is a weighted sum (spec 5.2: a Horvitz-Thompson sum, a real number). This turns the unrounded counts
+/// The kernel's rankings ([`best_by_weight`], [`sky_penalized_order`], `pick_ln_anchor`) compare whole star counts,
+/// and a frame's count is a weighted sum (a Horvitz-Thompson sum, a real number). This turns the unrounded counts
 /// (`FrameMeasurement::min_stars_weighted`) into dense ranks (equal counts share a rank, a higher count has a higher
-/// rank), so every comparison and tie-break the kernel makes on the ranks is the comparison of the unrounded values; no
-/// count is rounded before it is compared. A count that is shown is rounded where it is shown
+/// rank), so every comparison and tie-break the kernel makes on the ranks is the comparison of the unrounded values;
+/// no count is rounded before it is compared. A count that is shown is rounded where it is shown
 /// (`FrameMeasurement::min_stars`).
 pub fn star_count_ranks(counts: impl IntoIterator<Item = f64>) -> Vec<usize> {
     let counts: Vec<f64> = counts.into_iter().collect();
@@ -941,8 +929,8 @@ pub fn star_count_ranks(counts: impl IntoIterator<Item = f64>) -> Vec<usize> {
     counts.iter().map(|c| sorted.partition_point(|s| s.total_cmp(c).is_lt())).collect()
 }
 
-/// The included frame with the highest normalized mean weight, ties broken
-/// by star count (spec §4.4 — the caller restricts this to one group).
+/// The included frame with the highest normalized mean weight, ties broken by star count (the caller restricts this
+/// to one group).
 pub fn best_by_weight(
     weights: &[FrameWeight],
     included: &[bool],
@@ -958,13 +946,9 @@ pub fn best_by_weight(
         })
 }
 
-/// The sky-penalized normalization ranking (spec §4.4/§5.2, ruling
-/// R-M3-17 v2): the set's reference frame (manual pin or auto
-/// [`best_by_weight`]) is the REGISTRATION reference only — it no longer
-/// anchors normalization just because it happens to be a group's member.
-/// Instead, every admissible member (the same `included` gate
-/// [`best_by_weight`] applies — the weight-floor/star-count exclusion has
-/// already happened upstream in `select_frames`, `included` just carries
+/// The sky-penalized normalization ranking: the set's reference frame (manual pin or auto [`best_by_weight`]) is the
+/// REGISTRATION reference only. Instead, every admissible member (the same `included` gate [`best_by_weight`] applies
+/// — the weight-floor/star-count exclusion has already happened upstream in `select_frames`, `included` just carries
 /// its verdict) scores
 ///
 /// ```text
@@ -978,18 +962,13 @@ pub fn best_by_weight(
 /// candidate at all (dropped from the result, not merely ranked last) —
 /// there is no physical background to take a square root of.
 ///
-/// Fix round 1, Important 2: `sky[i]` is floored to
-/// `SKY_BACKGROUND_FLOOR_FRACTION` (1%) of the admissible candidates' own
-/// median background before the square root — an over-subtracted master
-/// dark (a warmer/longer dark, an amp-glow mismatch) can leave a frame's
-/// measured background genuinely near zero without the frame's own
-/// calibration having failed outright (which is what the `<= 0` drop above
-/// already catches); left unfloored, such a frame would win by a landslide
-/// and become the anchor AND the whole LN reference, normalizing the
-/// master to the one frame whose calibration is suspect. The floor is
-/// relative, not absolute, because a real background sits anywhere from
-/// ~1e-3 to ~5e-2 in native units depending on the site/target — no single
-/// absolute constant would both catch a genuinely broken frame and leave a
+/// `sky[i]` is floored to `SKY_BACKGROUND_FLOOR_FRACTION` (1%) of the admissible candidates' own median background
+/// before the square root — an over-subtracted master dark (a warmer/longer dark, an amp-glow mismatch) can leave a
+/// frame's measured background genuinely near zero without the frame's own calibration having failed outright (which
+/// is what the `<= 0` drop above already catches); left unfloored, such a frame would win by a landslide and become
+/// the anchor AND the whole LN reference, normalizing the master to the one frame whose calibration is suspect. The
+/// floor is relative, not absolute, because a real background sits anywhere from ~1e-3 to ~5e-2 in native units
+/// depending on the site/target — no single absolute constant would both catch a genuinely broken frame and leave a
 /// genuinely dark-sky one alone.
 ///
 /// Returns the admissible candidates' ORIGINAL indices, descending by
@@ -1009,17 +988,13 @@ pub fn best_by_weight(
 /// moonrise, enough to reorder near-ties even without a second night in
 /// the mix).
 ///
-/// The caller takes the first element as the group's NORMALIZATION anchor
-/// (`GroupInput.reference`, `normalization_reference_frame_id`), and the
-/// first `normalization.local.referenceFrames` elements as the LN
-/// reference's member list (`stacking::run::run_group_normalization`, in
-/// place of ranking by raw weight alone — `stacking::ln::reference::
-/// build_reference` itself is unchanged, it still ranks by weight whatever
-/// candidate set it is handed, but the run now hands it this sky-penalized
-/// top-N instead of the whole group). Fix round 1, Important 3: an EMPTY
-/// result (every member dropped for a non-finite/non-positive background)
-/// is the caller's signal to fall back to [`best_by_weight`] — this
-/// function itself never fails, an empty `Vec` is a valid, honest answer.
+/// The caller takes the first element as the group's NORMALIZATION anchor (`GroupInput.reference`,
+/// `normalization_reference_frame_id`), and the first `normalization.local.referenceFrames` elements as the LN
+/// reference's member list (`stacking::run::run_group_normalization`, in place of ranking by raw weight alone —
+/// `stacking::ln::reference:: build_reference` itself is unchanged, it still ranks by weight whatever candidate set
+/// it is handed, but the run now hands it this sky-penalized top-N instead of the whole group). An EMPTY result
+/// (every member dropped for a non-finite/non-positive background) is the caller's signal to fall back to
+/// [`best_by_weight`] — this function itself never fails, an empty `Vec` is a valid, honest answer.
 pub fn sky_penalized_order(
     weights: &[FrameWeight],
     included: &[bool],
@@ -1064,29 +1039,20 @@ pub fn sky_penalized_order(
 /// own median background — see that function's doc for the rationale.
 const SKY_BACKGROUND_FLOOR_FRACTION: f64 = 0.01;
 
-/// Minimum [`reference_coverage`] fraction for a candidate to be
-/// admissible as the normalization anchor or an LN-reference member (spec
-/// §4.4, ruling R-M3-17 v2 addendum). Fix round 1, Important 6: the
-/// threshold was chosen from the estimator's OWN measured values at
-/// 6224×4168 (reproducible with [`reference_coverage`] as shipped, a pure
-/// rotation about the rectangle's centre) — 1°→1.0, 2°→0.988, 3°→0.980,
-/// **4°→0.969 (the first crossing below 0.97)**, 5°→0.957; a 30-px
-/// translation dither loses far less, ≈0.995. A rotation this small only
-/// clips the four corners' nearest grid cell(s) — the loss is
-/// tangential-to-the-boundary near each corner, not radial, so it grows
-/// slower than a first guess of "a couple of degrees" suggests; 0.97 is
-/// set just past the measured 4° crossing, comfortably below what a real
-/// misregistration this filter exists to catch (a different camera angle,
-/// a badly failed solve) actually produces.
+/// Minimum [`reference_coverage`] fraction for a candidate to be admissible as the normalization anchor or an
+/// LN-reference member. The threshold was chosen from the estimator's OWN measured values at 6224×4168 (reproducible
+/// with [`reference_coverage`] as shipped, a pure rotation about the rectangle's centre) — 1°→1.0, 2°→0.988,
+/// 3°→0.980, **4°→0.969 (the first crossing below 0.97)**, 5°→0.957; a 30-px translation dither loses far less,
+/// ≈0.995. A rotation this small only clips the four corners' nearest grid cell(s) — the loss is
+/// tangential-to-the-boundary near each corner, not radial, so it grows slower than a first guess of "a couple of
+/// degrees" suggests; 0.97 is set just past the measured 4° crossing, comfortably below what a real misregistration
+/// this filter exists to catch (a different camera angle, a badly failed solve) actually produces.
 pub const MIN_REFERENCE_COVERAGE: f64 = 0.97;
 
-/// The fraction of the reference rectangle `[0, ref_w) x [0, ref_h)` a
-/// registered frame's own footprint covers (spec §4.4, ruling R-M3-17 v2
-/// addendum): a rotated frame, a frame from a session with another camera
-/// angle, or a badly offset one must not become the normalization anchor
-/// nor an LN-reference member — normalizing to it (or modelling the LN
-/// reference's background on it) would carry its uncovered corners/edges
-/// into every other frame.
+/// The fraction of the reference rectangle `[0, ref_w) x [0, ref_h)` a registered frame's own footprint covers: a
+/// rotated frame, a frame from a session with another camera angle, or a badly offset one must not become the
+/// normalization anchor nor an LN-reference member — normalizing to it (or modelling the LN reference's background on
+/// it) would carry its uncovered corners/edges into every other frame.
 ///
 /// Estimated by mapping a 32 x 32 grid of reference-pixel CELL CENTRES
 /// (over `[0, ref_w) x [0, ref_h)`) through `map.inverse` (reference pixel

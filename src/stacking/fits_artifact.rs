@@ -1,21 +1,14 @@
-//! On-disk record of the star fits Measure's PSF fitter accepted for one
-//! FRAME (Tier C Task 1, spec §2.2.1) — a fixed-width binary sidecar
-//! Register, the weights' anchor star set and Normalize read back instead
-//! of re-detecting the same stars a second time.
+//! On-disk record of the star fits Measure's PSF fitter accepted for one FRAME — a fixed-width binary sidecar
+//! Register, the weights' anchor star set and Normalize read back instead of re-detecting the same stars a second
+//! time.
 //!
-//! One [`StarFit`] per record, every field narrowed from the in-memory
-//! `f64` to a little-endian `f32` (22 × 4 bytes: the 13 fit numbers, the
-//! seven disc sums (version 5), the vote SNR and the fit's weight under the
-//! star limit (version 4)) plus one flags byte ([`StarFlags`], Plan A
-//! Task 4: the byte was reserved and written 0 before) — 89 bytes per fit
-//! (65 in version 4, 57 in 2 and 3, 53 in 1), and one `whole` byte in the
-//! header: whether the star limit visited every candidate of the frame, so
-//! every weight is 1 (spec 5.2). The
-//! narrowing is deliberate (spec §2.2.1): the values downstream feed a
-//! RATIO (Normalize's relative flux scale) or a star LIST (Register's
-//! reused detections), and the audit measured the systematic loss the
-//! interpolation kernel and the β choice already introduce at < 0.3 % / <
-//! 0.5 % — an `f32`'s ~7 decimal digits are not the limiting precision
+//! One [`StarFit`] per record, every field narrowed from the in-memory `f64` to a little-endian `f32` (22 × 4 bytes:
+//! the 13 fit numbers, the seven disc sums (version 5), the vote SNR and the fit's weight under the star limit
+//! (version 4)) plus one flags byte ([`StarFlags`]) — 89 bytes per fit (65 in version 4, 57 in 2 and 3, 53 in 1), and
+//! one `whole` byte in the header: whether the star limit visited every candidate of the frame, so every weight is 1.
+//! The narrowing is deliberate: the values downstream feed a RATIO (Normalize's relative flux scale) or a star LIST
+//! (Register's reused detections), and the audit measured the systematic loss the interpolation kernel and the β
+//! choice already introduce at < 0.3 % / < 0.5 % — an `f32`'s ~7 decimal digits are not the limiting precision
 //! anywhere this file is read.
 //!
 //! One file per frame, `<stem>.p0.athf`: a frame has one star list, shared by
@@ -34,19 +27,15 @@ use crate::star_measure::StarFlags;
 /// File magic — four ASCII bytes.
 const MAGIC: [u8; 4] = *b"ATHF";
 
-/// Bumped whenever the record layout or the meaning of a field changes;
-/// [`read_fits`] refuses any other value rather than guess at a shape it was
-/// not built to read. Version 2 (Plan D D2b, PD-26) added the aperture sum `S`
-/// after `area`; version 3 (Plan D D2c, PD-30) keeps the layout and moves the
-/// sum to 3 x the frame's ring FWHM (version 2's was the SNR aperture's), so a
-/// version-2 file is refused. Version 4 (the one yardstick, spec 5.2) adds per
-/// record the vote SNR and the weight (two `f32` after the aperture sum) and the flag
-/// bits `VOTER`, `BLOCK` and `GAUSSIAN`, and to the header the frame's `whole`
-/// byte, so a version-3 file is refused. Version 5 (Athenaeum issue #82) holds the seven disc sums where the 3 FWHM sum was,
-/// so a version-4 file is refused. The measurement hash moves with this
-/// number (`config::measurement_subtree`, `fitsArtifactVersion`), so a row
-/// measured at another version is keyed on another hash and measures again by
-/// key; the plan's freshness gate stays hash + stat and opens no file.
+/// Bumped whenever the record layout or the meaning of a field changes; [`read_fits`] refuses any other value rather
+/// than guess at a shape it was not built to read. Version 2 added the aperture sum `S` after `area`; version 3 keeps
+/// the layout and moves the sum to 3 x the frame's ring FWHM (version 2's was the SNR aperture's), so a version-2
+/// file is refused. Version 4 adds per record the vote SNR and the weight (two `f32` after the aperture sum) and the
+/// flag bits `VOTER`, `BLOCK` and `GAUSSIAN`, and to the header the frame's `whole` byte, so a version-3 file is
+/// refused. Version 5 holds the seven disc sums where the 3 FWHM sum was, so a version-4 file is refused. The
+/// measurement hash moves with this number (`config::measurement_subtree`, `fitsArtifactVersion`), so a row measured
+/// at another version is keyed on another hash and measures again by key; the plan's freshness gate stays hash + stat
+/// and opens no file.
 pub const FITS_ARTIFACT_VERSION: u16 = 5;
 
 /// `x, y, background, amplitude, fwhm_x, fwhm_y, fwtm_x, fwtm_y, theta,
@@ -69,8 +58,8 @@ const HEADER_LEN: usize = 4 + 2 + 4 + 1; // magic + version + count + whole
 /// What a `.athf` file holds: one frame's star list and whether the frame's list is whole.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitsArtifact {
-    /// The star limit visited every candidate of the frame, so every weight is 1 and the sums are the plain ones (spec 4.6).
-    /// A consumer reads it to know whether the frame binds.
+    /// The star limit visited every candidate of the frame, so every weight is 1 and the sums are the plain ones. A
+    /// consumer reads it to know whether the frame binds.
     pub whole: bool,
     /// The frame's fits, in list order.
     pub fits: Vec<StarFit>,

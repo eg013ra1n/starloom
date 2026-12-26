@@ -1,21 +1,17 @@
-//! Relative scale between one target frame and the LN reference (spec
-//! §5.2, math §4.3): the RCR location of the matched stars' PSF-flux
-//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. Task 5 subtracts this
-//! into the additive term (`B = B_ref − s·B_tgt`) and later stamps it on
-//! the grid as the multiplicative `A`.
+//! Relative scale between one target frame and the LN reference: the RCR location of the matched stars' PSF-flux
+//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. It enters the additive term (`B = B_ref − s·B_tgt`) and is the
+//! grid's multiplicative `A`.
 //!
-//! Both planes are read the same way (Task 14, the one yardstick): the reference's seeds are the integrated
-//! reference's own measured stars (`reference_seeds`) and the target's are the frame's one stored star list (every
-//! kept fit of its `.p0` list, mapped through the registration), and each plane is refitted once with the one fit
-//! ([`fit_stars_at`] under [`ln_fit_options`]: one star model, the fit's own width, no per-plane model choice and no β
-//! anywhere). There is no detection on the warped frame and no fallback to one: a frame whose list leaves fewer than
-//! [`MIN_MATCHES`] pairs is the frame's too-few outcome ([`LnError::TooFewMatches`]). Both planes are in the reference
-//! geometry (registered), so a shared pixel position means the same sky position. Matching is a nearest-neighbour
-//! pass: a [`crate::geometry::kdtree::KdTree2`] built over the reference fits' centroids, queried once per target fit
-//! within `match_radius_px`, and, when that pairing covers fewer than [`LN_BARYCENTRE_PASS_THRESHOLD`] of the target's
-//! fits, queried again at twice the radius, the larger pairing winning (`choose_pairing_widened`). The spec's "square
-//! half-side 4" window and this nearest-within-a-circle query differ only at the corners of that box — close enough
-//! that a second shape is not worth the code.
+//! Both planes are read the same way: the reference's seeds are the integrated reference's own measured stars
+//! (`reference_seeds`) and the target's are the frame's one stored star list (every kept fit of its `.p0` list,
+//! mapped through the registration), and each plane is refitted once with the one fit ([`fit_stars_at`] under
+//! [`ln_fit_options`]: one star model, the fit's own width, no per-plane model choice and no β anywhere). There is no
+//! detection on the warped frame and no fallback to one: a frame whose list leaves fewer than [`MIN_MATCHES`] pairs
+//! is the frame's too-few outcome ([`LnError::TooFewMatches`]). Both planes are in the reference geometry
+//! (registered), so a shared pixel position means the same sky position. Matching is a nearest-neighbour pass: a
+//! [`crate::geometry::kdtree::KdTree2`] built over the reference fits' centroids, queried once per target fit within
+//! `match_radius_px`, and, when that pairing covers fewer than [`LN_BARYCENTRE_PASS_THRESHOLD`] of the target's fits,
+//! queried again at twice the radius, the larger pairing winning (`choose_pairing_widened`).
 //!
 //! An optional LOCAL SCALE model: with `normalization.local.localScale` on, the surviving ratios' residuals `z_k − s`
 //! are fitted with an approximating thin-plate spline (`fit_local_scale`) that `ln::normalize_frame` samples on the
@@ -43,8 +39,8 @@ use crate::star_measure::{correct_at_ring, fit_stars_at, fit_stars_in_rounds, Do
 use crate::stacking::measure::{measure_plane_detailed, measure_planes_covered, MeasureOptions, ADU_SCALE};
 use crate::stacking::register::detect::SATURATION;
 
-/// Fewer surviving pairs than this and the frame cannot be trusted for
-/// local normalization (spec §5.2 ruling: `LnError::TooFewMatches`).
+/// Fewer surviving pairs than this and the frame cannot be trusted for local normalization
+/// (`LnError::TooFewMatches`).
 pub const MIN_MATCHES: usize = 20;
 
 /// The full scale of every plane LN fits (F-5 round 4): the registered
@@ -75,13 +71,10 @@ const fn working_per_native(domain: &Domain) -> f64 {
 /// comparing with the native noise.
 pub const LN_FIT_SCALE: f64 = working_per_native(&LN_FIT_DOMAIN);
 
-/// The fit options of an LN fit (F-5 round 4): the aperture correction reads
-/// LN's full scale and, in masked mode, the `allowed` region as its
-/// footprint (borrowed) — a star whose `12F` disc leaves it does not enter
-/// `c`; the fits themselves are what `FitParams::default()` gives. `present`
-/// names the plane's data pixels (`None` = all): the rest hold the canvas'
-/// fill, which is no sky and has no noise, so nothing reads them (Athenaeum
-/// issue #129).
+/// The fit options of an LN fit: the aperture correction reads LN's full scale and, in masked mode, the `allowed`
+/// region as its footprint (borrowed) — a star whose `12F` disc leaves it does not enter `c`; the fits themselves are
+/// what `FitParams::default()` gives. `present` names the plane's data pixels (`None` = all): the rest hold the
+/// canvas' fill, which is no sky and has no noise, so nothing reads them.
 pub fn ln_fit_options<'a>(present: Option<&[bool]>, allowed: Option<&'a [bool]>) -> FitStarsOptions<'a> {
     FitStarsOptions {
         // LN's planes are native [0, 1] calibrated planes.
@@ -217,21 +210,18 @@ const GROWTH_PAIRS_WARN_BELOW: usize = 5;
 /// Share (0 to 1) of the target's accepted fits a first pairing must cover to avoid the second, wider-radius pass
 /// (0.8).
 ///
-/// Ruling R-M4c-9: a pass-1 pairing covering less than this FRACTION of the TARGET plane's own accepted fits triggers
-/// the second pass (the same query at twice the radius, `choose_pairing_widened`). `0.8` is math §4.3 step 2's "a
-/// second pass runs when < 80 % matched"; the denominator is the target's, not the reference's (review finding R-T5-2).
-/// The name keeps the barycentre pass of the earlier design, which the one list has no use for.
+/// A pass-1 pairing covering less than this FRACTION of the TARGET plane's own accepted fits triggers the second pass
+/// (the same query at twice the radius, `choose_pairing_widened`). `0.8` is math reference §4.3 step 2's "a second
+/// pass runs when < 80 % matched"; the denominator is the target's, not the reference's. The name keeps the
+/// barycentre pass of the earlier design, which the one list has no use for.
 pub const LN_BARYCENTRE_PASS_THRESHOLD: f64 = 0.8;
 
 /// Fewest distinct reference stars (40) that must survive the robust fit for a local scale to be fitted.
 ///
-/// Ruling R-M4c-8: fewer DISTINCT reference stars than this among the
-/// pairs surviving RCR and no local scale spline is fitted at all — `A`
-/// stays the constant RCR location and the frame is logged as such. A
-/// surface fitted on a handful of stars is noise dressed as a flat-field
-/// residual. Counted after the reference-index dedupe (review m6), so it
-/// counts what the spline is actually fitted on, not how many target fits
-/// happened to claim the same few stars.
+/// Fewer DISTINCT reference stars than this among the pairs surviving RCR and no local scale spline is fitted at all
+/// — `A` stays the constant RCR location and the frame is logged as such. A surface fitted on a handful of stars is
+/// noise dressed as a flat-field residual. Counted after the reference-index dedupe, so it counts what the spline is
+/// actually fitted on, not how many target fits happened to claim the same few stars.
 pub const LN_LOCAL_SCALE_MIN_STARS: usize = 40;
 
 /// Rejection limit of the robust fit that cleans the matched stars' flux ratios (0.5, Chauvenet's criterion).
@@ -243,25 +233,21 @@ pub const LN_RCR_LIMIT: f64 = 0.5;
 
 /// Smoothing weight of the local-scale spline, in units of the ratio sample's robust dispersion (5 sigma).
 ///
-/// Ruling R-M4c-8 / math §4.3 step 5: the local-scale spline's smoothing
-/// `λ` is this many RCR dispersions of the ratio sample (`5·σ_z`). A scale
-/// field is smooth by physics — it is a flat-field residual — so a `λ`
-/// this far above the kernel's own magnitude (`|φ| ≤ 0.184` on normalized
-/// coordinates, see [`ThinPlateSpline::fit`]) deliberately leaves little
-/// but the spline's affine part on a noisy sample and only lets the radial
-/// terms in when the residuals are genuinely tighter than the structure
-/// they carry.
+/// The local-scale spline's smoothing `λ` is this many RCR dispersions of the ratio sample (`5·σ_z`). A scale field
+/// is smooth by physics — it is a flat-field residual — so a `λ` this far above the kernel's own magnitude (`|φ| ≤
+/// 0.184` on normalized coordinates, see [`ThinPlateSpline::fit`]) deliberately leaves little but the spline's affine
+/// part on a noisy sample and only lets the radial terms in when the residuals are genuinely tighter than the
+/// structure they carry.
 pub const LN_LOCAL_SCALE_SMOOTHING_SIGMAS: f64 = 5.0;
 
 /// Wall time inside each phase of one relative-scale call, in milliseconds.
 ///
-/// Perf tier A Task 0 (audit §3.1): wall time (ms) inside each phase of one [`relative_scale_from_seeds`] call —
-/// `detect_ms` (mapping the frame's list to the reference geometry and the pre-select, the step that was a detection
-/// before Task 14; the field keeps its name for the logs), `fit_ms` (the one fit of the target's seeds), `match_ms`
-/// (pairing — `choose_pairing_widened`/`measured_sample` — plus RCR and, when asked for, `fit_local_scale`, all
-/// together). `refine_ms` is reserved and stays `0`. The four never exceed the caller's own wall-clock measurement of
-/// the whole call — they cover a subset of it, with the gap being the bookkeeping between the timed sections
-/// (allocations, the fit-position `Vec` build, the `MIN_MATCHES` check).
+/// Wall time (ms) inside each phase of one [`relative_scale_from_seeds`] call — `detect_ms` (mapping the frame's list
+/// to the reference geometry and the pre-select; the field keeps its name for the logs), `fit_ms` (the one fit of the
+/// target's seeds), `match_ms` (pairing — `choose_pairing_widened`/`measured_sample` — plus RCR and, when asked for,
+/// `fit_local_scale`, all together). `refine_ms` is reserved and stays `0`. The four never exceed the caller's own
+/// wall-clock measurement of the whole call — they cover a subset of it, with the gap being the bookkeeping between
+/// the timed sections (allocations, the fit-position `Vec` build, the `MIN_MATCHES` check).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScaleTimings {
     /// Wall time spent mapping and pre-selecting the target's seed stars from the frame's list, in milliseconds.
@@ -275,14 +261,13 @@ pub struct ScaleTimings {
     pub match_ms: u64,
 }
 
-/// What the scale estimator needs beyond the two fit lists (spec §3): the
-/// selection and both sides' planes and noise. Built per frame and channel
-/// by `normalize_frame` (the reference side from the group's, or on a
-/// project member the restricted, background model — P-7).
+/// What the scale estimator needs beyond the two fit lists: the selection and both sides' planes and noise. Built per
+/// frame and channel by `normalize_frame` (the reference side from the group's, or on a project member the
+/// restricted, background model — P-7).
 pub struct ScaleInputs<'a> {
     /// The star selection: peak signal-to-noise cut and star cap.
     pub selection: LnStarSelection,
-    /// Which flux the ratios use (spec 2026-10-04 §4.1).
+    /// Which flux the ratios use.
     pub estimator: LnFluxEstimator,
     /// The common aperture's circle; read only under `CommonAperture`.
     pub aperture: LnAperture,
@@ -307,10 +292,8 @@ pub struct ScaleResult {
     pub scale: f64,
     /// RCR dispersion of the same sample.
     pub sigma: f64,
-    /// Valid PSF-signal pairs before the star selection and before RCR
-    /// rejection (`ln_matches`, P-15), of the stars the refit fitted: it stops
-    /// at the selection's quota (Athenaeum issue #50), so not of every star
-    /// the two planes share.
+    /// Valid PSF-signal pairs before the star selection and before RCR rejection (`ln_matches`, P-15), of the stars
+    /// the refit fitted: it stops at the selection's quota, so not of every star the two planes share.
     pub matches: usize,
     /// Of the selected pairs, how many RCR flagged as outliers.
     pub rejected: usize,
@@ -321,22 +304,18 @@ pub struct ScaleResult {
     /// Which selection rule produced the sample (`ln_selection`, P-15).
     pub selection: SelectionRule,
     /// The target's unflagged seeds whose reference star a frame the reference is made of has clipped
-    /// (`ln_ref_frames_saturated`). Counted before the refit, which leaves them out (Athenaeum issue #50).
+    /// (`ln_ref_frames_saturated`). Counted before the refit, which leaves them out.
     pub ref_frames_saturated: usize,
-    /// The target's seeds its own list flags as clipped on the sensor (`ln_saturated`, Athenaeum issue #80): neighbours
-    /// in the refit, never fitted for a pair.
+    /// The target's seeds its own list flags as clipped on the sensor (`ln_saturated`): neighbours in the refit,
+    /// never fitted for a pair.
     pub saturated: usize,
-    /// Which matching pass the sample above came from (ruling R-M4c-9):
-    /// `1` = the fitted centroids within the match radius, `2` = the same query at twice the radius. A tie keeps
-    /// pass 1, so `2` means the wider pairing was strictly larger.
+    /// Which matching pass the sample above came from: `1` = the fitted centroids within the match radius, `2` = the
+    /// same query at twice the radius. A tie keeps pass 1, so `2` means the wider pairing was strictly larger.
     pub pass: u8,
-    /// The local scale model (ruling R-M4c-8), `None` unless the caller
-    /// asked for one AND at least [`LN_LOCAL_SCALE_MIN_STARS`] DISTINCT
-    /// reference stars survived RCR AND the spline could be fitted. The
-    /// surface is the
-    /// RESIDUAL around [`Self::scale`]: `A(x, y) = scale +
-    /// local.displacement(x, y).0` (the y channel is fitted on zeros and
-    /// carries nothing — see `fit_local_scale`).
+    /// The local scale model, `None` unless the caller asked for one AND at least [`LN_LOCAL_SCALE_MIN_STARS`]
+    /// DISTINCT reference stars survived RCR AND the spline could be fitted. The surface is the RESIDUAL around
+    /// [`Self::scale`]: `A(x, y) = scale + local.displacement(x, y).0` (the y channel is fitted on zeros and carries
+    /// nothing — see `fit_local_scale`).
     pub local: Option<ThinPlateSpline>,
     /// The common aperture's radius in pixels (`a · common_fwhm_px`); `None`
     /// under PSF signal.
@@ -349,39 +328,33 @@ pub struct ScaleResult {
     pub growth_factor: Option<f64>,
     /// How many pairs the growth-curve correction was taken over (log only).
     ///
-    /// Final review I-2, log-only: how many pairs the growth curve's median
-    /// `c` was taken over (up to `aperture::GROWTH_PAIRS`); `Some` exactly
-    /// when `growth_factor` is. It moves no scale and no hash.
+    /// Log only: how many pairs the growth curve's median `c` was taken over (up to `aperture::GROWTH_PAIRS`); `Some`
+    /// exactly when `growth_factor` is. It moves no scale and no hash.
     pub growth_pairs: Option<usize>,
     /// The target plane's aperture correction `c` (unitless), kept for the run summary.
     ///
-    /// Plan B B0 (PB-2), kept for the run summary: the TARGET plane's aperture correction `c` as the ring geometry of
-    /// this call left it (`FitOutcome::aperture_correction`, measured under both flux estimators). `None` when the
-    /// target plane measured none (floor (i): fewer than 5 ratios, `c = 1` was applied). It moves no scale and no hash.
+    /// Kept for the run summary: the TARGET plane's aperture correction `c` as the ring geometry of this call left it
+    /// (`FitOutcome::aperture_correction`, measured under both flux estimators). `None` when the target plane
+    /// measured none (floor (i): fewer than 5 ratios, `c = 1` was applied). It moves no scale and no hash.
     pub target_aperture_correction: Option<f64>,
     /// How crowded the sky annulus was: the share (0 to 1) of present annulus pixels above the annulus median
     /// plus 3 sigma (log only).
     ///
-    /// Spec §10 / L-26, log-only: the median over the ratio's pairs of the
-    /// larger of the two sides' fractions of present sky-annulus pixels above
-    /// the annulus median + 3 sigma. `Some` exactly when `aperture_px` is;
-    /// `Some(NaN)` when no pair had a usable sigma on both sides. It moves
-    /// no scale and no hash.
+    /// Log only: the median over the ratio's pairs of the larger of the two sides' fractions of present sky-annulus
+    /// pixels above the annulus median + 3 sigma. `Some` exactly when `aperture_px` is; `Some(NaN)` when no pair had
+    /// a usable sigma on both sides. It moves no scale and no hash.
     pub annulus_crowding: Option<f64>,
     /// Where this call's wall time went.
     ///
-    /// Perf tier A Task 0: where this call's own wall time went — see
-    /// [`ScaleTimings`]'s own doc.
+    /// Where this call's own wall time went — see [`ScaleTimings`]'s own doc.
     pub timings: ScaleTimings,
 }
 
-/// Hand-written (perf tier A Task 0): deliberately excludes `timings` —
-/// wall-clock telemetry, not result data. Two calls that agree on every
-/// other field (same stars, same matches, same scale) still measure
-/// different real wall times run to run, so a derived `PartialEq` including
-/// `timings` would make
-/// `relative_scale_equals_relative_scale_against_a_prepared_reference`
-/// (and any future caller comparing two otherwise-identical results) flaky.
+/// Hand-written: deliberately excludes `timings` — wall-clock telemetry, not result data. Two calls that agree on
+/// every other field (same stars, same matches, same scale) still measure different real wall times run to run, so a
+/// derived `PartialEq` including `timings` would make
+/// `relative_scale_equals_relative_scale_against_a_prepared_reference` (and any future caller comparing two
+/// otherwise-identical results) flaky.
 impl PartialEq for ScaleResult {
     fn eq(&self, other: &Self) -> bool {
         self.scale == other.scale
@@ -991,11 +964,9 @@ fn log_relative_scale(e: &RelativeScaleLog) {
     }
 }
 
-/// Diagnostic-only match record (Tier C Task 2 diagnostics round, ruling
-/// C-11) — never read by `normalize_frame` or any other production caller.
-/// One entry per pair `measured_sample` kept (`flux_ref > 0 && flux_tgt >
-/// 0`), in the pairing's own order — exactly `RatioSample`'s own rows,
-/// plus the matching [`crate::stacking::robust::RcrResult::kept`] flag.
+/// Diagnostic-only match record, never read by `normalize_frame` or any other production caller. One entry per pair
+/// `measured_sample` kept (`flux_ref > 0 && flux_tgt > 0`), in the pairing's own order — exactly `RatioSample`'s own
+/// rows, plus the matching [`crate::stacking::robust::RcrResult::kept`] flag.
 #[derive(Debug, Clone, Copy)]
 pub struct ScaleMatchDiag {
     /// The reference star's own fitted centroid, in reference-plane pixel
@@ -1127,25 +1098,12 @@ fn fit_local_scale(
     spline
 }
 
-/// The reference side of [`relative_scale`] (detection + PSF fit + the
-/// built match tree), computed ONCE PER GROUP instead of once per frame
-/// (final fix wave, I2): the LN reference plane is immutable for a group's
-/// whole fan-out, but `relative_scale` used to re-detect and re-fit it on
-/// EVERY call — `LnReferenceForDetection` (`ln/mod.rs`) already hoists the
-/// group-level sanitized copy for this exact reason (fix round 1, item 6);
-/// this hoists the far more expensive detect+fit+tree half that was left
-/// behind.
+/// The reference side of a scale call (the fits of the reference's stars and the match tree over them), computed once
+/// per group instead of once per frame: the LN reference plane does not change between the frames of a group.
 ///
-/// **One β, deliberately** (Tier C Task 2 fix round 4, the review's M2).
-/// Ruling C-10 briefly gave this struct a map of per-β prepared fits, on
-/// the theory that comparing a target's own Moffat fit against a reference
-/// fitted at a DIFFERENT β was the source of the seeds path's bias. The
-/// diagnostics round (ruling C-11) measured that theory dead — the real
-/// residual is a Moffat fit's `signal` not being warp-invariant — and
-/// ruling C-12 retired the flux comparison that needed per-β reference
-/// fits at all: [`relative_scale_from_seeds`] re-fits the target on the
-/// WARPED plane (one β per fit, none carried between the two sides). The map survived three rounds with no production caller
-/// and an `#[allow(dead_code)]` lookup; it is gone.
+/// It holds one fit per star, read with the frame's own width. The fluxes of a frame's stored list are not compared
+/// with it: a Moffat fit's `signal` is not invariant under a warp, so [`relative_scale_from_seeds`] fits the target
+/// again on the warped plane.
 pub struct PreparedReferenceChannel {
     /// The reference's own accepted fits at the reference's plane, plus the match
     /// tree over their centroids (`fit_of_point` is the identity, kept
@@ -1192,12 +1150,10 @@ impl PreparedReferenceChannel {
         )
     }
 
-    /// The preparation on a canvas the reference does not fill. `present`
-    /// names the plane's data pixels (`None` = all); the measurement and the
-    /// fits read no other (Athenaeum issue #129). With `allowed` (plan 6b-3
-    /// D6, a project's grid) the reference's own seeds are kept only where it
-    /// holds (the coverage eroded by the PSF fit region), so no reference
-    /// star is fitted across the coverage edge.
+    /// The preparation on a canvas the reference does not fill. `present` names the plane's data pixels (`None` =
+    /// all); the measurement and the fits read no other. With `allowed` (a project's grid) the reference's own seeds
+    /// are kept only where it holds (the coverage eroded by the PSF fit region), so no reference star is fitted
+    /// across the coverage edge.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     pub fn build_on_canvas(
@@ -1221,14 +1177,10 @@ impl PreparedReferenceChannel {
         )
     }
 
-    /// [`Self::build`] (`allowed` = `None`) or [`Self::build_on_canvas`]
-    /// (`Some`) under the PAIR-COMMON ring geometry (Plan A Task 10b, ruling
-    /// B3's evaluation arm, `ln_scale_probe --ln-ring pair-common`; the
-    /// product keeps the per-side default until the joint cycle's decision):
-    /// the channel keeps a copy of `reference`, its seeds and `allowed`, and
-    /// every scale call against it reads both sides' ring skies and aperture
-    /// corrections at `max(F_R, F_T)` (`RingGeometry`). The fits are the
-    /// per-side build's.
+    /// [`Self::build`] (`allowed` = `None`) or [`Self::build_on_canvas`] (`Some`) under the PAIR-COMMON ring
+    /// geometry, for measurements only (the pipeline uses the per-side default): the channel keeps a copy of
+    /// `reference`, its seeds and `allowed`, and every scale call against it reads both sides' ring skies and
+    /// aperture corrections at `max(F_R, F_T)` (`RingGeometry`). The fits are the per-side build's.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     #[allow(clippy::too_many_arguments)]
@@ -1252,9 +1204,7 @@ impl PreparedReferenceChannel {
         )
     }
 
-    /// The ring geometry this channel's scale calls run, as
-    /// `ln_scale_probe --ln-ring` names it (`"per-side"` or `"pair-common"`,
-    /// Plan A Task 10b, ruling B3).
+    /// The ring geometry this channel's scale calls run(`"per-side"` or `"pair-common"`).
     pub fn ring_geometry(&self) -> &'static str {
         self.ring.name()
     }
@@ -1305,10 +1255,10 @@ impl PreparedReferenceChannel {
         }
     }
 
-    /// Marks the reference stars that the sensor clipped in a frame the reference is integrated from (Athenaeum issue #80):
-    /// each of `stars` ([`clipped_stars`] of those frames, in reference pixels) claims the reference star nearest to it
-    /// within `radius`, as a frame's star claims its own in the pairing. The star's light in the reference is short by
-    /// what that frame lost, on every plane, so it gives no pair. It stays in the tree: a frame's star must not pair with
+    /// Marks the reference stars that the sensor clipped in a frame the reference is integrated from: each of `stars`
+    /// ([`clipped_stars`] of those frames, in reference pixels) claims the reference star nearest to it within
+    /// `radius`, as a frame's star claims its own in the pairing. The star's light in the reference is short by what
+    /// that frame lost, on every plane, so it gives no pair. It stays in the tree: a frame's star must not pair with
     /// the next one.
     pub fn mark_clipped(&mut self, stars: &[(f64, f64)], radius: f64) {
         for &(x, y) in stars.iter().filter(|(x, y)| x.is_finite() && y.is_finite()) {
@@ -1324,9 +1274,9 @@ impl PreparedReferenceChannel {
         &self.clipped
     }
 
-    /// The reference plane's own aperture correction `c` (`FitOutcome::aperture_correction`), as fitted at
-    /// the reference's plane: `None` at floor (i). Read-only; a pair-common ring corrects a COPY of the reference's
-    /// fits per target and never changes this (Plan B B0, PB-2).
+    /// The reference plane's own aperture correction `c` (`FitOutcome::aperture_correction`), as fitted at the
+    /// reference's plane: `None` at floor (i). Read-only; a pair-common ring corrects a COPY of the reference's fits
+    /// per target and never changes this (PB-2).
     pub fn aperture_correction(&self) -> Option<f64> {
         self.outcome.aperture_correction
     }
@@ -1401,15 +1351,14 @@ fn choose_pairing_widened(
     }
 }
 
-/// LN's flux-ratio scale from the frame's stored star list, used as SEED POSITIONS ONLY (Tier C Task 2 fix round 2,
-/// ruling C-12; Task 14, the one yardstick).
+/// LN's flux-ratio scale from the frame's stored star list, used as SEED POSITIONS ONLY.
 ///
 /// **Why the stored fluxes are not compared directly**: a fit on the NATIVE calibrated frame and a fit of the
-/// IDENTICAL star on the WARPED (bicubic-interpolated) frame integrate measurably different flux, the gap growing with
-/// how undersampled the star's native PSF is relative to the resampling kernel (0.5 % on well-sampled frames, up to
-/// 19-20 % on the sharpest real frames measured; ruling C-11). An aperture SUM over the same pixels conserves flux
-/// through the warp to ≤ 0.6 %, so the divergence is in the fit's reading of an interpolated profile, not in the
-/// pixels. So only the stored stars' POSITIONS are used, and every flux is read afresh from the warped plane.
+/// IDENTICAL star on the WARPED (bicubic-interpolated) frame integrate measurably different flux, the gap growing
+/// with how undersampled the star's native PSF is relative to the resampling kernel (0.5 % on well-sampled frames, up
+/// to 19-20 % on the sharpest real frames measured). An aperture SUM over the same pixels conserves flux through the
+/// warp to ≤ 0.6 %, so the divergence is in the fit's reading of an interpolated profile, not in the pixels. So only
+/// the stored stars' POSITIONS are used, and every flux is read afresh from the warped plane.
 ///
 /// **What this function does**: `fits` is the frame's one list ([`StarFit`]s, every kept fit, the same for every
 /// plane); their POSITIONS and flux order matter, their own fitted values never reach the result. There is no
@@ -1418,23 +1367,23 @@ fn choose_pairing_widened(
 /// reference); `target_plane` is the WARPED target plane (already in the reference geometry — the plane the one fit
 /// reads and the saturation guard checks); `ref_width`/`ref_height` are its dimensions.
 ///
-/// Per fit: (1) `map_seed_position` — map the centroid through [`PixelMap::forward_exact`] (ruling R-T4-3), dropping
-/// one whose mapped, rounded position falls outside `[0, ref_width) × [0, ref_height)`; (2) `warped_pixel_is_saturated`
-/// — a saturation guard on the WARPED plane's own pixel value at that position (native `[0, 1]` units); (3) PRE-SELECT
-/// — keep only seeds with a reference star within `match_radius_px` of the mapped, UNFITTED position (`prepared`'s own
-/// match tree, cheap, no fit yet). **Fix round 3, ruling C-13, LEVER 1 measured this step directly**
-/// ([`SeedFilterBreakdown`]): it is the dominant nominal loss on real frames (24-44% of the in-coverage, unsaturated
-/// seeds) — but ALSO measured that relaxing it (widening to `2 × match_radius_px`) or removing it leaves `matched` and
-/// `scale` UNCHANGED while costing real time — the lost stars have no reference counterpart within either radius at
-/// all, so this filter is kept at `match_radius_px`, the cheapest of the three variants measured.
+/// Per fit: (1) `map_seed_position` — map the centroid through [`PixelMap::forward_exact`], dropping one whose
+/// mapped, rounded position falls outside `[0, ref_width) × [0, ref_height)`; (2) `warped_pixel_is_saturated` — a
+/// saturation guard on the WARPED plane's own pixel value at that position (native `[0, 1]` units); (3) PRE-SELECT —
+/// keep only seeds with a reference star within `match_radius_px` of the mapped, UNFITTED position (`prepared`'s own
+/// match tree, cheap, no fit yet). This step was measured ([`SeedFilterBreakdown`]): it is the dominant nominal loss
+/// on real frames (24-44% of the in-coverage, unsaturated seeds) — but ALSO measured that relaxing it (widening to `2
+/// × match_radius_px`) or removing it leaves `matched` and `scale` UNCHANGED while costing real time — the lost stars
+/// have no reference counterpart within either radius at all, so this filter is kept at `match_radius_px`, the
+/// cheapest of the three variants measured.
 ///
 /// Survivors become [`Seed`]s (`peak`/`flux` copied from the stored fit's own `amplitude`/`signal`, which only ORDER
 /// the seeds — any unit difference between the stored fits and this native plane leaves the order unchanged), sorted
 /// brightest-first, capped at `max_stars`, then fitted. `Err(TooFewMatches)` when fewer than [`MIN_MATCHES`] pairs
 /// survive; the caller reports the frame's too-few outcome (there is no detection to fall back to).
 ///
-/// Pairing is `choose_pairing_widened` (ruling C-2). `measured_sample` / [`crate::stacking::robust::rcr`] /
-/// `fit_local_scale` run UNCHANGED.
+/// Pairing is `choose_pairing_widened`. `measured_sample` / [`crate::stacking::robust::rcr`] / `fit_local_scale` run
+/// UNCHANGED.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 #[allow(clippy::too_many_arguments)]
@@ -1470,8 +1419,8 @@ pub fn relative_scale_from_seeds(
     .map(|(r, _diag, _breakdown)| r)
 }
 
-/// [`relative_scale_from_seeds`] on `allowed` only (plan 6b-3 D6): a seed
-/// whose mapped position lies outside it is counted as out of coverage.
+/// [`relative_scale_from_seeds`] on `allowed` only: a seed whose mapped position lies outside it is counted as out of
+/// coverage.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 #[allow(clippy::too_many_arguments)]
@@ -1510,28 +1459,19 @@ pub fn relative_scale_from_seeds_masked(
 
 /// Counts of seeds surviving each step of the seeds-based scale estimate, for diagnostics.
 ///
-/// Fix round 3, ruling C-13, LEVER 1's own instrument: a per-STAGE count of
-/// [`relative_scale_from_seeds`]'s filter chain, so a caller can see WHICH
-/// step is responsible for the gap between Measure's own fit count and the
-/// number that ends up matched — never called by `normalize_frame` or any
-/// other production path. `available` is `fits.len()`; each later field
-/// counts survivors of one more step, in the SAME order the function itself
-/// applies them: `in_coverage` (the mapped, rounded position falls inside
-/// the reference canvas), `past_saturation` (the warped plane's own pixel
-/// value at that position clears [`SATURATION`]), `past_preselect` (a
-/// reference star sits within `match_radius_px` of the mapped, UNFITTED
-/// position, BEFORE the `max_stars` cap — ruling C-13, LEVER 1 measured
-/// this as the dominant nominal loss, 24-44% of real frames' in-coverage,
-/// unsaturated seeds, but ALSO measured that relaxing or removing it does
-/// not recover those stars — `matched` and `scale` came back unchanged
-/// whether this filter ran at `match_radius_px`, at `2 ×` it, or not at
-/// all, so the filter is kept as the cheapest of the three; the lost stars
-/// have no reference counterpart within either radius, full stop),
-/// `fit_accepted` (the one fit produced a `StarFit` for that
-/// seed — a seed can still be dropped here: the admission check in
-/// `psf_signal::fit_one`, a fit that failed to converge, or `dedupe`
-/// collapsing two seeds that walked onto the same star), `matched` (the
-/// pairing + `measured_sample` step — [`ScaleResult::matches`] is exactly
+/// For diagnosis: a per-STAGE count of [`relative_scale_from_seeds`]'s filter chain, so a caller can see WHICH step
+/// is responsible for the gap between Measure's own fit count and the number that ends up matched — never called by
+/// `normalize_frame` or any other production path. `available` is `fits.len()`; each later field counts survivors of
+/// one more step, in the SAME order the function itself applies them: `in_coverage` (the mapped, rounded position
+/// falls inside the reference canvas), `past_saturation` (the warped plane's own pixel value at that position clears
+/// [`SATURATION`]), `past_preselect` (a reference star sits within `match_radius_px` of the mapped, UNFITTED
+/// position, BEFORE the `max_stars` cap; this is the dominant nominal loss, 24-44% of real frames' in-coverage,
+/// unsaturated seeds, but ALSO measured that relaxing or removing it does not recover those stars — `matched` and
+/// `scale` came back unchanged whether this filter ran at `match_radius_px`, at `2 ×` it, or not at all, so the
+/// filter is kept as the cheapest of the three; the lost stars have no reference counterpart within either radius,
+/// full stop), `fit_accepted` (the one fit produced a `StarFit` for that seed — a seed can still be dropped here: the
+/// admission check in `psf_signal::fit_one`, a fit that failed to converge, or `dedupe` collapsing two seeds that
+/// walked onto the same star), `matched` (the pairing + `measured_sample` step — [`ScaleResult::matches`] is exactly
 /// this number).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeedFilterBreakdown {
@@ -1549,9 +1489,8 @@ pub struct SeedFilterBreakdown {
     pub matched: usize,
 }
 
-/// Diagnostic-only (ruling C-13, LEVER 1): exactly
-/// [`relative_scale_from_seeds`]'s own computation, plus the
-/// [`SeedFilterBreakdown`] the `_core` body already tallies for free.
+/// Diagnostic-only: exactly [`relative_scale_from_seeds`]'s own computation, plus the [`SeedFilterBreakdown`] the
+/// `_core` body already tallies for free.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 #[allow(clippy::too_many_arguments)]
@@ -1850,8 +1789,8 @@ fn relative_scale_from_seeds_core(
 /// `ln/mod.rs`) calls [`relative_scale_from_seeds`] against the group's ONE prepared reference channel and the frame's
 /// stored list instead.
 ///
-/// A PSF-signal TEST/FIXTURE helper (final review M-2): it hard-codes `LnFluxEstimator::PsfSignal`, and builds its own
-/// tile tables. Only this module's tests and Athenaeum's `ln_probe` example call it, so it stays `pub` under this name.
+/// A PSF-signal TEST/FIXTURE helper: it hard-codes `LnFluxEstimator::PsfSignal`, and builds its own tile tables. No
+/// stage calls it.
 #[allow(clippy::too_many_arguments)]
 pub fn relative_scale(
     reference: &[f32],

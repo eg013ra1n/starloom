@@ -2,15 +2,14 @@
 //!
 //! This is Athenaeum's master build (`run_build`) without the catalog. The frames may be plain FITS, XISF, or
 //! compressed (`.fz`, `.fits.gz`, an extension HDU): the integration engine reads a plain 2-D FITS frame directly and
-//! spills every other file through the image reader (P2-R22). The master holds its frames' stored values, an XISF bounded
-//! from 0 to their full scale (`XisfBounds::UpTo`); the
-//! header is the card set of an Athenaeum master (`build_master_cards`) with `SLM_*` cards in place of its own cards
-//! (P2-R6), carrying the values Athenaeum writes, and a flat carries its normalization constants (`SLM_FNRM`, and for
-//! a CFA flat `SLM_FNR`/`SLM_FNG`/`SLM_FNB`).
+//! spills every other file through the image reader. The master holds its frames' stored values, an XISF bounded from
+//! 0 to their full scale (`XisfBounds::UpTo`); the header is the card set of an Athenaeum master
+//! (`build_master_cards`) with `SLM_*` cards in place of its own cards, carrying the values Athenaeum writes, and a
+//! flat carries its normalization constants (`SLM_FNRM`, and for a CFA flat `SLM_FNR`/`SLM_FNG`/`SLM_FNB`).
 //!
 //! Every mismatch a master can be refused for (too few frames, a frame with more than one plane, frames of different
 //! sizes, a pre-calibration master of another size) is found from the headers, before any pixel is read. Every
-//! decoding step runs on the context's pool (SL-9).
+//! decoding step runs on the context's pool.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

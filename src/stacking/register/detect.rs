@@ -1,38 +1,38 @@
-//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the SNR cut and the
+//! Registration stars: the frame's stored star list, chosen by its stored flags, then the SNR cut and the
 //! brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
 //!
-//! # Trailed stars (Athenaeum #86)
+//! # Trailed stars
 //!
-//! Registration asks nothing of a star's shape. A frame's own trailing (tracking, wind) is common to its stars, so it moves
-//! none of them against the others, and the map is fitted on their mutual places. A galaxy or a blended pair sits on the sky
-//! and matches in the other frame as a star does; a satellite's trail or a cosmic ray matches nothing there, and the RANSAC
-//! drops it. The map itself is judged by its inliers, its coverage and its residual, never by the stars' shapes. The cut
-//! that stood here (0.8 of eccentricity) left an evenly trailed frame no stars at all: LDN 621 registered 28 of its 33
-//! frames with it and 33 without, M 4 12 of 28 and 28.
+//! Registration asks nothing of a star's shape. A frame's own trailing (tracking, wind) is common to its stars, so it
+//! moves none of them against the others, and the map is fitted on their mutual places. A galaxy or a blended pair
+//! sits on the sky and matches in the other frame as a star does; a satellite's trail or a cosmic ray matches nothing
+//! there, and the RANSAC drops it. The map itself is judged by its inliers, its coverage and its residual, never by
+//! the stars' shapes. A cut on eccentricity
+//! would leave an evenly trailed frame no stars at all.
 //!
-//! # Clipped stars (Athenaeum #37)
+//! # Clipped stars
 //!
-//! Registration keeps the clipped stars. Rustafits' per-star clipped-star test (Athenaeum #35) flags a star whose pixels
-//! reach its own clip level as `SATURATED` and fits it without those pixels, so its centre does not lean on a flat top;
-//! other programs keep such stars for registration (Siril's documentation says that removing them "can break
-//! registration"; PixInsight's StarAlignment and ASTAP read them too). A list the star limit cut carries the `BLOCK` fits,
-//! and `BLOCK` is also on the flagged clipped stars fitted apart (rustafits sets it on the fits that ran): registration
+//! Registration keeps the clipped stars. Rustafits' per-star clipped-star test flags a star whose pixels reach its
+//! own clip level as `SATURATED` and fits it without those pixels, so its centre does not lean on a flat top; other
+//! programs keep such stars for registration (Siril's documentation says that removing them "can break registration";
+//! PixInsight's StarAlignment and ASTAP read them too). A list the star limit cut carries the `BLOCK` fits, and
+//! `BLOCK` is also on the flagged clipped stars fitted apart (rustafits sets it on the fits that ran): registration
 //! reads the `BLOCK` fits, and tells the clipped stars it keeps by that bit, never by `SATURATED`, which a rest fit
-//! whose window meets a clipped pixel carries too. It applies no absolute amplitude cut of its own: the old one
-//! (a fitted `background + amplitude` of 0.95 of full scale) was not a test of clipping, because an undersampled,
-//! unclipped star's fitted peak passes the level (on the LDN 1217 set at limit 1000 it refused 273 of 506 block fits a
-//! frame, none of them flagged clipped), and the clipped ones are already told apart by their flag. The SNR
-//! cut stays, and it is rustafits' [`BlockFloor::keeps`], the predicate the star limit's block floor counts with, so the
-//! block holds registration's budget of the stars it keeps.
+//! whose window meets a clipped pixel carries too. It applies no absolute amplitude cut of its own: the old one (a
+//! fitted `background + amplitude` of 0.95 of full scale) was not a test of clipping, because an undersampled,
+//! unclipped star's fitted peak passes the level (on one set at limit 1000 it refused 273 of 506 block fits a frame,
+//! none of them flagged clipped), and the clipped ones are already told apart by their flag. The SNR cut stays, and
+//! it is rustafits' [`BlockFloor::keeps`], the predicate the star limit's block floor counts with, so the block holds
+//! registration's budget of the stars it keeps.
 
 use super::DetectionConfig;
 use crate::stacking::measure::ADU_SCALE;
 use crate::star_measure::BlockFloor;
 use crate::stacking::psf_signal::StarFit;
 
-/// Absolute saturation level in native `[0, 1]` units: a pixel at or above it has a flat top and no usable value. Local
-/// normalization's guard on the warped plane reads it (`ln::scale::warped_pixel_is_saturated`); registration reads no
-/// absolute level since Athenaeum #37 (a fit's clipping is its `SATURATED` flag).
+/// Absolute saturation level in native `[0, 1]` units: a pixel at or above it has a flat top and no usable value.
+/// Local normalization's guard on the warped plane reads it (`ln::scale::warped_pixel_is_saturated`); registration
+/// reads no absolute level (a fit's clipping is its `SATURATED` flag).
 pub const SATURATION: f32 = 0.95;
 
 /// One registration star: a point source of the frame's star list (a fit's centre, flux and widths).
@@ -72,27 +72,26 @@ pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool
 /// weighted pairing (`pair_projected`) to use identically either way.
 const FWHM_TO_SIGMA: f64 = 2.354_820_045_030_949_3;
 
-/// Turn the frame's star list into its registration stars (spec 5.3): the fits chosen by the stored flags and never by
-/// testing a weight (F2 #8), `passes_register_cuts` applied per fit, sorted brightest-first and truncated to
-/// `max_stars`.
+/// Turn the frame's star list into its registration stars: the fits chosen by the stored flags and never by testing a
+/// weight, `passes_register_cuts` applied per fit, sorted brightest-first and truncated to `max_stars`.
 ///
-/// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every fit of it. A list that
-/// binds (is not whole) carries the `BLOCK` fits: the fits visited until the brightest voters are counted (⌈N / 2⌉) and
-/// the fits registration keeps (its budget, [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)),
-/// so the block holds the budget whatever the star limit, the same stars in every frame of a group; and the clipped stars
-/// the per-star test of Athenaeum #35 flagged `SATURATED` and fitted apart without their clipped pixels, which rustafits
-/// marks `BLOCK` too (the test reads the detection's data only, so they are the same stars in every frame; clipped stars
-/// are what other programs register on, and a field with few unclipped stars would otherwise have none to register by).
-/// A rest fit is a per-frame sample and would match poorly across frames, so it is left out, whatever else it carries:
-/// the `SATURATED` bit of a rest fit whose window met a clipped pixel is not read. A mono frame's list and an OSC
-/// frame's alike: an OSC list's positions are native mosaic pixels, which are the debayered image's own.
+/// `whole` is the list's stored flag. A whole list has every weight 1 and registration reads every fit of it. A list
+/// that binds (is not whole) carries the `BLOCK` fits: the fits visited until the brightest voters are counted (⌈N /
+/// 2⌉) and the fits registration keeps (its budget,
+/// [`AlgorithmConfig::block_floor`](crate::stacking::config::AlgorithmConfig::block_floor)), so the block holds the
+/// budget whatever the star limit, the same stars in every frame of a group; and the clipped stars the per-star test
+/// flagged `SATURATED` and fitted apart without their clipped pixels, which rustafits marks `BLOCK` too (the test
+/// reads the detection's data only, so they are the same stars in every frame; clipped stars are what other programs
+/// register on, and a field with few unclipped stars would otherwise have none to register by). A rest fit is a
+/// per-frame sample and would match poorly across frames, so it is left out, whatever else it carries: the
+/// `SATURATED` bit of a rest fit whose window met a clipped pixel is not read. A mono frame's list and an OSC frame's
+/// alike: an OSC list's positions are native mosaic pixels, which are the debayered image's own.
 ///
-/// [`Star::flux`] is `fit.signal / ADU_SCALE` (ruling C-18, item 2): a [`StarFit`]'s fields are ADU-scaled
-/// (`measure` fits at exactly that scale), where a [`Star`] is in the native `[0, 1]`-ish domain, so a caller that
-/// reads `Star.flux` absolutely and not as a same-list ranking key gets the native figure.
+/// [`Star::flux`] is `fit.signal / ADU_SCALE`: a [`StarFit`]'s fields are ADU-scaled (`measure` fits at exactly that
+/// scale), where a [`Star`] is in the native `[0, 1]`-ish domain, so a caller that reads `Star.flux` absolutely and
+/// not as a same-list ranking key gets the native figure.
 ///
-/// `pub` for the star measurement lab's probe (Athenaeum's `star_probe` example); the run calls it from inside the
-/// crate.
+/// Public for measurement tools; the pipeline calls it from inside the crate.
 pub fn stars_from_fits(
     fits: &[StarFit],
     whole: bool,

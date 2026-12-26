@@ -2,7 +2,7 @@
 //!
 //! Every manifest entry and every report records [`all_versions`]: each version constant of this build under the
 //! constant's own name, as `tests/stage_goldens.rs` spells it (`ALIGN_VERSION`, never `align`). They are a record for
-//! the user to read (P2-R24): nothing compares them, and a product made by another build is used as it is.
+//! the user to read: nothing compares them, and a product made by another build is used as it is.
 
 use std::collections::BTreeMap;
 
@@ -50,7 +50,7 @@ pub fn recorded_versions() -> BTreeMap<String, u32> {
     all_versions().into_iter().map(|(name, v)| (name.to_string(), v)).collect()
 }
 
-/// The version cards a product carries (P2-R6), each with the [`all_versions`] key whose value it holds.
+/// The version cards a product carries, each with the [`all_versions`] key whose value it holds.
 pub const VERSION_CARDS: [(&str, &str); 8] = [
     ("SLM_MSV", "MEASURE_STAGE_VERSION"),
     ("SLM_MV", "MEASURE_VERSION"),

@@ -1,8 +1,6 @@
-//! Recipe orchestration (spec §4, §9): banded streaming + per-pixel combine.
-//! Memory: N × band, sized per build by `integration::band_budget` from the
-//! machine and the compute-queue ceiling (see that module) rather than a
-//! compile-time constant. Parallelism: rayon over the pixels of the current
-//! band via the shared image pool.
+//! Recipe orchestration: banded streaming + per-pixel combine. Memory: N × band, sized per build by
+//! `integration::band_budget` from the machine and the compute-queue ceiling (see that module) rather than a
+//! compile-time constant. Parallelism: rayon over the pixels of the current band via the shared image pool.
 
 use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use super::combine::{self, combine_pixel, IntegrationRecipe};
@@ -18,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The version of the engine's per-pixel combine (banded streaming, rejection and the flat's normalization), used by
-/// calibration masters and master lights alike. A signal version: it enters no hash, and no cache keys this stage. Bump
-/// it when a change moves the output numbers; the `stage_goldens` test fails until it does, and Athenaeum's tripwire
-/// pins it so the bump is accepted on purpose (spec SL-19).
+/// calibration masters and master lights alike. A signal version: it enters no hash, and no cache keys this stage.
+/// Bump it when a change moves the output numbers; the `stage_goldens` test fails until it does, and Athenaeum's
+/// tripwire pins it so the bump is accepted on purpose.
 pub const ENGINE_VERSION: u32 = 2;
 
 /// One integrated plane and the accounting of the run that made it. Samples are in the units of the input frames (DN
@@ -46,14 +44,11 @@ pub struct IntegrationOutput {
     /// Output pixels whose ENTIRE stack was non-finite — nothing left to
     /// combine, so 0.0 was written.
     pub all_bad_pixels: usize,
-    /// Wall time spent inside `BandSource::read_band` across every band,
-    /// including a flat's pass-1 reads. Separated from `combine_duration`
-    /// because the two phases have completely different bottlenecks and only
-    /// the engine can tell them apart. Since perf tier 1 Task 1, `band_loop`
-    /// prefetches band N+1's read while band N combines, so this and
-    /// `combine_duration` overlap in wall-clock time — `read_duration +
-    /// combine_duration` may exceed the run's own elapsed time. Pass 1's
-    /// central-third read (flats only) stays sequential and is unaffected.
+    /// Wall time spent inside `BandSource::read_band` across every band, including a flat's pass-1 reads. Separated
+    /// from `combine_duration` because the two phases have completely different bottlenecks and only the engine can
+    /// tell them apart. `band_loop` prefetches band N+1's read while band N combines, so this and `combine_duration`
+    /// overlap in wall-clock time — `read_duration + combine_duration` may exceed the run's own elapsed time. Pass
+    /// 1's central-third read (flats only) stays sequential and is unaffected.
     pub read_duration: std::time::Duration,
     /// Wall time spent in the parallel per-pixel combine across every band.
     /// See `read_duration`'s doc for the overlap this now has with it.
@@ -73,24 +68,16 @@ pub struct IntegrationOutput {
     /// padding are never read, and a flat's pass 1 reads only its central
     /// third.
     pub bytes_read: u64,
-    /// Perf tier A Task 0 (audit §3.3, item I11): CPU time (thread-seconds,
-    /// summed — not wall time) spent inside per-pixel combine work, one
-    /// `Instant` delta per rayon leaf of `integrate_stack`'s row-processing
-    /// `for_each_init` (each leaf's own `RowState::Drop`, see
-    /// `engine.rs`'s `LeafCpuTimer`), added into a shared atomic. On a
-    /// fully parallel run this approaches `combine_duration × pool
-    /// threads`; it can never exceed that bound. `Duration::ZERO` for
-    /// `run_banded`'s plain average/median combine path, which has no
-    /// per-leaf timer of its own — that path is the simple, un-rejected
-    /// master-build combine `combine_duration` already accounts for well
-    /// enough on its own.
+    /// CPU time (thread-seconds, summed — not wall time) spent inside per-pixel combine work, one `Instant` delta per
+    /// rayon leaf of `integrate_stack`'s row-processing `for_each_init` (each leaf's own `RowState::Drop`, see
+    /// `engine.rs`'s `LeafCpuTimer`), added into a shared atomic. On a fully parallel run this approaches
+    /// `combine_duration × pool threads`; it can never exceed that bound. `Duration::ZERO` for `run_banded`'s plain
+    /// average/median combine path, which has no per-leaf timer of its own — that path is the simple, un-rejected
+    /// master-build combine `combine_duration` already accounts for well enough on its own.
     pub combine_cpu_duration: std::time::Duration,
-    /// `reject_linear_fit`'s outer convergence-loop pass count, summed over
-    /// every pixel stack this call combined (perf tier A Task 0, audit
-    /// §3.3). Zero unless `Rejection::LinearFitClip` was the active
-    /// algorithm for at least one pixel. Divide by `width * height` for the
-    /// per-plane mean the "plane integrated" log line reports
-    /// (`rejection_iters_mean`).
+    /// `reject_linear_fit`'s outer convergence-loop pass count, summed over every pixel stack this call combined.
+    /// Zero unless `Rejection::LinearFitClip` was the active algorithm for at least one pixel. Divide by `width *
+    /// height` for the per-plane mean the "plane integrated" log line reports (`rejection_iters_mean`).
     pub rejection_iters_total: u64,
     /// The pencil steps of the least-absolute-deviation line the linear-fit
     /// rejection clips against (each a line through one sample, its best
@@ -116,30 +103,22 @@ pub struct EngineProgress<'a> {
     /// the two progress numbers on the SAME event, not a bug. A bias-like
     /// build (one pass) never sees this — its two numbers always agree.
     ///
-    /// Fires MORE than once per band (fix round 2, I2): in addition to the
-    /// existing call at band END, `BandSource::read_band_with_progress`
-    /// calls this once per FRAME as its read completes, with `band_index_1based`/
-    /// `bands_total` held at the band currently in flight and
-    /// `bytes_read_so_far` climbing within it — Task 6 cut `bands_total` to
-    /// as few as 2, so waiting for a whole band to end can mean minutes of
-    /// silence otherwise. For a FLAT this callback also fires DURING pass 1
-    /// (`integrate_flat_inner`'s own read loop, before pass 2 has started at
-    /// all) with `band_index_1based` pinned at `0` — "no pass-2 band
-    /// reached yet" — against the same two-pass `bytes_total` used
-    /// everywhere else, so pass 1 is no longer a silent 25% of the run: a
-    /// caller only needs `bytes_read_so_far`/`bytes_total` to see it move.
+    /// Fires MORE than once per band: in addition to the existing call at band END,
+    /// `BandSource::read_band_with_progress` calls this once per FRAME as its read completes, with
+    /// `band_index_1based`/ `bands_total` held at the band currently in flight and `bytes_read_so_far` climbing
+    /// within it — `bands_total` can be as few as 2, so waiting for a whole band to end can mean minutes of silence
+    /// otherwise. For a FLAT this callback also fires DURING pass 1 (`integrate_flat_inner`'s own read loop, before
+    /// pass 2 has started at all) with `band_index_1based` pinned at `0` — "no pass-2 band reached yet" — against the
+    /// same two-pass `bytes_total` used everywhere else, so pass 1 is no longer a silent 25% of the run: a caller
+    /// only needs `bytes_read_so_far`/`bytes_total` to see it move.
     pub on_band: &'a (dyn Fn(usize, usize, u64, u64) + Sync),
 
-    /// Combine-phase tick (fix wave item 2, whole-branch review). `on_band`
-    /// above has nothing left to say once a band's bytes are all in — its
-    /// last call for a band already sits at that band's ceiling — but the
-    /// parallel per-pixel combine that follows can then run for seconds
-    /// (single digits on the profiling machine at 100 frames; scales as
-    /// frames x pixels / cores) with no read events left to hang a percent
-    /// off. Task 6 can resolve a build to exactly ONE band (routine at
-    /// >=32 GB visible RAM), which turns that silence into the WHOLE
-    /// combine: a progress indicator frozen at 100% reads as "finished and
-    /// stuck", worse than one frozen partway.
+    /// Combine-phase tick. `on_band` above has nothing left to say once a band's bytes are all in — its last call for
+    /// a band already sits at that band's ceiling — but the parallel per-pixel combine that follows can then run for
+    /// seconds (single digits on the profiling machine at 100 frames; scales as frames x pixels / cores) with no read
+    /// events left to hang a percent off. The band budget can resolve a build to exactly ONE band (routine at >=32 GB
+    /// visible RAM), which turns that silence into the WHOLE combine: a progress indicator frozen at 100% reads as
+    /// "finished and stuck", worse than one frozen partway.
     ///
     /// Fired from `band_loop`'s per-row tick, on both the master and the
     /// stacking path, via an `AtomicUsize` row counter, periodically (a row
@@ -180,7 +159,7 @@ pub enum FlatPrecal {
         width: usize,
         /// Master height, in pixels; must equal the flats' height.
         height: usize,
-        /// What the master's samples are worth ([`preload_master_plane`](crate::calibration_library::light_cal::preload_master_plane)).
+        /// What the master's samples are worth ([`preload_master_plane`]).
         scale: SampleScale,
     },
     /// One constant in the counts of the first flat's own kind (ADU; a float in the unit range counts 65535 to 1.0),
@@ -721,14 +700,11 @@ fn integrate_bias_like_inner(
     run_banded(&src, &units, &scales, None, 1.0, recipe, pool, cancel, &progress, io)
 }
 
-/// One frame's local-normalization row evaluator (M2, spec §5.2): given the
-/// absolute output row `y` (band-relative rows must be offset by the band's
-/// own `y0` before calling this — see `integrate_stack`'s band loop), fills
-/// `a_row`/`b_row` (both the plane's `width` long) with the per-pixel
-/// `(a, b)` local pair so the caller applies `v′ = a·v + b` in place of that
-/// frame's global normalization pair. `FnMut`, not `Fn`: an instance is
-/// never shared between workers (see `LocalNormRowFactory` below), so it is
-/// free to own real mutable scratch with no locking.
+/// One frame's local-normalization row evaluator: given the absolute output row `y` (band-relative rows must be
+/// offset by the band's own `y0` before calling this — see `integrate_stack`'s band loop), fills `a_row`/`b_row`
+/// (both the plane's `width` long) with the per-pixel `(a, b)` local pair so the caller applies `v′ = a·v + b` in
+/// place of that frame's global normalization pair. `FnMut`, not `Fn`: an instance is never shared between workers
+/// (see `LocalNormRowFactory` below), so it is free to own real mutable scratch with no locking.
 ///
 /// Defined here, as an opaque closure, rather than taking
 /// `crate::stacking::ln::grid::LnGrid` directly: `integration/` is gated on
@@ -737,15 +713,12 @@ fn integrate_bias_like_inner(
 /// compilation to a feature it does not otherwise need.
 pub type LocalNormRow<'a> = dyn FnMut(usize, &mut [f32], &mut [f32]) + 'a;
 
-/// Factory for one frame's [`LocalNormRow`] (M2, fix round 1, item 3):
-/// called once per rayon WORKER (via `for_each_init` in `integrate_stack`'s
-/// band loop, never per row or per pixel) to produce a fresh, independent
-/// evaluator that worker owns exclusively for the rest of the band. The
-/// caller (`stacking::integrate::integrate_planes`, via `local_norm_row`)
-/// builds one of these per frame per plane by closing over that frame's
-/// `LnGrid`; every call to the factory allocates ITS OWN `LnScratch`, so
-/// concurrent workers never contend on one frame's scratch buffer the way a
-/// single shared `Fn` + `Mutex<LnScratch>` would.
+/// Factory for one frame's [`LocalNormRow`]: called once per rayon WORKER (via `for_each_init` in `integrate_stack`'s
+/// band loop, never per row or per pixel) to produce a fresh, independent evaluator that worker owns exclusively for
+/// the rest of the band. The caller (`stacking::integrate::integrate_planes`, via `local_norm_row`) builds one of
+/// these per frame per plane by closing over that frame's `LnGrid`; every call to the factory allocates ITS OWN
+/// `LnScratch`, so concurrent workers never contend on one frame's scratch buffer the way a single shared `Fn` +
+/// `Mutex<LnScratch>` would.
 pub type LocalNormRowFactory<'a> = dyn Fn() -> Box<LocalNormRow<'a>> + Sync + 'a;
 
 /// Perf tier A Task 0 (audit §3.3, item I11): one rayon LEAF's own CPU-time
@@ -871,17 +844,12 @@ pub struct StackParams<'a, 'f> {
     pub range_high: Option<f32>,
     /// Accumulate per-pixel low/high rejection counts.
     pub rejection_maps: bool,
-    /// Per-frame local-normalization row evaluator FACTORY (M2, spec §5.2).
-    /// `None` (the whole option) means no frame has a grid — every Plan 4
-    /// caller passes this, and the band loop skips the local-normalization
-    /// work entirely, byte-identical to before this field existed. A
-    /// frame's own entry is `None` when that frame has no sidecar (including
-    /// the plan 6b-3 D7 low-overlap fallback to global normalization); it then
-    /// keeps using its global `rejection`/`output` pair (see
-    /// `local_for_rejection`/`local_for_output` below for which pair(s) a
-    /// grid actually replaces). A `Some` entry is a FACTORY, not the
-    /// evaluator itself (fix round 1, item 3) — `integrate_stack` calls it
-    /// once per worker thread, never per row/pixel.
+    /// Per-frame local-normalization row evaluator FACTORY. `None` (the whole option) means no frame has a grid — the
+    /// band loop then skips the local-normalization work entirely, byte-identical to before this field existed. A
+    /// frame's own entry is `None` when that frame has no sidecar (including the low-overlap fallback to global
+    /// normalization); it then keeps using its global `rejection`/`output` pair (see
+    /// `local_for_rejection`/`local_for_output` below for which pair(s) a grid actually replaces). A `Some` entry is
+    /// a FACTORY, not the evaluator itself — `integrate_stack` calls it once per worker thread, never per row/pixel.
     ///
     /// `'f` is deliberately its OWN lifetime parameter, distinct from `'a`:
     /// the factories genuinely live as long as the caller's underlying LN
@@ -900,36 +868,24 @@ pub struct StackParams<'a, 'f> {
     /// Apply a frame's local pair to the output sample, in place of
     /// `output[i]`, for a frame that has one.
     pub local_for_output: bool,
-    /// M3 Task 2 (spec §6.2, ruling R-M3-8): receives one band's per-frame
-    /// rejection bitmap after each band's per-pixel combine — `None` (every
-    /// caller before this field existed, and every caller that doesn't want
-    /// drizzle's survivor mask) skips the whole band-sized bit buffer and
-    /// its allocation entirely; see `integrate_stack`'s band loop for how
-    /// the `Some`/`None` cases are split so the `None` path pays no cost
-    /// for a feature it isn't using.
+    /// Receives one band's per-frame rejection bitmap after each band's per-pixel combine — `None` (every caller
+    /// before this field existed, and every caller that doesn't want drizzle's survivor mask) skips the whole
+    /// band-sized bit buffer and its allocation entirely; see `integrate_stack`'s band loop for how the `Some`/`None`
+    /// cases are split so the `None` path pays no cost for a feature it isn't using.
     pub rejection_bits: Option<&'a (dyn RejectionBitSink + 'a)>,
-    /// M4c Task 3 (spec §6.2's large-scale paragraph, ruling R-M4c-4):
-    /// samples this source marks are dropped BEFORE any rejection algorithm
-    /// runs — the algorithm then decides among what is left, and the forced
-    /// samples are counted as rejected in the low/high maps, in
-    /// `rejected_per_frame` and (when a sink is present) in the bitmaps,
-    /// exactly the way a RANGE rejection is. They are NOT counted in
-    /// `base.rejected_fraction`, which stays algorithm-only (see
-    /// `StackOutput`'s own doc). `None` — every caller before this field
-    /// existed, and every first-pass caller — leaves the per-pixel loop
-    /// byte-identical: the forced test is a `bool && …` over a local the
-    /// compiler proves false.
+    /// Large-scale rejection: samples this source marks are dropped BEFORE any rejection algorithm runs — the
+    /// algorithm then decides among what is left, and the forced samples are counted as rejected in the low/high
+    /// maps, in `rejected_per_frame` and (when a sink is present) in the bitmaps, exactly the way a RANGE rejection
+    /// is. They are NOT counted in `base.rejected_fraction`, which stays algorithm-only (see `StackOutput`'s own
+    /// doc). `None` — every caller before this field existed, and every first-pass caller — leaves the per-pixel loop
+    /// byte-identical: the forced test is a `bool && …` over a local the compiler proves false.
     pub forced_rejection: Option<&'a (dyn RejectionBitSource + 'a)>,
-    /// Plan 6b-3 D4: count, per output pixel, the frames whose RAW sample is
-    /// finite — geometric coverage, before range and algorithm rejection —
-    /// into [`StackOutput::coverage`]. A post-pass over each band's
-    /// already-read planes after its combine: the per-pixel combine loop
-    /// never sees it, so `false` executes exactly what it did before.
+    /// Count, per output pixel, the frames whose RAW sample is finite — geometric coverage, before range and
+    /// algorithm rejection — into [`StackOutput::coverage`]. A post-pass over each band's already-read planes after
+    /// its combine: the per-pixel combine loop never sees it, so `false` executes exactly what it did before.
     pub coverage: bool,
-    /// Plan 6b-3 D4: a pixel no frame covers is NaN instead of 0.0 (a
-    /// project's LN reference on its grid, spec §5.6). Implies the count. A
-    /// pixel whose finite samples were all range-rejected is covered and
-    /// stays 0.0.
+    /// A pixel no frame covers is NaN instead of 0.0 (a project's LN reference on its grid). Implies the count. A
+    /// pixel whose finite samples were all range-rejected is covered and stays 0.0.
     pub empty_as_nan: bool,
 }
 
@@ -962,11 +918,9 @@ pub struct StackOutput {
     pub coverage: Option<Vec<f32>>,
 }
 
-/// Weighted, normalized banded integration with survivor accounting (spec
-/// §6.1–6.2). Per sample: finiteness (missing coverage is skipped, not
-/// rejected), range rejection on the raw value, then the rejection copy
-/// `raw·rs + ro` decides survival and the output copy `raw·os + oo` is what
-/// the survivors' weighted mean (or median) is taken over.
+/// Weighted, normalized banded integration with survivor accounting. Per sample: finiteness (missing coverage is
+/// skipped, not rejected), range rejection on the raw value, then the rejection copy `raw·rs + ro` decides survival
+/// and the output copy `raw·os + oo` is what the survivors' weighted mean (or median) is taken over.
 #[allow(clippy::too_many_arguments)]
 pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
     src: &S,
@@ -1769,11 +1723,9 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
     })
 }
 
-/// Integrates lazily resampled registered frames (spec §6.1): every band is
-/// resampled from the calibrated files through their transforms on the
-/// way in, so no registered file is ever written. Thin wrapper over
-/// `integrate_stack`: identity normalization pairs, unit weights, no range
-/// rejection, no rejection maps.
+/// Integrates lazily resampled registered frames: every band is resampled from the calibrated files through their
+/// transforms on the way in, so no registered file is ever written. Thin wrapper over `integrate_stack`: identity
+/// normalization pairs, unit weights, no range rejection, no rejection maps.
 #[allow(clippy::too_many_arguments)]
 pub fn integrate_registered(
     src: &RegisteredSource,

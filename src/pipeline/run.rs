@@ -1,10 +1,10 @@
 //! `run`: the stages one after another over all the groups' lights, into one working folder.
 //!
-//! It is a sequence of the stage functions, not a second implementation (P2-R3): `calibrate` (which builds the masters
-//! of every `CalSource::Raw` first), `measure`, `register`, `normalize` (only when [`ln_runs`]) and `stack` (with the
-//! drizzle). Nothing is checked between the stages and nothing is cached (P2-R24): `run` makes one master from all the
-//! lights, and a plan's groups are calibration groups only (P2-R12). The calibrated frames go to `<work>/calibrated/`
-//! as plain FITS, which is what the later stages read (P2-R11); `format` is the master's container.
+//! It is a sequence of the stage functions, not a second implementation: `calibrate` (which builds the masters of
+//! every `CalSource::Raw` first), `measure`, `register`, `normalize` (only when [`ln_runs`]) and `stack` (with the
+//! drizzle). Nothing is checked between the stages and nothing is cached: `run` makes one master from all the lights,
+//! and a plan's groups are calibration groups only. The calibrated frames go to `<work>/calibrated/` as plain FITS,
+//! which is what the later stages read; `format` is the master's container.
 //!
 //! The caller clears `<work>/.tmp/` ([`begin_writing`](crate::pipeline::begin_writing)) as it does for any writing
 //! command.

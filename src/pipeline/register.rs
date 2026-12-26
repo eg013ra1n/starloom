@@ -1,10 +1,10 @@
 //! The `register` stage: every frame onto one reference, then the reweigh.
 //!
 //! This mirrors Athenaeum's Register stage (`register_group_pass`, then `reweigh_groups`) for one group, without the
-//! catalog, the two-pass reference pick, the plate-solve seed and the project grid (P2-R3). The reference is a file
-//! the user names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]).
-//! Each included frame's stars are read from its star list, Measure's `.p0.athf` (a mono frame and an OSC frame alike;
-//! no detection runs here) and aligned onto the reference's; the reference itself, when it is one of the frames, gets
+//! catalog, the two-pass reference pick, the plate-solve seed and the project grid. The reference is a file the user
+//! names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]). Each
+//! included frame's stars are read from its star list, Measure's `.p0.athf` (a mono frame and an OSC frame alike; no
+//! detection runs here) and aligned onto the reference's; the reference itself, when it is one of the frames, gets
 //! the identity. A reference outside the stack has no list there: it is measured on the fly with the stack's Measure
 //! options and the mosaic rule, its list used as any frame's and written nowhere.
 //!
@@ -16,12 +16,12 @@
 //!
 //! A named reference that the selection left out is kept in the stack with a warning (a manual pin, as in Athenaeum's
 //! stage 4) and stays under the weight floor; an auto pick is neither. A registered file carries starloom's own cards
-//! (`SLM_VER`, `SLM_CFG`, `SLM_PLV`, `SLM_REF`) and none of its source's `ATH_*` or checksum cards (P2-R6, SL-8).
+//! (`SLM_VER`, `SLM_CFG`, `SLM_PLV`, `SLM_REF`) and none of its source's `ATH_*` or checksum cards.
 //!
 //! A frame that fails to register is excluded when `selection.exclude_on_registration_failure` is set (its row says
 //! why) and refuses the run otherwise, as Athenaeum's run does. A frame that Measure's selection left out is not
-//! registered; its row says so, and a later command that includes it under another config asks for this command again
-//! (P2-R24). Everything that decodes a pixel runs on the context's pool (SL-9).
+//! registered; its row says so, and a later command that includes it under another config asks for this command
+//! again. Everything that decodes a pixel runs on the context's pool.
 
 use std::path::{Path, PathBuf};
 
@@ -58,7 +58,7 @@ use crate::stacking::weights::{best_by_weight, defers_weight_gate, pick_eligible
 pub const REGISTER_DIR: &str = "register";
 /// The folder of the registered frames, under [`REGISTER_DIR`].
 pub const REGISTERED_DIR: &str = "registered";
-/// The card naming the reference a registered frame was resampled onto (P2-R6).
+/// The card naming the reference a registered frame was resampled onto.
 pub const SLM_REF: &str = "SLM_REF";
 
 /// Planes of one reference-geometry channel resident while a worker registers a mono frame (Athenaeum's
@@ -374,10 +374,11 @@ fn unmapped_row(file: &Path, error: String) -> TransformFrame {
 /// Registers `frames` (calibrated plain-FITS frames `measure` has rows for) onto `reference`, reweighs, and writes
 /// `<work>/register/` ([module docs](self)).
 ///
-/// `measure` holds the stored measurements as `measure.json` has them; the weights, the selection and the Measure-time
-/// floor are computed again from it under `cfg` ([`finish`], P2-R21), and only the frames that selection includes are
-/// registered (plus the reference when it is one of the frames). A frame with no row in `measure` refuses the run,
-/// naming it and `starloom measure` (P2-R24). `write_registered` also writes every registered frame's resampled copy.
+/// `measure` holds the stored measurements as `measure.json` has them; the weights, the selection and the
+/// Measure-time floor are computed again from it under `cfg` ([`finish`]), and only the frames that selection
+/// includes are registered (plus the reference when it is one of the frames). A frame with no row in `measure`
+/// refuses the run, naming it and `starloom measure`. `write_registered` also writes every registered frame's
+/// resampled copy.
 ///
 /// The products are built in `<work>/register.part/` and renamed into place together with the manifest entry
 /// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. A group with fewer than

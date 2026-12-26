@@ -1,5 +1,5 @@
-//! Crop to coverage (spec §5.9, plan 6b-3 D10): the rectangle a run keeps,
-//! and the pure operations that apply it to a plane, a header and a file.
+//! Crop to coverage: the rectangle a run keeps, and the pure operations that apply it to a plane, a header and a
+//! file.
 //!
 //! The rectangle is in array pixels of the master (the grid, for a
 //! project). A drizzled output uses the same rectangle `scale` times finer
@@ -127,7 +127,7 @@ pub fn coverage_rect(coverage: &[f32], width: usize, height: usize, k: u32) -> O
 }
 
 /// The part of an image its statistics are read on: the covered pixels, whatever their outline, inside the smallest
-/// rectangle that holds them (Athenaeum issue #129: frames turned against the canvas fill under half of any rectangle).
+/// rectangle that holds them (frames turned against the canvas fill under half of any rectangle).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoveredArea {
     /// The smallest rectangle holding every covered pixel, in array pixels.
@@ -170,12 +170,9 @@ pub(crate) fn present_mask(rect: CropRect, inside: impl Fn(usize) -> bool, width
     mask.contains(&false).then_some(mask)
 }
 
-/// The largest-area rectangle whose EVERY pixel at least `k` frames cover
-/// (plan 6b-3 review I1: a grid master's statistics are measured on covered
-/// pixels only, and `measure_plane` takes a rectangle). The histogram
-/// method, one pass per row, `O(width · height)`; of equal areas the first
-/// found in row order wins. `None` when no pixel reaches `k` (NaN never
-/// does).
+/// The largest-area rectangle whose EVERY pixel at least `k` frames cover (a grid master's statistics are measured on
+/// covered pixels only, and `measure_plane` takes a rectangle). The histogram method, one pass per row, `O(width ·
+/// height)`; of equal areas the first found in row order wins. `None` when no pixel reaches `k` (NaN never does).
 pub fn largest_covered_rect(
     coverage: &[f32],
     width: usize,

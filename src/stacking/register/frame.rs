@@ -1,6 +1,6 @@
-//! The per-frame registration driver: read a calibrated frame's size through
-//! `PlaneReader`, take its registration stars from the frame's stored star list (spec 5.3; no detection runs
-//! here), align onto the reference's stars, and turn the outcome into a `registration_results` row.
+//! The per-frame registration driver: read a calibrated frame's size through `PlaneReader`, take its registration
+//! stars from the frame's stored star list (no detection runs here), align onto the reference's stars, and turn the
+//! outcome into a `registration_results` row.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,13 +39,11 @@ impl From<&DetectedStars> for ReferenceStars {
     }
 }
 
-/// One frame's registration stars, read from its stored star list (perf tier 1 Task 9,
-/// `register_frame`'s split half). Nothing is detected: the stars depend only on the frame's
-/// own list and `cfg.registration` — never on a reference — so this
-/// value is reusable verbatim for as many registration attempts as a
-/// caller likes; `crate::stacking::run`'s two-pass dry pass caches one
-/// of these per frame instead of re-reading and re-detecting the same
-/// pixels for the persisting pass that follows it.
+/// One frame's registration stars, read from its stored star list (`register_frame`'s split half). Nothing is
+/// detected: the stars depend only on the frame's own list and `cfg.registration` — never on a reference — so this
+/// value is reusable verbatim for as many registration attempts as a caller likes; `crate::stacking::run`'s two-pass
+/// dry pass caches one of these per frame instead of re-reading and re-detecting the same pixels for the persisting
+/// pass that follows it.
 ///
 /// `read_ms`/`detect_ms` are the read+detect cost [`detect_frame_stars`]
 /// measured to PRODUCE this value — carried here (rather than threaded as
@@ -55,13 +53,10 @@ impl From<&DetectedStars> for ReferenceStars {
 /// [`register_detected`] does not read them: see its own doc comment for
 /// why its own logged `read_ms`/`detect_ms` are unconditionally `0`.
 ///
-/// `path` (fix round 1, Important finding 1) is the subject's own path —
-/// carried for the same reason: [`register_detected`] has no `Path`
-/// parameter of its own (its 6-argument signature is unchanged from the
-/// brief), so without this field its `"frame registered"`/`"registration
-/// warning"`/`"frame registration failed"` events would carry no
-/// identifying field at all when fired from inside the Register fan-out's
-/// scoped worker threads, which have no span context either.
+/// `path` is the subject's own path — carried for the same reason: [`register_detected`] has no `Path` parameter of
+/// its own, so without this field its `"frame registered"`/`"registration warning"`/`"frame registration failed"`
+/// events would carry no identifying field at all when fired from inside the Register fan-out's scoped worker
+/// threads, which have no span context either.
 #[derive(Debug, Clone)]
 pub struct DetectedStars {
     /// The frame's registration stars, brightest first.
@@ -121,10 +116,10 @@ pub struct FrameRegistration {
     pub duration_ms: u64,
 }
 
-/// The reference frame's registration stars, read from its stored star list (spec 5.3): `fits` is the frame's list
-/// and `whole` its stored flag. Every accepted fit of a whole list is read, the fits with the `BLOCK` bit of a list
-/// that is not whole (see [`stars_from_fits`]); a mono or an OSC frame alike, as the list's positions are native
-/// pixels. Only the file's header is read, for its size.
+/// The reference frame's registration stars, read from its stored star list: `fits` is the frame's list and `whole`
+/// its stored flag. Every accepted fit of a whole list is read, the fits with the `BLOCK` bit of a list that is not
+/// whole (see [`stars_from_fits`]); a mono or an OSC frame alike, as the list's positions are native pixels. Only the
+/// file's header is read, for its size.
 pub fn reference_stars(
     path: &Path,
     cfg: &RegistrationConfig,
@@ -153,15 +148,15 @@ pub fn reference_stars(
     })
 }
 
-/// Read one subject's registration stars from its stored star list: the I/O half of [`register_frame`], split out
-/// (perf tier 1 Task 9) so a caller that already knows the frame will be registered more than once (the two-pass
-/// dry pass, then the persisting pass) reads it exactly ONCE and reuses the result. Depends only on `path`'s header,
-/// the list and `cfg` - never on a reference - which is what makes that reuse safe.
+/// Read one subject's registration stars from its stored star list: the I/O half of [`register_frame`], split out so
+/// a caller that already knows the frame will be registered more than once (the two-pass dry pass, then the
+/// persisting pass) reads it exactly ONCE and reuses the result. Depends only on `path`'s header, the list and
+/// `cfg` - never on a reference - which is what makes that reuse safe.
 ///
 /// `fits` is the frame's list (the accepted fits of its one star list, a mono or an OSC frame alike) and `whole` its
 /// stored flag: every accepted fit of a whole list is read, the fits with the `BLOCK` bit of a list that is not whole
-/// (spec 5.3; [`stars_from_fits`]). No pixel is read, only the header for the frame's size. A list that gives too few
-/// stars returns them as they are and registration takes the too-few-stars outcome.
+/// ([`stars_from_fits`]). No pixel is read, only the header for the frame's size. A list that gives too few stars
+/// returns them as they are and registration takes the too-few-stars outcome.
 ///
 /// Logs its own `"frame stars detected"` debug (path, detections, and the read/list split), the ONE place that timing
 /// is captured; [`register_detected`]'s own log line does not repeat it.
@@ -201,33 +196,22 @@ pub fn detect_frame_stars(
     })
 }
 
-/// Align one frame's already-detected stars onto the reference — the
-/// pixel-CPU half of [`register_frame`] (perf tier 1 Task 9): no I/O, no
-/// star detection, just [`super::align::align`]. `read_ms`/`detect_ms` on its own
-/// `"frame registered"`/`"frame registration failed"` event are therefore
-/// UNCONDITIONALLY `0` — this function never reads or detects, whether
-/// `detected` was produced moments ago (a fresh [`register_frame`] call)
-/// or reused from an earlier detection (a cache hit in
-/// `crate::stacking::run`'s two-pass dry pass); that cost is captured
-/// once, on [`detect_frame_stars`]'s own `"frame stars detected"` event,
-/// wherever it was actually paid. `FrameRegistration::duration_ms` here is
-/// align time only — [`register_frame`] adds the detect+read time back on
-/// top of it so a caller reading `duration_ms` alone still sees the whole
-/// frame's cost.
+/// Align one frame's already-detected stars onto the reference — the pixel-CPU half of [`register_frame`]: no I/O, no
+/// star detection, just [`super::align::align`]. `read_ms`/`detect_ms` on its own `"frame registered"`/`"frame
+/// registration failed"` event are therefore UNCONDITIONALLY `0` — this function never reads or detects, whether
+/// `detected` was produced moments ago (a fresh [`register_frame`] call) or reused from an earlier detection (a cache
+/// hit in `crate::stacking::run`'s two-pass dry pass); that cost is captured once, on [`detect_frame_stars`]'s own
+/// `"frame stars detected"` event, wherever it was actually paid. `FrameRegistration::duration_ms` here is align time
+/// only — [`register_frame`] adds the detect+read time back on top of it so a caller reading `duration_ms` alone
+/// still sees the whole frame's cost.
 ///
-/// `hint`, `policy` and `scale_gate` are M4b's three per-frame inputs,
-/// passed straight through to [`super::align::align`]: an optional plate-solve seed,
-/// which seed leads (ruling R-T6-9), and the scale window this particular
-/// frame is judged against.
+/// `hint`, `policy` and `scale_gate` are passed straight through to [`super::align::align`]: an optional plate-solve
+/// seed, which seed leads, and the scale window this particular frame is judged against.
 ///
-/// Fix round 1, Important finding 1: `path` on all three logged events
-/// (`"frame registered"`, `"registration warning"`, `"frame registration
-/// failed"`) comes from `detected.path` — this function has no `Path`
-/// parameter of its own, so without it these events, fired from inside
-/// the Register fan-out's scoped worker threads (no span context), would
-/// carry no identifying field at all. The logging spec's registration
-/// entry has always said these events "reuse `path`". Task RL: the plate-solve
-/// seed's two refusal events (`log_seed_trail`) carry it for the same reason.
+/// `path` on all three logged events (`"frame registered"`, `"registration warning"`, `"frame registration failed"`)
+/// comes from `detected.path` — this function has no `Path` parameter of its own, so without it these events, fired
+/// from inside the Register fan-out's scoped worker threads (no span context), would carry no identifying field at
+/// all.The plate-solve seed's two refusal events (`log_seed_trail`) carry it for the same reason.
 pub fn register_detected(
     reference: &ReferenceStars,
     detected: &DetectedStars,

@@ -1,58 +1,39 @@
-//! The LN background model at the scale (spec 2026-10-04 §1.2, rulings
-//! L-1…L-6): the large-scale background of one plane (the LN reference, or
-//! a target frame), the same procedure for both, each in its own noise
-//! units. 32-px tiles give robust samples (hot-pixel rescue, clip, median);
-//! a penalized tensor cubic B-spline with knot spacing = the LN scale is
-//! fitted to them with two rejection rounds and a sample-count floor per
-//! knot cell; each reference–target pair is then refitted once on the
-//! samples both kept ([`shared_refit`]), and both surfaces are evaluated on
-//! the `scale/8` node mesh [`super::grid::LnGrid`] uses — node `(i, j)` at
-//! pixel `(i·stride, j·stride)`, the trailing node clamped into the plane.
-//! There is no cell validity gate and no neighbour fill: a tile with too few
-//! present pixels is simply not a sample, and the membrane penalty continues
-//! the surface over it.
+//! The LN background model at the scale: the large-scale background of one plane (the LN reference, or a target
+//! frame), the same procedure for both, each in its own noise units. 32-px tiles give robust samples (hot-pixel
+//! rescue, clip, median); a penalized tensor cubic B-spline with knot spacing = the LN scale is fitted to them with
+//! two rejection rounds and a sample-count floor per knot cell; each reference–target pair is then refitted once on
+//! the samples both kept ([`shared_refit`]), and both surfaces are evaluated on the `scale/8` node mesh
+//! [`super::grid::LnGrid`] uses — node `(i, j)` at pixel `(i·stride, j·stride)`, the trailing node clamped into the
+//! plane. There is no cell validity gate and no neighbour fill: a tile with too few present pixels is simply not a
+//! sample, and the membrane penalty continues the surface over it.
 //!
-//! `high_clip_rel` of the cleaning is the upper clipping threshold of math
-//! §4.2 in the pipeline's normalized units (float32 in [0, 1], ADU / 65535).
-//! There is no low threshold: a dark sky stands around 0, and a tile cut there
-//! reads it high; dead pixels are left to the tile's own sigma clip. Controller ruling (2026-09-10): "0.85 relative to the maximum" is
-//! read as 0.85 of the representable maximum — near-saturation for a 16-bit
-//! camera — not of the plane's own maximum. The plane-maximum reading clips
-//! an entire flat, star-less plane (its maximum IS the background), and a
-//! robust median+MAD ceiling was tried and rejected because on a field with
-//! bright nebulosity it clips the nebula out of the background model; the
-//! full-scale reading touches neither. The tile and sample clipping is what
-//! removes stars from the model.
+//! `high_clip_rel` of the cleaning is the upper clipping threshold of math reference §4.2 in the pipeline's
+//! normalized units (float32 in [0, 1], ADU / 65535). There is no low threshold: a dark sky stands around 0, and a
+//! tile cut there reads it high; dead pixels are left to the tile's own sigma clip. It is 0.85 of the representable
+//! maximum (near saturation for a 16-bit camera), not of the plane's own maximum. The plane-maximum reading clips an
+//! entire flat, star-less plane (its maximum IS the background), and a robust median+MAD ceiling was tried and
+//! rejected because on a field with bright nebulosity it clips the nebula out of the background model; the full-scale
+//! reading touches neither. The tile and sample clipping is what removes stars from the model.
 //!
-//! # Measured out (do not re-propose)
+//! # Tried and not used
 //!
-//! **Reading the plane 4×4-BINNED was tried and MEASURED OUT** (perf tier C
-//! item C5, ruling C-29, 2026-09-20 — do not re-propose it). `clip_and_bin`
-//! fused `clean_plane`'s two passes into a `LN_BIN = 4` reduction
-//! (clip-then-bin: the hot-pixel rescue and the `[low_clip, high_clip]`
-//! clip of that time applied per SOURCE pixel exactly as below, then the survivors of
-//! each 4×4 block averaged) and had the cell loop gather bins instead of
-//! pixels. It is genuinely much faster — `background_ms` 83 → 15 on a 4-wide
-//! pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of
-//! transient allocation per channel less. It was reverted anyway:
+//! **Reading the plane 4×4-BINNED was tried and measured out.** `clip_and_bin` fused
+//! `clean_plane`'s two passes into a `LN_BIN = 4` reduction (clip-then-bin: the hot-pixel rescue and the `[low_clip,
+//! high_clip]` clip of that time applied per SOURCE pixel exactly as below, then the survivors of each 4×4 block
+//! averaged) and had the cell loop gather bins instead of pixels. It is genuinely much faster — `background_ms` 83 →
+//! 15 on a 4-wide pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of transient allocation per
+//! channel less. It was reverted anyway:
 //!
-//! On the FULL 197-frame acceptance set the `B` grid it produces moves by
-//! **2.4e-3 of sky at the MEDIAN node** (mono; OSC green/blue 1.2–1.6e-3),
-//! p99 1.4e-2, with single nodes reaching 4× sky through the hard validity
-//! gate and `ln_cells_rejected` up by a median of 1 (max 10) per frame.
-//! That carries into the masters: mono master MAD **+1.88 %** and OSC blue
-//! FWHM **+2.67 %**, against the tier's own 1 % bars, with medians drifting
-//! to ±0.07 %. A three-frame probe had reported a median node move of 9e-4
-//! — it **understated the full-group move by ≈ 2.5×**, which is the process
-//! lesson as much as the numeric one.
+//! On the FULL 197-frame set the `B` grid it produces moves by **2.4e-3 of sky at the MEDIAN node** (mono; OSC
+//! green/blue 1.2–1.6e-3), p99 1.4e-2, with single nodes reaching 4× sky through the hard validity gate and
+//! `ln_cells_rejected` up by a median of 1 (max 10) per frame. That carries into the masters: mono master MAD **+1.88
+//! %** and OSC blue FWHM **+2.67 %**, against the tier's own 1 % bars, with medians drifting to ±0.07 %. A
+//! three-frame probe had reported a median node move of 9e-4 — it **understated the full-group move by ≈ 2.5×**.
 //!
-//! The cause is not the validity gate and cannot be fixed by softening it:
-//! the difference between a mean of 16 binned pixels and the per-pixel
-//! median of a 128-px cell lives in the MEDIAN of the distribution on a
-//! crowded sky (binning smears star flux *below* the per-cell rejection
-//! bound instead of letting the clip remove it), not only in the tail. The
-//! whole item was worth ≈ 0.4 min of a 14-minute run (measured in perf tier C,
-//! Task 7).
+//! The cause is not the validity gate and cannot be fixed by softening it: the difference between a mean of 16 binned
+//! pixels and the per-pixel median of a 128-px cell lives in the MEDIAN of the distribution on a crowded sky (binning
+//! smears star flux *below* the per-cell rejection bound instead of letting the clip remove it), not only in the
+//! tail. The whole item was worth ≈ 0.4 min of a 14-minute run (measured in perf tier C).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -104,9 +85,8 @@ pub const MIN_SAMPLES_PER_KNOT_CELL: usize = 8;
 pub const MEMBRANE_PENALTY_REL: f64 = 1e-2;
 const MAD_TO_SIGMA_F64: f64 = 1.4826;
 
-/// The pixel cleaning both models share (unchanged from the cell model):
-/// the hot-pixel pass and the `high_clip_rel` clip, with the
-/// 2026-09-10 ruling that 0.85 is 0.85 of full scale.
+/// The pixel cleaning both models share (unchanged from the cell model): the hot-pixel pass and the `high_clip_rel`
+/// clip(0.85 of full scale).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CleaningParams {
     /// Radius, in pixels, of the neighbourhood the hot-pixel rescue looks at.
@@ -122,8 +102,7 @@ pub const CLEANING: CleaningParams = CleaningParams {
     high_clip_rel: 0.85,
 };
 
-/// One tile's statistic (spec §1.2 step 3). `value`/`sigma` are NaN when
-/// the tile is not a sample.
+/// One tile's statistic. `value`/`sigma` are NaN when the tile is not a sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileStat {
     /// Tile left edge, in pixels (inclusive).
@@ -508,9 +487,8 @@ impl Surface {
         s
     }
 
-    /// The surface at every LN mesh node (spec §1.2 step 8): node `(i, j)`
-    /// at pixel `(i·stride, j·stride)`, clamped into the plane, row-major —
-    /// the layout `LnGrid::b` uses.
+    /// The surface at every LN mesh node: node `(i, j)` at pixel `(i·stride, j·stride)`, clamped into the plane,
+    /// row-major — the layout `LnGrid::b` uses.
     pub fn nodes(&self, stride: usize) -> Vec<f32> {
         let (gw, gh) = LnGrid::grid_dims(self.width, self.height, stride);
         let mut out = Vec::with_capacity(gw * gh);
@@ -525,7 +503,7 @@ impl Surface {
     }
 }
 
-/// Why a plane has no background model (spec §1.2 step 6).
+/// Why a plane has no background model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundRefusal {
     /// No tile has [`MIN_TILE_PRESENT`] present pixels.
@@ -549,10 +527,9 @@ impl std::fmt::Display for BackgroundRefusal {
 
 impl std::error::Error for BackgroundRefusal {}
 
-/// One plane's own-threshold model (spec §1.2 steps 4–6). `accepted[k]` is
-/// tile `k`'s membership in the final fit; `samples` counts them,
-/// `samples_rejected` the samples the rounds left out, `cells` the knot
-/// cells and `cells_unsupported` those under the floor.
+/// One plane's own-threshold model. `accepted[k]` is tile `k`'s membership in the final fit; `samples` counts them,
+/// `samples_rejected` the samples the rounds left out, `cells` the knot cells and `cells_unsupported` those under the
+/// floor.
 #[derive(Debug, Clone)]
 pub struct BackgroundModel {
     /// The tiles the model was fitted to.
@@ -689,9 +666,8 @@ fn mad_f64(values: impl Iterator<Item = f64>) -> f64 {
     median_f64_sorted(&mut dev)
 }
 
-/// What the star selection reads from one side's background model (spec
-/// §3 step 2): each tile's σ where the final fit accepted it, and the plane
-/// median of those.
+/// What the star selection reads from one side's background model: each tile's σ where the final fit accepted it, and
+/// the plane median of those.
 #[derive(Debug, Clone)]
 pub struct TileNoise {
     tw: usize,
@@ -901,10 +877,9 @@ fn cholesky_solve(l: &[f64], n: usize, mut b: Vec<f64>) -> Vec<f64> {
     b
 }
 
-/// The two surfaces `B = B_R − A·B_T` is formed from (spec §1.2 step 7,
-/// L-6). `refit` is false when the pair had no supported knot cell in
-/// common (or, unreachably, different geometry): the two own-threshold
-/// surfaces are then kept and the caller logs one `warn!` per frame.
+/// The two surfaces `B = B_R − A·B_T` is formed from. `refit` is false when the pair had no supported knot cell in
+/// common (or, unreachably, different geometry): the two own-threshold surfaces are then kept and the caller logs one
+/// `warn!` per frame.
 #[derive(Debug, Clone)]
 pub struct PairSurfaces<'a> {
     /// The reference's background surface.

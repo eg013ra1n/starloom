@@ -1,13 +1,13 @@
 //! `normalize.json`: what `normalize` did, for the user to read.
 //!
-//! Nothing reads it back to compare (P2-R24); `stack` reads its per-frame statuses and its group status. It records what
-//! Athenaeum's local-normalization hashes fold: the anchor,
-//! the frames the LN reference was built from (ranked as the stage ranked them), plus the LN scale. (Versions before 3 also
-//! carried the frames of the seeds calibration and its factor `k` per plane; they decode and are ignored.) A later command finds a frame's `.athln` by its name
+//! Nothing reads it back to compare; `stack` reads its per-frame statuses and its group status. It records what
+//! Athenaeum's local-normalization hashes fold: the anchor, the frames the LN reference was built from (ranked as the
+//! stage ranked them), plus the LN scale. (Versions before 3 also carried the frames of the seeds calibration and its
+//! factor `k` per plane; they decode and are ignored.) A later command finds a frame's `.athln` by its name
 //! ([`athln_path`](crate::pipeline::athln_path)).
 //!
-//! Versions 1 and 2 are read. Version 1 also recorded `referenceBeta`, the β the reference was fitted at; version 2 does
-//! not (the one yardstick fits the reference at the native plane, with no chosen β), and a version 1 report decodes
+//! Versions 1 and 2 are read. Version 1 also recorded `referenceBeta`, the β the reference was fitted at; version 2
+//! does not(the stage fits the reference at the native plane, with no chosen β), and a version 1 report decodes
 //! without it.
 
 use std::collections::BTreeMap;
@@ -23,11 +23,11 @@ use crate::stacking::config::AlgorithmConfig;
 pub const NORMALIZE_FILE: &str = "normalize.json";
 /// The `format` tag.
 pub const NORMALIZE_FORMAT: &str = "starloom-normalize";
-/// The version. Another version is refused, except the ones before it ([`NORMALIZE_REPORT_OLDEST`]): version 2 dropped
-/// `referenceBeta` (the one yardstick fits the reference at the native plane, no β), and a version 1 report decodes
-/// without it; version 3 dropped `calibrationFrames` and `k` (the seeds calibration is gone with the detection path it
-/// compared against); version 4 dropped `referenceSaturation` (Athenaeum issue #80: the stars the frames' lists flag, not
-/// a map of the plane). An older report decodes with what was dropped ignored.
+/// The version. Another version is refused, except the ones before it ([`NORMALIZE_REPORT_OLDEST`]): version 2
+/// dropped `referenceBeta`(the stage fits the reference at the native plane, no β), and a version 1 report decodes
+/// without it; version 3 dropped `calibrationFrames` and `k` (the seeds calibration is gone with the detection path
+/// it compared against); version 4 dropped `referenceSaturation` (the stars the frames' lists flag, not a map of the
+/// plane). An older report decodes with what was dropped ignored.
 pub const NORMALIZE_REPORT_VERSION: u32 = 4;
 /// The oldest version [`NormalizeReport::read`] still reads.
 pub const NORMALIZE_REPORT_OLDEST: u32 = 1;
@@ -78,8 +78,8 @@ pub struct NormalizeFrame {
     pub scale: Option<f64>,
     /// The star pairs the scale rests on (summed over planes), when normalized.
     pub matches: Option<usize>,
-    /// `seeds` (the frame's stored list seeded the scale), when normalized. Task 14 removed the detection fallback, so
-    /// `detected` is no longer written; the field stays a free string so a report written before it, carrying
+    /// `seeds` (the frame's stored list seeded the scale), when normalized. There is no detection fallback any more,
+    /// so `detected` is no longer written; the field stays a free string so a report written before it, carrying
     /// `detected`, still decodes.
     pub scale_source: Option<String>,
     /// The overlap with the LN reference, 0 to 1, for [`FrameStatus::GlobalLowOverlap`].
@@ -120,8 +120,8 @@ pub struct NormalizeReport {
     pub scale_px: Option<u32>,
     /// The LN reference (`<work>/ln/reference.fits`).
     pub reference: Option<PathBuf>,
-    /// One row per member of the stack, in the pipeline's frame order (P2-R10); a frame that was not a member (it was
-    /// out of the selection, or has no transform) has none.
+    /// One row per member of the stack, in the pipeline's frame order; a frame that was not a member (it was out of
+    /// the selection, or has no transform) has none.
     pub frames: Vec<NormalizeFrame>,
 }
 

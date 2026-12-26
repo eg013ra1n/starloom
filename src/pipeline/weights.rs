@@ -1,15 +1,15 @@
 //! The weights a stage stacks with: Athenaeum's reweigh, over the stored measurements and the stored transforms.
 //!
 //! Measure weighs every frame on its own measurement. Under the PSF family the weight that counts is the one read on
-//! the stars it shares with the group's anchor, which needs the registration maps: each member's `.athf` star fits are
-//! matched through its own map, no pixel is read. [`current_weights`] is that step (`reweigh_groups` in Athenaeum's
-//! run) for one group: it takes the stored measurements through [`finish`] under the caller's config, checks that
-//! every frame the config includes has a transform, and reweighs. `register`, `normalize` and `stack` each call it,
-//! so a weight mode changed between two commands re-weighs without measuring again (P2-R21); `weights.json` is the
-//! report of what was used and never an input.
+//! the stars it shares with the group's anchor, which needs the registration maps: each member's `.athf` star fits
+//! are matched through its own map, no pixel is read. [`current_weights`] is that step (`reweigh_groups` in
+//! Athenaeum's run) for one group: it takes the stored measurements through [`finish`] under the caller's config,
+//! checks that every frame the config includes has a transform, and reweighs. `register`, `normalize` and `stack`
+//! each call it, so a weight mode changed between two commands re-weighs without measuring again; `weights.json` is
+//! the report of what was used and never an input.
 //!
-//! A frame the config includes that `register` did not register (it was out of the selection then) is refused,
-//! naming the frame and `starloom register` (P2-R24: nothing is compared, a missing input is an ordinary error).
+//! A frame the config includes that `register` did not register (it was out of the selection then) is refused, naming
+//! the frame and `starloom register` (nothing is compared, a missing input is an ordinary error).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,9 +33,9 @@ use crate::stacking::psf_signal::{self, StarFit};
 use crate::stacking::run_helpers::map_scale;
 use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, NotMeasuredScale, WeightInput};
 
-/// The frames of `measure` that are among `frames`, in `measure`'s order (the pipeline's frame order, P2-R10): the
-/// report a command works on when it was given a subset. A frame with no row in `measure` is an error naming it and
-/// `starloom measure`.
+/// The frames of `measure` that are among `frames`, in `measure`'s order (the pipeline's frame order): the report a
+/// command works on when it was given a subset. A frame with no row in `measure` is an error naming it and `starloom
+/// measure`.
 pub fn subset_measure(measure: &MeasureReport, frames: &[PathBuf]) -> Result<MeasureReport> {
     let mut wanted = FrameSet::new();
     for frame in frames {
@@ -160,7 +160,7 @@ fn frame_outcome(
 /// `selection.exclude_on_registration_failure` and is an error otherwise.
 ///
 /// A frame the config includes that has no transform is an error that names it and `starloom register`: `register`
-/// left it out because the selection it ran with excluded it (P2-R21, P2-R24). Nothing else is compared.
+/// left it out because the selection it ran with excluded it. Nothing else is compared.
 pub fn current_weights(
     ctx: &Ctx<'_>,
     measure: &MeasureReport,

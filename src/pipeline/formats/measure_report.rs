@@ -1,10 +1,10 @@
 //! `measure.json`: what `measure` found in every frame.
 //!
 //! The report stores the module's values **before** the group's fold (the floored planes' stand-in aperture
-//! correction, P2-R21). The fold is not applied by [`MeasureReport::read`]: [`finish`](crate::pipeline::finish) applies
-//! it, as Athenaeum's run does on every run (`measure_group_finish`), so a later command recomputes the fold, the
-//! weights and the selection from the stored values under its own config. `weight` and `included` are what the
-//! `measure` command computed; they are a record, never an input.
+//! correction). The fold is not applied by [`MeasureReport::read`]: [`finish`](crate::pipeline::finish) applies it,
+//! as Athenaeum's run does on every run (`measure_group_finish`), so a later command recomputes the fold, the weights
+//! and the selection from the stored values under its own config. `weight` and `included` are what the `measure`
+//! command computed; they are a record, never an input.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,11 @@ use crate::stacking::weights::FrameWeight;
 pub const MEASURE_REPORT_FILE: &str = "measure.json";
 /// The `format` tag.
 pub const MEASURE_REPORT_FORMAT: &str = "starloom-measure";
-/// The version. Another version is refused. Version 2 dropped `groupBeta` (the one yardstick has no group profile); a
-/// version 1 folder was measured by the two-pass model and is measured again. Version 3 added a report-level
-/// `foldedFrom` (the values a fold replaced, so a folded report is finished again under other gross bars exactly as a
-/// measured one is: Athenaeum issue #29, Codex r2); version 4 moved that record onto each frame's own row
-/// ([`MeasureFrame::folded_from`]), so it follows the frame through [`subset_measure`](crate::pipeline::subset_measure)
-/// (Athenaeum issue #29, Fable judge); version 5 carries the channel's `elongationPx` (Athenaeum issue #29 part 2: a
+/// The version. Another version is refused. Version 2 dropped `groupBeta` (there is no group profile); a version 1
+/// folder was measured by the two-pass model and is measured again. Version 3 added a report-level `foldedFrom` (the
+/// values a fold replaced, so a folded report is finished again under other gross bars exactly as a measured one is);
+/// version 4 moved that record onto each frame's own row ([`MeasureFrame::folded_from`]), so it follows the frame
+/// through [`subset_measure`](crate::pipeline::subset_measure); version 5 carries the channel's `elongationPx` (a
 /// version 4 file would read it as absent, which a set elongation cap would call not measured). A version 2, 3 or 4
 /// folder is measured again (a version 3 folded file would be folded twice).
 pub const MEASURE_REPORT_VERSION: u32 = 5;
@@ -136,7 +135,7 @@ pub struct MeasureReport {
     pub versions: BTreeMap<String, u32>,
     /// The aperture-correction inputs per plane.
     pub group_c: Vec<GroupC>,
-    /// One row per frame, in the pipeline's frame order (P2-R10).
+    /// One row per frame, in the pipeline's frame order.
     pub frames: Vec<MeasureFrame>,
     /// Whether the group's aperture-correction fold is already applied to the measurements: `false` in everything
     /// `measure` stores and returns, `true` in what [`finish`](crate::pipeline::finish) returns. `finish` puts a folded

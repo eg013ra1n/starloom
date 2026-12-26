@@ -18,8 +18,8 @@ use crate::stacking::weights::{FormulaWeights, SelectionConfig, WeightMode};
 use crate::star_measure::MEASURE_VERSION;
 
 /// The measurement settings of a stacking run, chosen once per run: how frames are weighted, the star limit and the
-/// detection threshold (spec §9.2 `measurement:`). A stored document may still carry the keys the one yardstick
-/// removed (`psfModel`, `seedSource`, `seedDetector`, `seedPrefilter`, `fitStars`, and the old peak detector's level
+/// detection threshold (the `measurement` section). A stored document may still carry the keys that 0.4.0 removed
+/// (`psfModel`, `seedSource`, `seedDetector`, `seedPrefilter`, `fitStars`, and the old peak detector's level
 /// `detectionSigma`): they are read and dropped, so such a config decodes (and hashes) as if they had never been
 /// written. The one old key that still means something is `seedThreshold`, the threshold that really ran: a document
 /// without `detectionThreshold` takes it as its detection threshold ([`MeasurementConfig::detection_threshold`]).
@@ -29,29 +29,28 @@ use crate::star_measure::MEASURE_VERSION;
 pub struct MeasurementConfig {
     /// How a frame's measurement becomes its stacking weight.
     pub weight_mode: WeightMode,
-    /// The stacking star limit N, counted in voters (spec §4.6 rule D; `maxStars`, default 9000): the most stars the
-    /// frame's list carries at weight, the rest of the voters standing in by a weighted sample. A value outside
+    /// The stacking star limit N, counted in voters (`maxStars`, default 9000): the most stars the frame's list
+    /// carries at weight, the rest of the voters standing in by a weighted sample. A value outside
     /// [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`] is refused when a user gives it ([`check_star_limit`]: `--set`, the
     /// Settings field); a STORED document's value is clamped into the range with a warning ([`clamp_star_limit`]).
     /// Register's `maxStars` is a floor too: the brightest stars are measured on until that many pass Register's own
-    /// shape checks (Athenaeum #37), so a frame can carry more measured stars than this limit.
+    /// shape checks, so a frame can carry more measured stars than this limit.
     pub max_stars: usize,
     /// The coefficients of the user formula weight; read only by `WeightMode::Formula`.
     pub formula: FormulaWeights,
     /// FITS keyword `WeightMode::Keyword` reads its value from.
     pub keyword: String,
     /// The detection threshold of the star measurement: the matched filter's, in σ of the filtered plane's noise
-    /// (`detectionThreshold`, default [`crate::star_measure::DEFAULT_THRESHOLD`] = 6, the one yardstick's). It is handed
-    /// to the module's detection as is; [`resolve_algorithm`] clamps it to
-    /// [`MIN_DETECTION_THRESHOLD`]..=[`MAX_DETECTION_THRESHOLD`]. A document written before the one yardstick has no such
-    /// key: its `seedThreshold` (the threshold that ran) maps in, and its `detectionSigma` (the old peak detector's
-    /// level, never read by the matched filter) is dropped.
+    /// (`detectionThreshold`, default [`crate::star_measure::DEFAULT_THRESHOLD`] = 6). It is handed to the module's
+    /// detection as is; [`resolve_algorithm`] clamps it to [`MIN_DETECTION_THRESHOLD`]..=[`MAX_DETECTION_THRESHOLD`].
+    /// A document of 0.3.0 has no such key: its `seedThreshold` (the threshold that ran) maps in, and its
+    /// `detectionSigma` (the old peak detector's level, never read by the matched filter) is dropped.
     pub detection_threshold: f64,
 }
 
-/// The smallest star limit a config may carry (spec §4.9: 10 voters).
+/// The smallest star limit a config may carry (10 voters).
 pub const MIN_STAR_LIMIT: usize = 10;
-/// The largest star limit a config may carry (spec §4.9: 1 000 000 voters).
+/// The largest star limit a config may carry (1 000 000 voters).
 pub const MAX_STAR_LIMIT: usize = 1_000_000;
 
 /// A star limit outside [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: the config that carries it is refused.
@@ -78,8 +77,8 @@ impl std::fmt::Display for StarLimitError {
 impl std::error::Error for StarLimitError {}
 
 /// Checks the stacking star limit against [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: a value inside is returned, one
-/// outside is logged at `error` and refused with its error (never clamped: a limit the owner did not ask for would move
-/// every weight of the run).
+/// outside is logged at `error` and refused with its error (never clamped: a limit nobody asked for would move every
+/// weight of the run).
 pub fn check_star_limit(value: usize) -> Result<usize, StarLimitError> {
     if (MIN_STAR_LIMIT..=MAX_STAR_LIMIT).contains(&value) {
         return Ok(value);
@@ -171,7 +170,7 @@ impl Default for MeasurementConfig {
     }
 }
 
-/// The drizzle settings of a stacking run (spec §9.2 `drizzle:`): whether it runs, the output scale, the drop size,
+/// The drizzle settings of a stacking run (the `drizzle` section): whether it runs, the output scale, the drop size,
 /// the kernel and which maps feed it. Off by default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -192,15 +191,11 @@ pub struct DrizzleConfig {
     pub use_weights: bool,
     /// Whether the drizzle follows local output normalization (default on).
     ///
-    /// B8 (M3 final fix wave, M5 ruling): the drizzle follows the plain
-    /// master's OUTPUT normalization, so this toggle only has an effect when
-    /// local normalization drives output normalization
-    /// (`normalization.local.enabled == true`). With it off, the drizzle
-    /// falls back to each included frame's own global output-normalization
-    /// pair, exactly as [`super::integrate`]'s own engine does for the plain
-    /// master - including when LN was computed for rejection alone
-    /// (`normalization.rejection == "local"`, the default): those grids never
-    /// drive the drizzle's output (pcores review r1, I1).
+    /// The drizzle follows the plain master's OUTPUT normalization, so this toggle only has an effect when local
+    /// normalization drives output normalization (`normalization.local.enabled == true`). With it off, the drizzle
+    /// falls back to each included frame's own global output-normalization pair, exactly as [`super::integrate`]'s
+    /// own engine does for the plain master - including when LN was computed for rejection alone
+    /// (`normalization.rejection == "local"`, the default): those grids never drive the drizzle's output.
     pub use_local_normalization: bool,
     /// Also keep the drizzle's weight map, the accumulated deposit weight per output pixel divided by its maximum, so
     /// it lies in [0, 1] (default off).
@@ -208,19 +203,14 @@ pub struct DrizzleConfig {
     /// Bayer drizzle: whether each colour is deposited from its own samples of the calibrated mosaic instead of the
     /// debayered planes (default off).
     ///
-    /// M4d Task 1 (ruling R-M4d-2): deposit each colour's OWN samples from
-    /// the calibrated CFA mosaic instead of the debayered planes'
-    /// interpolated ones. Ignored for a mono group (silently — there is no
-    /// mosaic to deposit), and it makes stage 1 keep one extra artifact per
-    /// OSC frame.
+    /// Deposit each colour's OWN samples from the calibrated CFA mosaic instead of the debayered planes' interpolated
+    /// ones. Ignored for a mono group (silently — there is no mosaic to deposit), and it makes stage 1 keep one extra
+    /// artifact per OSC frame.
     ///
-    /// `#[serde(default)]` rides the struct-level `default`, so every stored
-    /// config written before M4d decodes as `false` and no
-    /// `STACKING_CONFIG_VERSION` bump is needed. It deliberately does NOT
-    /// enter `calibration_subtree`: the debayered artifact is
-    /// byte-identical either way, so flipping this must not invalidate a
-    /// set's whole calibrated cache — the missing `calibrated_mosaic`
-    /// artifact is what makes the run regenerate the pair (`stacking::run`).
+    /// A stored config without the field decodes as `false`. It deliberately does NOT enter `calibration_subtree`:
+    /// the debayered artifact is byte-identical either way, so flipping this must not invalidate a set's whole
+    /// calibrated cache — the missing `calibrated_mosaic` artifact is what makes the run regenerate the pair
+    /// (`stacking::run`).
     pub bayer: bool,
 }
 
@@ -254,10 +244,8 @@ pub enum DrizzleKernel {
     Gaussian,
 }
 
-/// [`crate::stacking::integrate::LargeScaleRejection::protected_layers`]
-/// bounds (M4c Task 3): 1 (the cascade's first median, window 3) to 6
-/// (window 65, effective support ≈ 127 px) — the range the Integrate
-/// panel's field offers.
+/// [`crate::stacking::integrate::LargeScaleRejection::protected_layers`] bounds: 1 (the cascade's first median,
+/// window 3) to 6 (window 65, effective support ≈ 127 px) — the range the Integrate panel's field offers.
 pub const MIN_PROTECTED_LAYERS: u8 = 1;
 /// The largest `protected_layers` the Integrate panel offers (window 65 pixels, support about 127 pixels).
 pub const MAX_PROTECTED_LAYERS: u8 = 6;
@@ -265,21 +253,14 @@ pub const MAX_PROTECTED_LAYERS: u8 = 6;
 /// (0 — no dilation — is legitimate).
 pub const MAX_GROWTH: u8 = 4;
 
-/// The drizzle deposit kernel's own generation (Tier C item C2, spec
-/// `2026-09-20-stacking-compute-tierC-design.md` §3, ruling C-3).
+/// The drizzle deposit kernel's own generation.
 ///
-/// * `1` — M3..M4d: the exact Sutherland-Hodgman clip of every source
-///   pixel's mapped drop against every output pixel it touches.
-/// * `2` — Tier C: the same clip, tabulated over a `PHASES x PHASES` grid
-///   of sub-pixel phases (per frame for a linear map, per 256-px source
-///   tile under distortion). Level-preserving by construction; the drop's
-///   mass is split among its neighbours as if the drop sat up to
-///   `1 / (2 · PHASES)` = 1/128 of an output pixel from where it really
-///   is. `2` names the phase table AS SHIPPED, i.e. at
-///   `drizzle::phase_table::PHASES = 64` (ruling C-21). The 32-phase
-///   variant of the same kernel never left this branch, so it gets no
-///   generation of its own — a generation marks a change in what a
-///   RELEASED run produces.
+/// * `1`: the exact Sutherland-Hodgman clip of every source pixel's mapped drop against every output pixel it
+///   touches.
+/// * `2`: the same clip, tabulated over a `PHASES x PHASES` grid of sub-pixel phases (per frame for a linear map, per
+///   256-px source tile under distortion). Level-preserving by construction; the drop's mass is split among its
+///   neighbours as if the drop sat up to `1 / (2 · PHASES)` = 1/128 of an output pixel from where it really is. `2`
+///   names the phase table AS SHIPPED, i.e. at `drizzle::phase_table::PHASES = 64`.
 ///
 /// **Why it rides `config_hash` and no `stage_hash`.** The drizzle
 /// stage has no cache: it re-runs from the calibrated frames on every run,
@@ -303,9 +284,8 @@ pub const MAX_GROWTH: u8 = 4;
 /// every stored `stacking_artifacts` row is untouched.
 pub const DRIZZLE_KERNEL_VERSION: u32 = 2;
 
-/// spec §9.2: built-in config transforms. Editing any field afterward makes
-/// the effective config "Custom" — that bookkeeping belongs to the caller
-/// (the Stacking tab / run orchestration), not here.
+/// Built-in config transforms. Editing any field afterward makes the effective config "Custom" — that bookkeeping
+/// belongs to the caller (the Stacking tab / run orchestration), not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -356,11 +336,11 @@ impl Default for AlgorithmConfig {
 }
 
 impl AlgorithmConfig {
-    /// The star limit's block floor (Athenaeum #37): what registration keeps, its budget `registration.maxStars` and its
-    /// cut `registration.detection.minSnr` (the `1 / residual` of a fit). Registration reads
-    /// the block of a list the limit cut, and a limit under twice its budget would starve it (production's
-    /// `resolve_fit_stars` clamped the fit count up to the same budget, FM-3); `register::detect::passes_register_cuts`
-    /// asks the same predicate (`BlockFloor::keeps`), so the floor counts what registration keeps.
+    /// The star limit's block floor: what registration keeps, its budget `registration.maxStars` and its cut
+    /// `registration.detection.minSnr` (the `1 / residual` of a fit). Registration reads the block of a list the
+    /// limit cut, and a limit under twice its budget would starve it (production's `resolve_fit_stars` clamped the
+    /// fit count up to the same budget, FM-3); `register::detect::passes_register_cuts` asks the same predicate
+    /// (`BlockFloor::keeps`), so the floor counts what registration keeps.
     pub fn block_floor(&self) -> crate::star_measure::BlockFloor {
         crate::star_measure::BlockFloor {
             stars: self.registration.max_stars,
@@ -385,13 +365,12 @@ impl AlgorithmConfig {
 
 /// Resolves a [`StackingPreset`] to its algorithm sections.
 ///
-/// `MaximumQuality` (M3 Task 5, spec §9.2): turns on everything the spec text always described: `distortion`,
-/// `writeRejectionMaps`, LOCAL NORMALIZATION and 2x DRIZZLE.
+/// `MaximumQuality`: turns on `distortion`, `writeRejectionMaps`, LOCAL NORMALIZATION and 2x DRIZZLE.
 ///
-/// `FastPreview` (M4a Task 4, ruling R-M4a-18) pins the rejection normalization to `ScaleZeroOffset` (owner ruling
-/// 2026-11-01, OD-3): the shipped default is `Local`, whose Normalize stage costs about as much as the integration
-/// itself, and a preview has no use for it. `Default` and `MaximumQuality` inherit `Local`. A caller's own sections
-/// (Athenaeum's `FastPreview` also turns off the two-pass reference pick and deletes intermediates) are the caller's.
+/// `FastPreview` pins the rejection normalization to `ScaleZeroOffset`: the shipped default is `Local`, whose
+/// Normalize stage costs about as much as the integration itself, and a preview has no use for it. `Default` and
+/// `MaximumQuality` inherit `Local`. A caller's own sections (Athenaeum's `FastPreview` also turns off the two-pass
+/// reference pick and deletes intermediates) are the caller's.
 pub fn algorithm_preset(p: StackingPreset) -> AlgorithmConfig {
     match p {
         StackingPreset::Default => AlgorithmConfig::default(),
@@ -418,16 +397,13 @@ pub fn algorithm_preset(p: StackingPreset) -> AlgorithmConfig {
     }
 }
 
-/// The `grouping.exposureToleranceSec` value [`calibration_subtree`] writes, whatever the config says (spec
-/// 2026-11-08 §5.2). It holds the hash shape — a set at the shipped default tolerance keeps a byte-identical hash —
-/// and says nothing about the run: the tolerance decides which frames share a group, never what a calibrated frame
-/// contains.
+/// The `grouping.exposureToleranceSec` value [`calibration_subtree`] writes, whatever the config says. It holds the
+/// hash shape — a set at the shipped default tolerance keeps a byte-identical hash — and says nothing about the run:
+/// the tolerance decides which frames share a group, never what a calibrated frame contains.
 pub const CALIBRATION_HASH_GROUPING_TOLERANCE_SEC: f64 = 2.0;
 
-/// Stage 1 (calibration) config subtree (spec §9.3): the frame's
-/// calibration options plus the grouping key's shape, written as the
-/// constant [`CALIBRATION_HASH_GROUPING_TOLERANCE_SEC`] (not the config's
-/// tolerance).
+/// Stage 1 (calibration) config subtree: the frame's calibration options plus the grouping key's shape, written as
+/// the constant [`CALIBRATION_HASH_GROUPING_TOLERANCE_SEC`] (not the config's tolerance).
 pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     // `calibration.format` (the XISF plan, 2026-09-18, ruling R6) is the
     // container an EXPORT or a SEND writes; the run forces FITS for its own
@@ -458,12 +434,9 @@ pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     subtree
 }
 
-/// Stage 3 (measurement) config subtree: the measurement settings, the
-/// scale estimator normalization keeps in lockstep with it (see
-/// [`AlgorithmConfig::measure_options`]), and
-/// [`crate::star_measure::MEASURE_VERSION`] — the config alone
-/// cannot express "the fitter itself now accepts different stars", which is
-/// what M4a Task 2 did to every stored measurement (ruling R-M4a-15).
+/// Stage 3 (measurement) config subtree: the measurement settings, the scale estimator normalization keeps in
+/// lockstep with it (see [`AlgorithmConfig::measure_options`]), and [`crate::star_measure::MEASURE_VERSION`] — the
+/// config alone cannot express "the fitter itself now accepts different stars", so the version says it.
 pub fn measurement_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     measurement_subtree_with_fits_artifact_version(cfg, FITS_ARTIFACT_VERSION)
 }
@@ -548,22 +521,16 @@ pub fn fold_registration_block(subtree: &mut serde_json::Value, cfg: &AlgorithmC
     }
 }
 
-/// Stage 5 (registration) config subtree, plus
-/// [`crate::star_measure::MEASURE_VERSION`] (Tier C Task 3, ruling
-/// C-6): every frame's registration star list, mono or OSC, is Measure's
-/// own accepted PSF fits (`stacking::register::detect::stars_from_fits`;
-/// nothing else detects stars), so a fitter change — which changes what
-/// those fits SAY — has to re-register every set exactly the way it already
-/// re-measures and re-normalizes them (the same reasoning
-/// [`measurement_subtree`]/[`normalization_subtree`] already follow),
-/// rewriting every `registered` artifact (perf tier A Task 6a) and
+/// Stage 5 (registration) config subtree, plus [`crate::star_measure::MEASURE_VERSION`]: every frame's registration
+/// star list, mono or OSC, is Measure's own accepted PSF fits (`stacking::register::detect::stars_from_fits`; nothing
+/// else detects stars), so a fitter change — which changes what those fits SAY — has to re-register every set exactly
+/// the way it already re-measures and re-normalizes them (the same reasoning
+/// [`measurement_subtree`]/[`normalization_subtree`] already follow), rewriting every `registered` artifact and
 /// re-running every downstream stage that reads it (Normalize, Integrate).
 ///
-/// It also carries [`crate::stacking::register::align::ALIGN_VERSION`]
-/// (`alignVersion`, robust quad seed RQ-5): what `align` returns for an
-/// unchanged star list (the seed, the coverage gate) is no config field
-/// either, so a change in it moves this hash the way a fitter change does —
-/// every set re-registers once, and Calibrate and Measure stay cached.
+/// It also carries [`crate::stacking::register::align::ALIGN_VERSION`] (`alignVersion`): what `align` returns for an
+/// unchanged star list (the seed, the coverage gate) is no config field either, so a change in it moves this hash the
+/// way a fitter change does — every set re-registers once, and Calibrate and Measure stay cached.
 pub fn registration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     let mut subtree = registration_subtree_with_versions(cfg, MEASURE_VERSION, ALIGN_VERSION);
     fold_measure_stage_version(&mut subtree, MEASURE_STAGE_VERSION);
@@ -603,18 +570,14 @@ pub fn registration_subtree_with_measure_version(
     })
 }
 
-/// Stage 6 (local normalization, M2) config subtree: the whole
-/// `normalization` block (global output/rejection choice AND the `local`
-/// block — a change to either invalidates a stored `.athln`/reference) plus
-/// `measurement.maxStars` — the star limit LN uses for both planes, which
-/// lives under `measurement`, not `normalization`. Also
-/// [`crate::star_measure::MEASURE_VERSION`]: a change to what the star fit
-/// accepts silently changes every `.athln`, and no config field moves when it
-/// does (ruling R-M4a-15). It also carries
-/// [`crate::stacking::ln::LN_MODEL_VERSION`] (`lnModelVersion`): a change in
-/// what an existing config's LN model produces moves the hashes the same way.
-/// `integration.rangeLow` / `rangeHigh` are in it when set: the LN reference is
-/// integrated within them ([`crate::stacking::ln::reference::build_reference`]).
+/// Stage 6 (local normalization) config subtree: the whole `normalization` block (global output/rejection choice AND
+/// the `local` block — a change to either invalidates a stored `.athln`/reference) plus `measurement.maxStars` — the
+/// star limit LN uses for both planes, which lives under `measurement`, not `normalization`. Also
+/// [`crate::star_measure::MEASURE_VERSION`]: a change to what the star fit accepts silently changes every `.athln`,
+/// and no config field moves when it does. It also carries [`crate::stacking::ln::LN_MODEL_VERSION`]
+/// (`lnModelVersion`): a change in what an existing config's LN model produces moves the hashes the same way.
+/// `integration.rangeLow` / `rangeHigh` are in it when set: the LN reference is integrated within them
+/// ([`crate::stacking::ln::reference::build_reference`]).
 pub fn normalization_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     let mut subtree = normalization_subtree_with_measure_version(cfg, MEASURE_VERSION);
     fold_measure_stage_version(&mut subtree, MEASURE_STAGE_VERSION);
@@ -676,14 +639,11 @@ pub const MIN_DETECTION_THRESHOLD: f64 = crate::star_measure::seeds::MIN_THRESHO
 /// The largest [`MeasurementConfig::detection_threshold`] [`resolve_algorithm`] keeps.
 pub const MAX_DETECTION_THRESHOLD: f64 = crate::star_measure::seeds::MAX_THRESHOLD;
 
-/// The range [`resolve_algorithm`] clamps
-/// [`crate::stacking::register::RegistrationConfig::tps_smoothing`] to —
-/// the same 0–10 Athenaeum's Register panel field offers (M4c Task 4 fix round 1,
-/// minor 5). Enforced on the backend for the same reason as
-/// `detectionThreshold`: a stored or hand-edited document never went through
-/// that field, and a negative or non-finite λ would otherwise make
-/// `ThinPlateSpline::fit` refuse EVERY frame's spline one at a time, with
-/// a per-frame note instead of one honest warning about the config.
+/// The range [`resolve_algorithm`] clamps [`crate::stacking::register::RegistrationConfig::tps_smoothing`] to — the
+/// same 0–10 Athenaeum's Register panel field offers. Enforced on the backend for the same reason as
+/// `detectionThreshold`: a stored or hand-edited document never went through that field, and a negative or non-finite
+/// λ would otherwise make `ThinPlateSpline::fit` refuse EVERY frame's spline one at a time, with a per-frame note
+/// instead of one honest warning about the config.
 pub const MIN_TPS_SMOOTHING: f64 = 0.0;
 /// The largest `tps_smoothing` [`resolve_algorithm`] keeps.
 pub const MAX_TPS_SMOOTHING: f64 = 10.0;
@@ -765,10 +725,10 @@ fn resolve_selection_bars(sel: &mut SelectionConfig) {
     }
 }
 
-/// L-9 and the spec §6 clamps for the LN fields (and the `detectionThreshold` clamp), and the selection's ranges (the
-/// gross bars and the elongation cap, Athenaeum #29 part 2 review r1), on any config that came from storage or from a
-/// caller (a stored config, a plan override, a decoded user preset, the CLI's `--set`): every entry point resolves the
-/// selection alike. Idempotent.
+/// The LN scale-mode rule and the clamps for the LN fields (and the `detectionThreshold` clamp), and the selection's
+/// ranges (the gross bars and the elongation cap), on any config that came from storage or from a caller (a stored
+/// config, a plan override, a decoded user preset, the CLI's `--set`): every entry point resolves the selection
+/// alike. Idempotent.
 pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
     resolve_selection_bars(&mut config.selection);
     // The threshold clamp rides the same shared resolver, so a plan override or

@@ -21,32 +21,22 @@ pub const WCS_SEED_RADIUS_FACTOR: f64 = 4.0;
 /// … with this floor in pixels (a tight RANSAC tolerance must not make the
 /// confirmation stricter than the seed's own accuracy).
 pub const WCS_SEED_RADIUS_MIN_PX: f64 = 8.0;
-/// How far a frame's implied scale ratio to the reference must sit from 1
-/// before the seed is worth building at all (rulings R-T2-1, R-T6-4).
+/// How far a frame's implied scale ratio to the reference must sit from 1 before the seed is worth building at all.
 ///
-/// The ratio is a quotient of two MEASURED pixel scales, and
-/// `GroupFrame::pixel_scale_arcsec` prefers the stored plate solve, so the
-/// number moves between two solves of the SAME rig. Triggering on
-/// `ratio != 1.0` exactly would send every frame of an ordinary same-scale
-/// set down the WCS path — precisely the path M1–M4a's pins were measured
-/// without — so the trigger needs a tolerance, and the tolerance has to be
-/// bigger than that jitter actually is.
+/// The ratio is a quotient of two MEASURED pixel scales, and `GroupFrame::pixel_scale_arcsec` prefers the stored
+/// plate solve, so the number moves between two solves of the SAME rig. Triggering on `ratio != 1.0` exactly would
+/// send every frame of an ordinary same-scale set down the WCS path, so the trigger needs a tolerance, and the
+/// tolerance has to be bigger than that jitter actually is.
 ///
-/// Measured on the owner's catalog (2026-09-11, 1 781 plate-solved lights):
-/// within one rig the solved scale scatters around its median with a
-/// median deviation of 1e-4–3e-4, but the tails run to 0.8–1.6 % — on the
-/// M4a acceptance set alone, 120 of 368 frames sit beyond 1e-3 of their
-/// own set's median, and one beyond 1e-2. Nothing anywhere in the catalog
-/// reached 5e-2. `0.05` is therefore ≈ 3× above the measured tail and 5×
-/// below the [`super::SCALE_TOLERANCE`] step (1.25) that defines a foreign
-/// scale in the first place: a same-rig frame never trips it, and a real
-/// 5–25 % optical step still gets the seed — which would be harmless even
-/// if it did not, since the seed is only ever an accelerator the aligner
-/// confirms against stars before trusting.
+/// Measured on 1 781 plate-solved lights: within one rig the solved scale scatters around its median with a median
+/// deviation of 1e-4–3e-4, but the tails run to 0.8–1.6 % — in one set, 120 of 368 frames sit beyond 1e-3 of their
+/// own set's median, and one beyond 1e-2. None reached 5e-2. `0.05` is therefore ≈ 3× above the measured tail and 5×
+/// below the [`super::SCALE_TOLERANCE`] step (1.25) that defines a foreign scale in the first place: a same-rig frame
+/// never trips it, and a real 5–25 % optical step still gets the seed — which would be harmless even if it did not,
+/// since the seed is only ever an accelerator the aligner confirms against stars before trusting.
 pub const WCS_SEED_RATIO_EPS: f64 = 0.05;
 
-/// Whether a frame whose implied scale ratio to the reference is `ratio`
-/// is worth attempting a plate-solve seed for (rulings R-T2-1, R-T6-4).
+/// Whether a frame whose implied scale ratio to the reference is `ratio` is worth attempting a plate-solve seed for.
 /// See [`WCS_SEED_RATIO_EPS`]; a non-finite ratio is never worth it.
 pub fn ratio_wants_seed(ratio: f64) -> bool {
     ratio.is_finite() && (ratio - 1.0).abs() > WCS_SEED_RATIO_EPS

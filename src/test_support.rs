@@ -357,7 +357,7 @@ fn trail_fixture(
     (data, seeds)
 }
 
-/// [`trail_fixture`] on a 40-px grid from (30, 30) with a 30-px margin on every side: 13 columns on a 540-px plane (the
+/// Round stars and trails on a 40-px grid from (30, 30) with a 30-px margin on every side: 13 columns on a 540-px plane (the
 /// previous version of these tests), as many as fit on a narrower one. Of the `round + trails` grid slots in order,
 /// every `(round + trails) / round`-th holds a round star (`round` of them), the rest trails.
 #[cfg(feature = "engine")]
@@ -431,7 +431,7 @@ pub fn ring_samples(cx: f64, cy: f64, r_in: f64, r_out: f64) -> Vec<(f64, f64)> 
         .collect()
 }
 
-/// [`add_donut`] with its amplitude scaled by `gain`.
+/// Adds a defocused star (a ring with a dark core) at `(cx, cy)`, its amplitude scaled by `gain`.
 pub fn add_donut_gain(data: &mut [f32], w: usize, cx: usize, cy: usize, gain: f64) {
     let ring = ring_samples(cx as f64, cy as f64, 2.4, 6.0);
     for y in cy - 12..=cy + 12 {

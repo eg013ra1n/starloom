@@ -1,9 +1,6 @@
-//! The star selection for the LN scale (spec 2026-10-04 §3, L-11, L-12):
-//! the stars the sensor clipped (Athenaeum issue #80), peak SNR, the
-//! brightest by the reference's flux, capped on PAIRS, and the
-//! bright-quarter fallback. It runs after pairing and before the flux
-//! ratio, in legacy and masked mode, for both estimators and the
-//! local-scale input, all through `scale.rs`'s
+//! The star selection for the LN scale (L-11, L-12): the stars the sensor clipped, peak SNR, the brightest by the
+//! reference's flux, capped on PAIRS, and the bright-quarter fallback. It runs after pairing and before the flux
+//! ratio, in legacy and masked mode, for both estimators and the local-scale input, all through `scale.rs`'s
 //! `relative_scale_from_seeds_core`, on the refit of the frame's one list.
 //!
 //! **Clipped stars.** Measure tests every star on the frame's own pixels,
@@ -95,10 +92,8 @@ impl SelectionRule {
     }
 }
 
-/// The pairs an estimator may use, brightest first, and how many of the
-/// valid ones it keeps. `fwhm_set` is how many of the first `ranked`
-/// entries define the common FWHM (all SNR passers, or the fallback's
-/// quota) — spec §4.1's "pairs that passed steps 1–2 (or the fallback set)".
+/// The pairs an estimator may use, brightest first, and how many of the valid ones it keeps. `fwhm_set` is how many
+/// of the first `ranked` entries define the common FWHM (all SNR passers, or the fallback's quota).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidates {
     /// Candidate pairs as `(reference fit index, target fit index)`, brightest reference star first (ties by

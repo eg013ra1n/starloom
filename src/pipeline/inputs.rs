@@ -23,8 +23,8 @@ pub enum InputKind {
     /// Frames the pipeline reads as pixels only after its own calibration: plain FITS or XISF, case-insensitively
     /// `.fit`, `.fits`, `.fts` and `.xisf`. A calibrated frame is always one of these.
     Calibrated,
-    /// Frames as a camera writes them: everything [`InputKind::Calibrated`] accepts, plus the compressed forms
-    /// `.fz`, `.fit.gz`, `.fits.gz` and `.fts.gz` (P2-R22).
+    /// Frames as a camera writes them: everything [`InputKind::Calibrated`] accepts, plus the compressed forms `.fz`,
+    /// `.fit.gz`, `.fits.gz` and `.fts.gz`.
     Raw,
 }
 
@@ -178,8 +178,8 @@ fn expand_all(args: &[OsString], kind: InputKind) -> Result<Vec<PathBuf>> {
 
 /// Expands the frame arguments of a command whose frames each get products of their own (the lights of `calibrate`,
 /// the frames of `measure`, `register`, `normalize` and `stack`): each argument is a file, a folder (its frame files,
-/// not recursive) or a glob pattern the shell did not expand. The result is absolute, in argument order, and sorted by
-/// file name within a folder or a glob (P2-R10).
+/// not recursive) or a glob pattern the shell did not expand. The result is absolute, in argument order, and sorted
+/// by file name within a folder or a glob.
 ///
 /// It refuses: an argument that names nothing, a file without a frame suffix for `kind`, a folder or a glob without
 /// a frame file, and two frames with the same stem ([`frame_stem`]), such as two nights' `Light_0001.fit` or
@@ -231,10 +231,10 @@ pub fn parse_date_obs(date_obs: &str, time_obs: Option<&str>) -> Option<DateTime
     None
 }
 
-/// The order a stack takes its lights in (P2-R10): by `DATE-OBS` as the facts reader gives it (parsed with
-/// [`parse_date_obs`]), then by input position, which stands in for the catalog id Athenaeum breaks ties with. A light
-/// without a parsable date goes after the dated ones, in input order. Returns indices into `lights`; `facts[i]` is
-/// `lights[i]`'s, and a count that differs is an error.
+/// The order a stack takes its lights in: by `DATE-OBS` as the facts reader gives it (parsed with
+/// [`parse_date_obs`]), then by input position, which stands in for the catalog id Athenaeum breaks ties with. A
+/// light without a parsable date goes after the dated ones, in input order. Returns indices into `lights`; `facts[i]`
+/// is `lights[i]`'s, and a count that differs is an error.
 pub fn order_lights(lights: &[PathBuf], facts: &[FrameFacts]) -> Result<Vec<usize>> {
     if lights.len() != facts.len() {
         bail!("{} lights but {} facts records; each light needs its own", lights.len(), facts.len());

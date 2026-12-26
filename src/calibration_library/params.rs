@@ -3,19 +3,15 @@
 //! (`calibration_library::light_cal`). Every type serializes to the camelCase JSON the caller stores and sends (one variant keeps its pre-rename wire
 //! string).
 
-/// Fraction of pixels discarded from EACH tail by the whole-frame trimmed mean
-/// (`FlatNormMode::TrimmedMeanWhole`). Matches the ERP's image-calibration flat
-/// scale clipping factor of 0.05, identified empirically against the ERP's own
-/// arithmetic to 1.7e-6 relative (spec §2). The trim indices
-/// are `lo = floor(n * TRIMMED_MEAN_TAIL_FRACTION)`, `hi = n − floor(n * TRIMMED_MEAN_TAIL_FRACTION)`
-/// and the statistic is the f64 mean of `sorted[lo..hi]` — exactness is the
-/// point, so this lives in exactly one place.
+/// Fraction of pixels discarded from EACH tail by the whole-frame trimmed mean (`FlatNormMode::TrimmedMeanWhole`).
+/// The trim indices are `lo = floor(n * TRIMMED_MEAN_TAIL_FRACTION)`, `hi = n − floor(n *
+/// TRIMMED_MEAN_TAIL_FRACTION)` and the statistic is the f64 mean of `sorted[lo..hi]` — exactness is the point, so
+/// this lives in exactly one place.
 pub const TRIMMED_MEAN_TAIL_FRACTION: f64 = 0.05;
 
-/// Which statistic normalizes the master flat when normalization is ON
-/// (spec §2, "Normalization statistic is selectable"). Applies only when
-/// `flat_norm` is on; recorded in the tracking row so a mode change makes a
-/// flat-applied frame stale.
+/// Which statistic normalizes the master flat when normalization is ON ("Normalization statistic is selectable").
+/// Applies only when `flat_norm` is on; recorded in the tracking row so a mode change makes a flat-applied frame
+/// stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -24,9 +20,8 @@ pub enum FlatNormMode {
     /// master flat and recomputed on the fly when no constant is stamped.
     #[default]
     CentralThird,
-    /// ERP-compatible: a two-sided trimmed mean over the WHOLE frame,
-    /// discarding [`TRIMMED_MEAN_TAIL_FRACTION`] of the pixels from each tail.
-    /// Always computed from the flat file; a stamped normalization constant is ignored.
+    /// A two-sided trimmed mean over the WHOLE frame, discarding [`TRIMMED_MEAN_TAIL_FRACTION`] of the pixels from
+    /// each tail. Always computed from the flat file; a stamped normalization constant is ignored.
     ///
     /// Wire/storage compatibility: the persisted string stays the pre-rename
     /// one (stacking configs in the catalog, the `flat_norm_mode` DB column,
@@ -50,8 +45,7 @@ impl FlatNormMode {
     }
 }
 
-/// What to do for a LIGHT frame that has NO dark master (spec §2 "Advanced
-/// parameters"). Default = current behavior.
+/// What to do for a LIGHT frame that has NO dark master.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -81,10 +75,8 @@ fn default_true() -> bool {
     true
 }
 
-/// Advanced per-run light-calibration parameters (spec §2 "Advanced
-/// parameters"). Every field is optional on the wire (`#[serde(default)]`) with
-/// a default equal to the current behavior, so an omitted field — or a
-/// pre-feature `'{}'` — decodes to [`LightCalParams::default`].
+/// Advanced per-run light-calibration parameters. Every field is optional on the wire (`#[serde(default)]`) with a
+/// default, so an omitted field (or an empty `{}`) decodes to [`LightCalParams::default`].
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]

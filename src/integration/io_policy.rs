@@ -17,14 +17,11 @@ pub struct IoPolicy {
     /// Reported in the build's log line so a later measurement on a NAS or an
     /// SSD can be read against the policy that produced it.
     pub storage: StorageClass,
-    /// Overlap the next band's read with the current band's combine, and halve
-    /// the band to pay for the second resident band, on every storage class
-    /// (Task 13c L3). `false` keeps the pre-L3 shape: prefetch and halving only
-    /// on `StorageClass::Network`. Only the stacking run (Integrate and the LN
-    /// reference build, over registered artifacts that are positional file
-    /// reads) sets it; the calibration-library master builds read raw
-    /// calibration sets that often sit on USB / HDD and were never measured
-    /// with it, so they keep the default.
+    /// Overlap the next band's read with the current band's combine, and halve the band to pay for the second
+    /// resident band, on every storage class. `false` keeps the pre-L3 shape: prefetch and halving only on
+    /// `StorageClass::Network`. Only the stacking run (Integrate and the LN reference build, over registered
+    /// artifacts that are positional file reads) sets it; the calibration-library master builds read raw calibration
+    /// sets that often sit on USB / HDD and were never measured with it, so they keep the default.
     pub prefetch_local: bool,
 }
 

@@ -1,31 +1,20 @@
-//! Local normalization (M2, spec §5.2): per-frame `A(x,y)`/`B(x,y)` grids in
-//! the reference geometry, applied as `v' = A·v + B`. `grid` holds the grid
-//! type itself (`LnGrid`), the bicubic B-spline evaluator that turns the
-//! coarse stride grid into per-pixel `A`/`B` values, and the `.athln` binary
-//! sidecar one frame's grids (one per channel, `LnFrameGrids`) round-trip
-//! through. `background` (M2 Task 2) is the per-plane robust background
-//! model on the same stride mesh — the input Task 5 builds `B = B_ref −
-//! s·B_tgt` from. `scale` (M2 Task 3) is the frame-global multiplicative
-//! term `s` — the RCR location of matched-star PSF-flux ratios — Task 5
-//! stamps onto the grid as `A`. `reference` (M2 Task 4) is the per-group
-//! low-noise reference (`LnReference`) Task 5 measures background/scale
-//! against — built by sharing `stacking::integrate::integrate_planes`, the
-//! same per-plane engine loop `integrate_group` (Plan 4) drives.
+//! Local normalization: per-frame `A(x,y)`/`B(x,y)` grids in the reference geometry, applied as `v' = A·v + B`.
+//! `grid` holds the grid type itself (`LnGrid`), the bicubic B-spline evaluator that turns the coarse stride grid
+//! into per-pixel `A`/`B` values, and the `.athln` binary sidecar one frame's grids (one per channel, `LnFrameGrids`)
+//! round-trip through. `background` is the per-plane robust background model on the same stride mesh — the input of
+//! `B = B_ref − s·B_tgt`. `scale` is the frame-global multiplicative term `s` — the RCR location of matched-star
+//! PSF-flux ratios, the grid's `A`. `reference` is the per-group low-noise reference (`LnReference`) the background
+//! and scale are measured against, built by sharing `stacking::integrate::integrate_planes`, the same per-plane
+//! engine loop `integrate_group` drives.
 //!
-//! [`normalize_frame`] (M2 Task 5) is the per-frame driver: it warps one
-//! calibrated frame into the reference geometry (a one-frame
-//! [`crate::integration::registered_source::RegisteredSource`], whole plane
-//! per channel), models the target's background the same way the reference's
-//! own was modelled — by the same procedure and thresholds (L-1), then both
-//! surfaces are refitted on the samples both kept (L-6) — takes the PSF relative scale
-//! against the SAME channel of the reference, and folds the two into one
-//! [`LnGrid`] per channel (`A = s` — or, with `localScale` on, the local
-//! scale spline of ruling R-M4c-8 sampled node by node; `B = B_ref −
-//! A·B_tgt`) written as one `.athln` sidecar. `stacking::run` (the
-//! orchestration layer, spec §9.3) owns resolving/caching the
-//! [`LnReference`] itself, fanning this out over a
-//! group's included frames, and recording the outcome in the run's
-//! provenance — none of that DB/artifact bookkeeping belongs in this
+//! [`normalize_frame`] is the per-frame driver: it warps one calibrated frame into the reference geometry (a
+//! one-frame [`crate::integration::registered_source::RegisteredSource`], whole plane per channel), models the
+//! target's background the same way the reference's own was modelled — by the same procedure and thresholds, then
+//! both surfaces are refitted on the samples both kept — takes the PSF relative scale against the SAME channel of the
+//! reference, and folds the two into one [`LnGrid`] per channel (`A = s` — or, with `localScale` on, the local scale
+//! spline sampled node by node; `B = B_ref − A·B_tgt`) written as one `.athln` sidecar. `stacking::run` (the
+//! orchestration layer) owns resolving/caching the [`LnReference`] itself, fanning this out over a group's included
+//! frames, and recording the outcome in the run's provenance — none of that DB/artifact bookkeeping belongs in this
 //! low-level module.
 
 use std::borrow::Cow;
@@ -75,24 +64,19 @@ pub use scale::{
     LN_LOCAL_SCALE_SMOOTHING_SIGMAS, LN_RCR_LIMIT,
 };
 
-/// The LN model's own version (spec 2026-10-04 §7, L-19), folded into the
-/// normalization subtree so a change in what an existing config produces
-/// moves the `ln` and `ln_reference` hashes together.
-/// 1 = the cell model (implicit, never written); 2 = the background model
-/// at the scale; 3 = the star selection (spec §3); 4 = the reference-frames
-/// saturation map (spec §3 step 1, L-23); 5 = the exact linear-fit line (the
-/// LN reference is integrated through `LinearFitClip`, so its pixels moved
-/// with the least-absolute-deviation line of `INTEGRATE_VERSION` 2); 6 = the
-/// one list and the one fit (the seeds are the frame's stored star list on
-/// every plane, the reference's seeds come from the one measure path, there is
-/// no detection fallback and no seeds calibration); 7 = no low clip in the tile
-/// cleaning, every finite pixel up to the high clip enters its tile (Athenaeum
-/// #72); 8 = the target's refit stops at the pairs the scale uses, so the
-/// common aperture's FWHM is the median over those (Athenaeum #50); 9 = the matched
-/// pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`] (Athenaeum #77); 10 = the stars the sensor clipped, by the
-/// SATURATED flags of the frame's list and of the lists of the reference's frames, give no pair, in place of the cut at a
-/// fraction of the plane's maximum and of 4's map (Athenaeum #80); 11 = the reference and the warped target are measured
-/// and fitted on their covered pixels only, the canvas' fill is no sky and no noise (Athenaeum #129); bump it again whenever an existing config's output moves.
+/// The LN model's own version, folded into the normalization subtree so a change in what an existing config produces
+/// moves the `ln` and `ln_reference` hashes together. 1 = the cell model (implicit, never written); 2 = the
+/// background model at the scale; 3 = the star selection; 4 = the reference-frames saturation map; 5 = the exact
+/// linear-fit line (the LN reference is integrated through `LinearFitClip`, so its pixels moved with the
+/// least-absolute-deviation line of `INTEGRATE_VERSION` 2); 6 = the one list and the one fit (the seeds are the
+/// frame's stored star list on every plane, the reference's seeds come from the one measure path, there is no
+/// detection fallback and no seeds calibration); 7 = no low clip in the tile cleaning, every finite pixel up to the
+/// high clip enters its tile; 8 = the target's refit stops at the pairs the scale uses, so the common aperture's FWHM
+/// is the median over those; 9 = the matched pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`]; 10 = the stars
+/// the sensor clipped, by the SATURATED flags of the frame's list and of the lists of the reference's frames, give no
+/// pair, in place of the cut at a fraction of the plane's maximum and of 4's map; 11 = the reference and the warped
+/// target are measured and fitted on their covered pixels only, the canvas' fill is no sky and no noise; bump it
+/// again whenever an existing config's output moves.
 pub const LN_MODEL_VERSION: u32 = 11;
 
 /// How far from a reference star (px) a frame's star, mapped by its registration, may lie and still be that star: the
@@ -122,32 +106,23 @@ impl LnScaleSeeds<'_> {
     }
 }
 
-/// Safety band on the SAMPLED local-scale surface, as a fraction of the
-/// global scale `s` (an addition to ruling R-M4c-8's own wording): a
-/// flat-field residual that moves the relative scale by more than a
-/// quarter of `s` between two corners of the same frame is not a
-/// flat-field residual — it is a spline that left its node cloud or a fit
-/// that went wrong. Such a surface is refused as a whole and the channel
-/// keeps the constant `A = s`, loudly. Real vignetting-driven residuals
-/// are a few percent, so this is an order of magnitude of headroom, not a
-/// working limit.
+/// Safety band on the SAMPLED local-scale surface, as a fraction of the global scale `s`: a flat-field residual that
+/// moves the relative scale by more than a quarter of `s` between two corners of the same frame is not a flat-field
+/// residual — it is a spline that left its node cloud or a fit that went wrong. Such a surface is refused as a whole
+/// and the channel keeps the constant `A = s`, loudly. Real vignetting-driven residuals are a few percent, so this is
+/// an order of magnitude of headroom, not a working limit.
 ///
-/// It lives here, beside `a_grid`, and not next to the other
-/// local-scale constants in [`scale`] (review m5): the band is a property
-/// of the SAMPLED grid, which is this module's job — `scale` never sees a
-/// grid, only the spline it hands over.
+/// It lives here, beside `a_grid`, and not next to the other local-scale constants in [`scale`]: the band is a
+/// property of the SAMPLED grid, which is this module's job — `scale` never sees a grid, only the spline it hands
+/// over.
 pub const LN_LOCAL_SCALE_MAX_DEVIATION: f64 = 0.25;
 
-/// How a group's LN fits treat what a member and the LN reference do not
-/// both cover (spec §5.6, plan 6b-3 D6). `Legacy` — every frame set —
-/// sanitizes non-finite pixels to the plane's median for detection, exactly
-/// as before. `Masked` — a project on its grid — fits each member on its
-/// overlap with the reference: detection planes fill the rest with 0.0
-/// (the fast detector leaves values <= 0 out of its global background
-/// histogram and exact zeros out of its global RMS; its local steps still
-/// see them, which is why seeds near the edge are dropped), seeds within [`LN_MASK_MARGIN_PX`] of the
-/// overlap's edge are dropped, and both backgrounds are modelled on the
-/// overlap only.
+/// How a group's LN fits treat what a member and the LN reference do not both cover. `Legacy` — every frame set —
+/// sanitizes non-finite pixels to the plane's median for detection, exactly as before. `Masked` — a project on its
+/// grid — fits each member on its overlap with the reference: detection planes fill the rest with 0.0 (the fast
+/// detector leaves values <= 0 out of its global background histogram and exact zeros out of its global RMS; its
+/// local steps still see them, which is why seeds near the edge are dropped), seeds within [`LN_MASK_MARGIN_PX`] of
+/// the overlap's edge are dropped, and both backgrounds are modelled on the overlap only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LnOverlap {
     /// The member's pixels are sanitized to the plane median for detection and fitted over the whole frame (a
@@ -160,8 +135,8 @@ pub enum LnOverlap {
 /// Smallest overlap with the LN reference, as a fraction of a member's own footprint, at which the member is
 /// locally normalized; below it the member keeps global normalization.
 ///
-/// Spec §5.6: a member whose overlap with the LN reference is under this
-/// fraction of its own footprint keeps global normalization (plan 6b-3 D7).
+/// A member whose overlap with the LN reference is under this fraction of its own footprint keeps global
+/// normalization.
 pub const LN_MIN_OVERLAP: f64 = 0.25;
 
 /// The PSF fit region's hard cap (`psf_signal::fit_one`, `.min(48)`): a
@@ -197,10 +172,9 @@ pub fn eroded_mask(valid: &[bool], width: usize, height: usize, margin: usize) -
     out
 }
 
-/// Local-normalization errors shared by every M2 task past detection: a
-/// frame that cannot be trusted for LN (too few matched stars — see
-/// [`scale::relative_scale`]), sidecar/artifact I/O, or anything else a
-/// later task's message doesn't warrant its own variant for.
+/// Local-normalization errors shared by every step of the stage: a frame that cannot be trusted for LN (too few
+/// matched stars — see [`scale::relative_scale`]), sidecar/artifact I/O, or anything else that needs no variant of
+/// its own.
 #[derive(Debug)]
 pub enum LnError {
     /// Fewer than [`scale::MIN_MATCHES`] star pairs survived matching. The
@@ -213,12 +187,10 @@ pub enum LnError {
         /// the minimum, the stars it lists (no pairing runs then).
         matches: usize,
     },
-    /// The common aperture (spec §4.1) could not measure [`scale::MIN_MATCHES`]
-    /// pairs: `valid` pairs had a whole circle and a half-present sky annulus
-    /// on both frames out of `matched` valid PSF-signal pairs
-    /// (`fwhm_known = false`: no finite fitted FWHM sized the aperture at
-    /// all). Treated exactly like [`Self::TooFewMatches`] everywhere (the run
-    /// excludes the frame); only the text differs, so the cause is named.
+    /// The common aperture could not measure [`scale::MIN_MATCHES`] pairs: `valid` pairs had a whole circle and a
+    /// half-present sky annulus on both frames out of `matched` valid PSF-signal pairs (`fwhm_known = false`: no
+    /// finite fitted FWHM sized the aperture at all). Treated exactly like [`Self::TooFewMatches`] everywhere (the
+    /// run excludes the frame); only the text differs, so the cause is named.
     CommonApertureShortfall {
         /// Pairs with a whole circle and a half-present sky annulus on both frames.
         valid: usize,
@@ -233,9 +205,8 @@ pub enum LnError {
     Other(String),
     /// The member overlaps the LN reference on too small a share of its footprint.
     ///
-    /// Plan 6b-3 D7 (spec §5.6): the member overlaps the LN reference on
-    /// less than [`LN_MIN_OVERLAP`] of its own footprint (channel 0). The
-    /// run keeps it on its global normalization; it is never an exclusion.
+    /// The member overlaps the LN reference on less than [`LN_MIN_OVERLAP`] of its own footprint (channel 0). The run
+    /// keeps it on its global normalization; it is never an exclusion.
     LowOverlap {
         /// The member's overlap with the reference as a fraction (0 to 1) of its own footprint.
         fraction: f64,
@@ -293,16 +264,12 @@ impl std::error::Error for LnError {
     }
 }
 
-/// One frame's stage-6 outcome (M2 Task 5): where its sidecar landed, the
-/// frame-level scale/matches/background-sample counts the run logs and reports in its
-/// provenance (spec §9.3/§9.5) — averaged/summed across channels when the
-/// frame carries more than one (a debayered OSC light): `scale` is the mean
-/// of every channel's own [`scale::ScaleResult::scale`] (a single number for
-/// `SummaryFrame.ln_scale`/the `FramesTable` UI column; each channel's own
-/// value is still exactly what its own [`LnGrid::global_scale`] carries),
-/// `matches` and the four background counters are the SUM over channels
-/// (how much data backed the whole frame's normalization, not just one
-/// channel's).
+/// One frame's stage-6 outcome: where its sidecar landed, the frame-level scale/matches/background-sample counts the
+/// run logs and reports in its provenance — averaged/summed across channels when the frame carries more than one (a
+/// debayered OSC light): `scale` is the mean of every channel's own [`scale::ScaleResult::scale`] (a single number
+/// for `SummaryFrame.ln_scale`/the `FramesTable` UI column; each channel's own value is still exactly what its own
+/// [`LnGrid::global_scale`] carries), `matches` and the four background counters are the SUM over channels (how much
+/// data backed the whole frame's normalization, not just one channel's).
 #[derive(Debug, Clone, Default)]
 pub struct LnFrameOutcome {
     /// Where the frame's local-normalization sidecar was written.
@@ -322,8 +289,7 @@ pub struct LnFrameOutcome {
     pub samples_shared: usize,
     /// Knot cells whose support fell under the floor (sum over channels).
     pub cells_unsupported: usize,
-    /// Wall time (ms) spent warping into the reference geometry, summed
-    /// across every channel (perf tier 1 Task 0).
+    /// Wall time (ms) spent warping into the reference geometry, summed across every channel.
     pub warp_ms: u64,
     /// Wall time (ms) spent on the target's own background model, summed
     /// across every channel.
@@ -335,8 +301,8 @@ pub struct LnFrameOutcome {
     /// frame, not per channel.
     pub write_ms: u64,
     /// Of `scale_ms`, how much was mapping and pre-selecting the target's seeds from the frame's list inside
-    /// [`scale::relative_scale_from_seeds`] (the step that was a detection before Task 14; perf tier A Task 0,
-    /// audit §3.1) — summed across every channel, same contract as `scale_ms` itself.
+    /// [`scale::relative_scale_from_seeds`] (the mark keeps an old name) — summed across every channel, same contract
+    /// as `scale_ms` itself.
     pub detect_ms: u64,
     /// Reserved; always `0`.
     pub refine_ms: u64,
@@ -345,15 +311,15 @@ pub struct LnFrameOutcome {
     /// Of `scale_ms`, how much was matching + RCR (and, when on, the local
     /// scale spline), summed across every channel.
     pub match_ms: u64,
-    /// Where the frame's relative scales came from: always `"seeds"` since Task 14 (the frame's one stored list,
-    /// refitted on the warped plane by [`scale::relative_scale_from_seeds`]); a frame with too few stars is an
-    /// error, never a different source.
+    /// Where the frame's relative scales came from: always `"seeds"` (the frame's one stored list, refitted on the
+    /// warped plane by [`scale::relative_scale_from_seeds`]); a frame with too few stars is an error, never a
+    /// different source.
     ///
     /// `"detected"` is no longer written. The pipeline's persisted `NormalizeRow::scale_source`
-    /// (`pipeline/formats/normalize.rs`) is a free string and DECODES any value, so a report written before Task 14
-    /// that carries `"detected"` still loads. Named `ln_scale_source` (fix round 4, ruling C-14 item 4) after the
-    /// logging dictionary's own `ln_` prefix rule, and to keep it clearly apart from
-    /// `stacking::groups::GroupFrame::scale_source`, which is M4b's PIXEL-scale provenance and an unrelated thing.
+    /// (`pipeline/formats/normalize.rs`) is a free string and DECODES any value, so a report of an old version that
+    /// carries `"detected"` still loads. Named `ln_scale_source` after the logging dictionary's own `ln_` prefix
+    /// rule, and to keep it clearly apart from `stacking::groups::GroupFrame::scale_source`, the source of the PIXEL
+    /// scale, an unrelated thing.
     pub ln_scale_source: &'static str,
     /// Each channel's own final relative scale — the constant term of that
     /// channel's `A` (`scale` above is their mean). Indexed like the LN
@@ -361,16 +327,16 @@ pub struct LnFrameOutcome {
     pub channel_scales: Vec<f64>,
     /// The growth-curve correction factor, unitless, kept for the run summary.
     ///
-    /// Plan B B0 (PB-2), kept on the run summary: F1's growth-curve factor ([`scale::ScaleResult::growth_factor`]),
-    /// the MEAN over the channels that report one, like `scale`. `None` unless the growth-curve aperture ran.
+    /// Kept on the run summary: the growth-curve factor ([`scale::ScaleResult::growth_factor`]), the MEAN over the
+    /// channels that report one, like `scale`. `None` unless the growth-curve aperture ran.
     pub growth_factor: Option<f64>,
     /// F1's pair count ([`scale::ScaleResult::growth_pairs`]), the MINIMUM over the channels that report one, so an
     /// OSC channel at floor (ii) (`Some(0)`: no pair had its outer circle on both frames, the 2 x FWHM ratio kept)
     /// shows on the frame instead of being averaged away. `None` exactly when `growth_factor` is.
     pub growth_pairs: Option<usize>,
     /// The TARGET side's aperture correction `c` as the module gave it on the registered plane
-    /// ([`scale::ScaleResult::target_aperture_correction`]), the MEAN over the channels, like `fwhm_px`, but only when
-    /// EVERY channel measured one (R-PB0-5, the `beta_own` rule): a target channel at floor (i) makes it `None`.
+    /// ([`scale::ScaleResult::target_aperture_correction`]), the MEAN over the channels, like `fwhm_px`, but only
+    /// when EVERY channel measured one (the `beta_own` rule): a target channel at floor (i) makes it `None`.
     pub target_aperture_correction: Option<f64>,
 }
 
@@ -444,8 +410,7 @@ fn median_of_finite(plane: &[f32]) -> f64 {
 /// (`LnGrid::node_count` makes the mesh REACH the last pixel, so its last
 /// address can sit up to `stride − 1` past it) and is **clamped into the
 /// plane before the spline is evaluated** — the identical rule
-/// [`background::Surface::nodes`] applies to that same node, and the one Athenaeum's `ln_probe` example reads the mesh back with
-/// (review m7). `A` and `B` are therefore measured at the same pixel at
+/// [`background::Surface::nodes`] applies to that same node. `A` and `B` are therefore measured at the same pixel at
 /// every node, including the trailing one, and the spline is never asked
 /// for a position its own node cloud could not have covered.
 ///
@@ -490,26 +455,19 @@ fn a_grid(
     (a, true)
 }
 
-/// The reference-side inputs [`normalize_frame`] needs for star detection,
-/// computed ONCE PER GROUP (fix round 1, item 6) — not once per frame, as
-/// the very first version of this module did (`sanitized_for_detection`
-/// rebuilt the reference's own sanitized copy on every one of a group's
-/// `normalize_frame` calls, for no reason: the reference itself never
-/// changes across a group's frames). `stacking::run::run_group_normalization`
-/// builds one of these right after resolving the group's [`LnReference`],
-/// via [`Self::build`], and passes the SAME instance into every
+/// The reference-side inputs [`normalize_frame`] needs for star detection, computed ONCE PER GROUP — not once per
+/// frame, as the very first version of this module did (`sanitized_for_detection` rebuilt the reference's own
+/// sanitized copy on every one of a group's `normalize_frame` calls, for no reason: the reference itself never
+/// changes across a group's frames). `stacking::run::run_group_normalization` builds one of these right after
+/// resolving the group's [`LnReference`], via [`Self::build`], and passes the SAME instance into every
 /// `normalize_frame` call the group's fan-out makes.
 ///
-/// `sanitized_planes[p]` is channel `p`'s reference plane with any
-/// non-finite pixel replaced by `locations[p]` (fix round 1, item 6: the
-/// plane's own finite MEDIAN, not a flat `0.0` — a zero floor would drag the
-/// detector's global background/σ estimate once the non-finite region is
-/// more than a few percent of the plane; a target frame's own off-canvas
-/// strip gets the identical treatment, per-frame, for the same reason).
-/// `locations[p]` is that channel's median over finite pixels only (fix
-/// round 1, item 7 — see `median_of_finite`) — reused directly as
-/// [`LnGrid::location_ref`] so it, too, is computed once, not once per
-/// frame.
+/// `sanitized_planes[p]` is channel `p`'s reference plane with any non-finite pixel replaced by `locations[p]` (the
+/// plane's own finite MEDIAN, not a flat `0.0` — a zero floor would drag the detector's global background/σ estimate
+/// once the non-finite region is more than a few percent of the plane; a target frame's own off-canvas strip gets the
+/// identical treatment, per-frame, for the same reason). `locations[p]` is that channel's median over finite pixels
+/// only (see `median_of_finite`) — reused directly as [`LnGrid::location_ref`] so it, too, is computed once, not once
+/// per frame.
 ///
 /// `prepared[p]` (final fix wave, I2) is channel `p`'s
 /// [`scale::PreparedReferenceChannel`] — the reference side's measured stars,
@@ -522,13 +480,10 @@ fn a_grid(
 /// The median sanitizing described here applies to [`LnOverlap::Legacy`]
 /// only; [`Self::build_masked`] fills non-finite pixels with 0.0.
 ///
-/// `sanitized_planes[p]` (M4a Task 5) borrows `reference`'s own plane
-/// (`Cow::Borrowed`) instead of unconditionally cloning it — the common
-/// case, since an all-finite reference plane (the overwhelming majority)
-/// needs no sanitizing at all. Only a plane that actually carries a
-/// non-finite pixel pays for an owned copy (`Cow::Owned`), exactly as
-/// before. This is why the struct now carries a lifetime tied to the
-/// `&'a LnReference` [`Self::build`] borrows from.
+/// `sanitized_planes[p]` borrows `reference`'s own plane (`Cow::Borrowed`) instead of unconditionally cloning it —
+/// the common case, since an all-finite reference plane (the overwhelming majority) needs no sanitizing at all. Only
+/// a plane that actually carries a non-finite pixel pays for an owned copy (`Cow::Owned`), exactly as before. This is
+/// why the struct now carries a lifetime tied to the `&'a LnReference` [`Self::build`] borrows from.
 pub struct LnReferenceForDetection<'a> {
     /// Per channel, the reference plane with non-finite pixels replaced by that channel's median (borrowed
     /// when the plane is all finite).
@@ -547,11 +502,10 @@ pub struct LnReferenceForDetection<'a> {
 }
 
 impl<'a> LnReferenceForDetection<'a> {
-    /// `measure` is the stack's own Measure options — the SAME ones [`normalize_frame`] is given and the frames' lists
-    /// were read with: the reference's seeds come from the one measure path on each integrated plane.
-    /// `pool` (perf tier 1 Task 2 fix round 1, item 3) is threaded straight
-    /// to [`scale::PreparedReferenceChannel::build_on_canvas`] — this runs once per
-    /// group, not once per frame.
+    /// `measure` is the stack's own Measure options — the SAME ones [`normalize_frame`] is given and the frames'
+    /// lists were read with: the reference's seeds come from the one measure path on each integrated plane. `pool` is
+    /// threaded straight to [`scale::PreparedReferenceChannel::build_on_canvas`] — this runs once per group, not once
+    /// per frame.
     ///
     /// `clipped` are the stars the sensor clipped in the frames `reference` is integrated from, in reference pixels
     /// ([`clipped_stars`] of every one of them, one after another): they give no pair on any plane. Empty where no list
@@ -614,10 +568,10 @@ impl<'a> LnReferenceForDetection<'a> {
         }
     }
 
-    /// The `Masked` preparation (plan 6b-3 D6): non-finite reference pixels
-    /// — the grid no member covers — become 0.0 for detection, never the
-    /// median (the measurement and the fits read the covered pixels only), and the reference's own stars within [`LN_MASK_MARGIN_PX`]
-    /// of its coverage edge are dropped before they are fitted. `clipped` is [`Self::build`]'s.
+    /// The `Masked` preparation: non-finite reference pixels — the grid no member covers — become 0.0 for detection,
+    /// never the median (the measurement and the fits read the covered pixels only), and the reference's own stars
+    /// within [`LN_MASK_MARGIN_PX`] of its coverage edge are dropped before they are fitted. `clipped` is
+    /// [`Self::build`]'s.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     pub fn build_masked(
@@ -673,21 +627,16 @@ impl<'a> LnReferenceForDetection<'a> {
     }
 }
 
-/// Warps `frame` into the reference geometry (one-frame [`RegisteredSource`],
-/// whole plane per channel — a single band the height of the reference,
-/// read once through the [`FrameSource`] trait exactly like every other
-/// registered-frame consumer), models both backgrounds, takes the PSF scale
-/// against the SAME channel of `reference`, builds `A = s`,
-/// `B = B_ref − A·B_tgt` on the stride grid (spec §5.2/math §4.4) and writes
-/// `<stem>.athln` at `sidecar` ([`LnFrameGrids::write`] — tmp file + atomic
-/// rename, so a reader never observes a half-written sidecar).
+/// Warps `frame` into the reference geometry (one-frame [`RegisteredSource`], whole plane per channel — a single band
+/// the height of the reference, read once through the [`FrameSource`] trait exactly like every other registered-frame
+/// consumer), models both backgrounds, takes the PSF scale against the SAME channel of `reference`, builds `A = s`,
+/// `B = B_ref − A·B_tgt` on the stride grid and writes `<stem>.athln` at `sidecar` ([`LnFrameGrids::write`] — tmp
+/// file + atomic rename, so a reader never observes a half-written sidecar).
 ///
-/// With `cfg.local_scale` on (ruling R-M4c-8) `A` is no longer that one
-/// number: [`scale::relative_scale_from_seeds`] also fits a thin-plate spline
-/// through the matched stars' scale residuals and `a_grid` samples it at
-/// every node, so `A` varies smoothly over the frame. Nothing else about
-/// the sidecar changes — the format has always carried a full `A` grid —
-/// and with the flag off every value written is what M2/M3/M4a wrote.
+/// With `cfg.local_scale` on, `A` is no longer that one number: [`scale::relative_scale_from_seeds`] also fits a
+/// thin-plate spline through the matched stars' scale residuals and `a_grid` samples it at every node, so `A` varies
+/// smoothly over the frame. Nothing else about the sidecar changes — the format has always carried a full `A` grid —
+/// and with the flag off `A` is that one number at every node.
 ///
 /// `interpolation`/`clamping` are the SAME choices the group's own
 /// registration uses (`GroupInput::interpolation`/`::clamping`, threaded in
@@ -712,16 +661,14 @@ impl<'a> LnReferenceForDetection<'a> {
 /// `seeds` is the frame's ONE star list ([`LnScaleSeeds::Measured`], every kept fit sorted by flux, the list Measure
 /// stored), read by every plane: the fits are used as SEED POSITIONS ONLY — mapped through `frame.map`, pre-selected
 /// against the reference's own match tree, and refitted on the warped `target` plane with the one fit
-/// ([`scale::relative_scale_from_seeds`]). A Moffat fit's own `signal` is not warp-invariant (ruling C-11), so the
-/// list's fitted values never reach the result. A list under [`scale::MIN_MATCHES`] stars, or a call that comes back
-/// with too few pairs, is [`LnError::TooFewMatches`], the frame's existing too-few outcome; there is no detection on
-/// the warped frame and no per-group calibration factor (the seeds calibration of ruling C-14 compared this path with
-/// the detection path, which is gone; the proof of the one path is a synthetic-truth test,
+/// ([`scale::relative_scale_from_seeds`]). A Moffat fit's own `signal` is not warp-invariant, so the list's fitted
+/// values never reach the result. A list under [`scale::MIN_MATCHES`] stars, or a call that comes back with too few
+/// pairs, is [`LnError::TooFewMatches`], the frame's existing too-few outcome; there is no detection on the warped
+/// frame and no per-group calibration factor (a synthetic-truth test holds the path:
 /// `ln_scale_recovers_a_known_scale_within_a_tenth_of_a_percent`). No frame β is read anywhere: the reference's seeds
 /// and fits are the one path's too, built by the caller (`stacking::run`'s `LnReferenceForDetection::build` call).
 ///
-/// `scale_px` is the RESOLVED LN scale (spec 2026-10-04 P-4, `resolve_scale`);
-/// `cfg.scale` and `cfg.scale_mode` are not read here.
+/// `scale_px` is the RESOLVED LN scale (`resolve_scale`); `cfg.scale` and `cfg.scale_mode` are not read here.
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 #[allow(clippy::too_many_arguments)]

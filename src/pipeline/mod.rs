@@ -4,8 +4,8 @@
 //!
 //! This module is the skeleton the stages hang on:
 //! - [`Ctx`] and [`Progress`]: what a stage runs with (the caller's rayon pool, a cancel flag, a progress sink, a
-//!   memory budget, the working folder). The pipeline never builds a thread pool (SL-9) and writes nothing to stdout
-//!   or stderr: logs are `tracing`, and the caller's [`Progress`] carries what a person should see.
+//!   memory budget, the working folder). The pipeline never builds a thread pool and writes nothing to stdout or
+//!   stderr: logs are `tracing`, and the caller's [`Progress`] carries what a person should see.
 //! - [`inputs`]: file, folder and glob arguments expanded the same way on every platform, the frame order a stack
 //!   uses, the calibration plan file.
 //! - [`config`]: the effective [`AlgorithmConfig`](crate::stacking::config::AlgorithmConfig) (preset, file, `--set`,
@@ -36,12 +36,12 @@
 //!
 //! # Manual mode
 //!
-//! The stages are not linked (P2-R24). The CLI never compares one stage's products with another's and never refuses a
-//! product as stale: the user decides what to re-run and what to clean between stages. A later command uses the
-//! products it is given, or else those it finds in the working folder (a command given no frames takes the previous
-//! stage's from the manifest, P2-R20). A missing input (a frame with no measurement, transform or `.athln`) is an
-//! ordinary error that names the frame and the command that makes it. The manifest is a journal of what each command
-//! did (products, sources, config hash, versions, history) for the user to read; nothing checks it.
+//! The stages are not linked. The CLI never compares one stage's products with another's and never refuses a product
+//! as stale: the user decides what to re-run and what to clean between stages. A later command uses the products it
+//! is given, or else those it finds in the working folder (a command given no frames takes the previous stage's from
+//! the manifest). A missing input (a frame with no measurement, transform or `.athln`) is an ordinary error that
+//! names the frame and the command that makes it. The manifest is a journal of what each command did (products,
+//! sources, config hash, versions, history) for the user to read; nothing checks it.
 //!
 //! # The working folder
 //!
@@ -194,7 +194,7 @@ impl Progress for NoProgress {
     fn warn(&self, _message: &str) {}
 }
 
-/// What a stage runs with. The pool is the caller's (SL-9): a stage installs work on it and never builds one.
+/// What a stage runs with. The pool is the caller's: a stage installs work on it and never builds one.
 pub struct Ctx<'a> {
     /// The rayon pool every parallel step runs on.
     pub pool: Arc<rayon::ThreadPool>,

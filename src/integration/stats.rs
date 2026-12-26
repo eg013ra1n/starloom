@@ -1,11 +1,8 @@
-//! Robust location and scale statistics for frame normalization and
-//! weighting (math reference §2.4–2.5, spec §5.1): the per-frame
-//! `(scale, offset)` pairs the integration engine applies. The primitives they
-//! read — median / MAD / average deviation / biweight midvariance evaluated
-//! two-sided about the median, the 1/16 stratified pixel sample every caller
-//! shares, the noise-scale factors of the classic SNR weight — live in
-//! rustafits (`astroimage::stats`, moved verbatim with `star_measure`) and are
-//! re-exported here, so every `integration::stats::…` path keeps working.
+//! Robust location and scale statistics for frame normalization and weighting (math reference §2.4–2.5): the
+//! per-frame `(scale, offset)` pairs the integration engine applies. The primitives they read — median / MAD /
+//! average deviation / biweight midvariance evaluated two-sided about the median, the 1/16 stratified pixel sample
+//! every caller shares, the noise-scale factors of the classic SNR weight — live in rustafits (`astroimage::stats`,
+//! moved verbatim with `star_measure`) and are re-exported here, so every `integration::stats::…` path keeps working.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,9 +29,9 @@ pub enum ScaleEstimatorTs {
     AvgDev,
 }
 
-/// Output normalization modes (spec §5.1, math reference §3.6): how each frame's samples are brought onto the reference
-/// frame's level before the survivors are combined. In the variants, `m` is a frame's background level, `s` its
-/// dispersion, index 0 the reference frame and `i` the frame being normalized.
+/// Output normalization modes (math reference §3.6): how each frame's samples are brought onto the reference frame's
+/// level before the survivors are combined. In the variants, `m` is a frame's background level, `s` its dispersion,
+/// index 0 the reference frame and `i` the frame being normalized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -52,21 +49,16 @@ pub enum OutputNormalization {
     MultiplicativeWithScaling,
 }
 
-/// Rejection normalization modes (math reference §3.3); `Local` carries
-/// per-frame grids instead of a pair (M2).
+/// Rejection normalization modes (math reference §3.3); `Local` carries per-frame grids instead of a pair.
 ///
-/// **The default is `Local`** (owner ruling 2026-11-01, OD-1a). `ScaleZeroOffset`
-/// scales each frame by its background dispersion, a per-frame scale error of
-/// 10-20 % against the frame's star flux; where seeing varies from frame to
-/// frame the Linear fit clip then cuts the sharpest frames' star cores (-29 %
-/// star peak measured on the LDN1272 project master, hc11 G 0.975 of its
-/// inputs' peak). `Local` normalizes by the star flux pair instead, and costs
-/// the Normalize stage even when local *output* normalization is off. The
-/// stored documents that still carry the old default are rewritten once by
-/// Athenaeum's `db::schema::migrate_rejection_normalization_local`; the Fast preview pins
-/// `ScaleZeroOffset` (no Normalize stage, a preview's promise is speed).
-/// Diagnosis: <https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-11-01-project-master-star-cores.md>;
-/// the plan: <https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/plans/2026-11-01-rejection-normalization-star-cores.md>.
+/// **The default is `Local`**. `ScaleZeroOffset` scales each frame by its background dispersion, a per-frame scale
+/// error of 10-20 % against the frame's star flux; where seeing varies from frame to frame the Linear fit clip then
+/// cuts the sharpest frames' star cores (29 % of the star peak on one measured master). `Local` normalizes by the
+/// star flux pair instead, and costs the Normalize stage even when local *output* normalization is off. The stored
+/// documents that still carry the old default are rewritten once by Athenaeum's
+/// `db::schema::migrate_rejection_normalization_local`; the Fast preview pins `ScaleZeroOffset` (no Normalize stage,
+/// a preview's promise is speed). Diagnosis:
+/// <https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-11-01-project-master-star-cores.md>.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -179,22 +171,16 @@ pub fn output_pair(
     }
 }
 
-/// The pair applied to the working copy before rejection. For `Local` (M2)
-/// this pair is the FALLBACK only: a frame WITH a grid is overridden in the
-/// engine by `local_for_rejection` (the real per-pixel local normalization,
-/// `integration::engine::StackParams::local`), but a frame WITHOUT one —
-/// every LN fallback trigger the group-level and per-frame LN error paths
-/// can hit — integrates with whatever this function returns. Every one of
-/// those fallback warnings says "continuing with global normalization", so
-/// `Local` resolves to the SAME pair as `ScaleZeroOffset` here (additive
-/// with scaling against the reference) — never `IDENTITY`, which would
-/// silently drop rejection normalization instead of falling back to the
-/// global one the warnings claim. This is the one enum variant whose
-/// fallback is baked into the match arm rather than a separate config
-/// field: local *output* normalization is a sibling boolean beside
-/// `normalization.output`, so its own fallback reads `params.output[i]`
-/// correctly, but local *rejection* is a variant of this very enum, so
-/// selecting `Local` has no other value to fall back to.
+/// The pair applied to the working copy before rejection. For `Local` this pair is the FALLBACK only: a frame WITH a
+/// grid is overridden in the engine by `local_for_rejection` (the real per-pixel local normalization,
+/// `integration::engine::StackParams::local`), but a frame WITHOUT one — every LN fallback trigger the group-level
+/// and per-frame LN error paths can hit — integrates with whatever this function returns. Every one of those fallback
+/// warnings says "continuing with global normalization", so `Local` resolves to the SAME pair as `ScaleZeroOffset`
+/// here (additive with scaling against the reference) — never `IDENTITY`, which would silently drop rejection
+/// normalization instead of falling back to the global one the warnings claim. This is the one enum variant whose
+/// fallback is baked into the match arm rather than a separate config field: local *output* normalization is a
+/// sibling boolean beside `normalization.output`, so its own fallback reads `params.output[i]` correctly, but local
+/// *rejection* is a variant of this very enum, so selecting `Local` has no other value to fall back to.
 pub fn rejection_pair(
     reference: LocationScale,
     frame: LocationScale,

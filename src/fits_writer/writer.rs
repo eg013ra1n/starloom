@@ -115,14 +115,11 @@ pub fn write_fits_f32(
     )
 }
 
-/// [`write_fits_f32`] with the durability as a parameter (perf tier 1 Task
-/// 6). `Durability::Durable` `sync_all`s the temp file before the rename —
-/// unchanged behavior for every master/export/send writer. `Durability::
-/// Volatile` skips the fsync: the temp-file + rename write is still atomic
-/// (a reader never observes a partial file at `path`), but a crash between
-/// the flush and the rename can lose the write entirely — acceptable only
-/// for the stacking run's own calibrated intermediates, which a cache-row
-/// hash + stat make a cache miss rather than a wrong answer when lost.
+/// [`write_fits_f32`] with the durability as a parameter. `Durability::Durable` `sync_all`s the temp file before the
+/// rename — unchanged behavior for every master/export/send writer. `Durability:: Volatile` skips the fsync: the
+/// temp-file + rename write is still atomic (a reader never observes a partial file at `path`), but a crash between
+/// the flush and the rename can lose the write entirely — acceptable only for the stacking run's own calibrated
+/// intermediates, which a cache-row hash + stat make a cache miss rather than a wrong answer when lost.
 pub fn write_fits_f32_with(
     path: &Path,
     width: usize,
@@ -260,15 +257,12 @@ fn write_data_chunk<W: Write>(
     Ok(())
 }
 
-/// [`write_fits_f32_streaming_to`] wrapped in the SAME tmp-file + atomic-
-/// rename shell [`write_fits_f32_with`] uses (fix round 2, ruling R-TA-6,
-/// required item) — validates first, writes to a sibling temp file one
-/// plane at a time, flushes, optionally `sync_all`s per `durability`, then
-/// renames into place; a failed write never touches an existing good file
-/// at `path`. `plane`'s error type is [`FitsWriteError`] so this module
-/// stays free of a caller's own error type — `stacking::register::writer`
-/// maps its `anyhow::Error` (a `PlaneReader` read failure) into
-/// `FitsWriteError::Io` at the boundary.
+/// [`write_fits_f32_streaming_to`] wrapped in the SAME tmp-file + atomic- rename shell [`write_fits_f32_with`] uses
+/// (required item) — validates first, writes to a sibling temp file one plane at a time, flushes, optionally
+/// `sync_all`s per `durability`, then renames into place; a failed write never touches an existing good file at
+/// `path`. `plane`'s error type is [`FitsWriteError`] so this module stays free of a caller's own error type —
+/// `stacking::register::writer` maps its `anyhow::Error` (a `PlaneReader` read failure) into `FitsWriteError::Io` at
+/// the boundary.
 pub fn write_fits_f32_streaming_with(
     path: &Path,
     width: usize,
@@ -323,23 +317,16 @@ pub fn write_fits_f32_to<W: Write>(
     write_data_chunk(&mut w, data, data.len() * 4, true)
 }
 
-/// Streaming per-plane counterpart of [`write_fits_f32_to`] (fix round 2,
-/// ruling R-TA-6, required item — the plane-at-a-time registered-frame
-/// write): the header is IDENTICAL (`write_header`, shared), but instead
-/// of one `data: &[f32]` slice already holding every plane, `plane` is
-/// called once per channel (`0..channels`, the SAME FITS plane-major order
-/// — R, then G, then B for a 3-channel image — `write_fits_f32_to` writes
-/// a pre-assembled buffer in) and must return exactly `width * height`
-/// values for THAT plane. Nothing here holds more than one plane's bytes
-/// resident at once, so a caller that also PRODUCES its plane data lazily
-/// (warp one plane, write it, drop it, warp the next) never has to
-/// assemble the whole image in memory first — the reason this exists.
-/// Because it calls the exact same `write_header`/`write_data_chunk` a
-/// pre-assembled write does, over the exact same per-plane byte ranges,
-/// the resulting file is byte-identical to what [`write_fits_f32_to`]
-/// would write given the same planes concatenated into one slice —
-/// pinned by `stacking::register::writer`'s own tests via `cmp`, not
-/// re-proven here.
+/// Streaming per-plane counterpart of [`write_fits_f32_to`] (required item — the plane-at-a-time registered-frame
+/// write): the header is IDENTICAL (`write_header`, shared), but instead of one `data: &[f32]` slice already holding
+/// every plane, `plane` is called once per channel (`0..channels`, the SAME FITS plane-major order — R, then G, then
+/// B for a 3-channel image — `write_fits_f32_to` writes a pre-assembled buffer in) and must return exactly `width *
+/// height` values for THAT plane. Nothing here holds more than one plane's bytes resident at once, so a caller that
+/// also PRODUCES its plane data lazily (warp one plane, write it, drop it, warp the next) never has to assemble the
+/// whole image in memory first — the reason this exists. Because it calls the exact same
+/// `write_header`/`write_data_chunk` a pre-assembled write does, over the exact same per-plane byte ranges, the
+/// resulting file is byte-identical to what [`write_fits_f32_to`] would write given the same planes concatenated into
+/// one slice — pinned by `stacking::register::writer`'s own tests via `cmp`, not re-proven here.
 pub fn write_fits_f32_streaming_to<W: Write>(
     mut w: W,
     width: usize,

@@ -2,8 +2,8 @@
 
 use super::combine::{IntegrationRecipe, Rejection};
 
-/// spec §2/§9: bias-like N>=15 Average+Winsorized else Median; flat N>=15
-/// Average+Winsorized else Average+Percentile. Explicit override always wins.
+/// Bias-like N>=15 Average+Winsorized else Median; flat N>=15 Average+Winsorized else Average+Percentile. Explicit
+/// override always wins.
 ///
 /// `imagetyp` is the calibration frame type (`"Flat"` takes the flat rule; any other value takes the bias-like one) and
 /// `n` the number of frames.

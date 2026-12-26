@@ -1,7 +1,7 @@
 //! The `starloom` command: the working-folder pipeline behind a command line.
 //!
-//! This module is the one place in starloom that writes to stdout and stderr (P2-R13), through [`out`]. stdout carries
-//! command products only (`facts`, `config show`); progress, warnings, notes and the summary line go to stderr.
+//! This module is the one place in starloom that writes to stdout and stderr, through [`out`]. stdout carries command
+//! products only (`facts`, `config show`); progress, warnings, notes and the summary line go to stderr.
 //!
 //! # What a command does
 //!
@@ -11,9 +11,9 @@
 //!    made (a command refused before that leaves no folder);
 //! 2. builds the effective config: preset, `--config` file, the short flags' `--set`s, then the user's `--set`s;
 //! 3. builds the one rayon pool (`--threads`, the only pool starloom builds outside tests) and clears `<work>/.tmp/`;
-//! 4. runs the stage on the frames it was given or, with none, on the previous stage's (P2-R20);
-//! 5. prints the summary line on stderr and appends a `history` row to the manifest, also when the stage failed or was
-//!    refused (P2-R19).
+//! 4. runs the stage on the frames it was given or, with none, on the previous stage's;
+//! 5. prints the summary line on stderr and appends a `history` row to the manifest, also when the stage failed or
+//!    was refused.
 //!
 //! # Exit codes
 //!
@@ -32,14 +32,13 @@
 //!
 //! A refusal and a failure both keep their log file (which holds the `error:` line and why) and append a history row.
 //!
-//! There is no Ctrl-C handler this cycle: a killed command leaves only `<work>/.tmp/` and part files, which the next
+//! There is no Ctrl-C handler: a killed command leaves only `<work>/.tmp/` and part files, which the next
 //! writing command clears, and no log close or history row.
 //!
-//! The stages are not linked (P2-R24): a command reads the products it is given (`--measure`, `--transforms`, `--ln`)
-//! or else the ones in the working folder, and never judges them stale. A product named on the command line is read
-//! with its own folder: Measure's `.athf` star fits from the `fits/` folder beside `--measure`'s report, the `.athln`
-//! grids from `--ln`'s folder, so a stage run in a fresh working folder on products made in another gets the same
-//! result.
+//! The stages are not linked: a command reads the products it is given (`--measure`, `--transforms`, `--ln`) or else
+//! the ones in the working folder, and never judges them stale. A product named on the command line is read with its
+//! own folder: Measure's `.athf` star fits from the `fits/` folder beside `--measure`'s report, the `.athln` grids
+//! from `--ln`'s folder, so a stage run in a fresh working folder on products made in another gets the same result.
 
 pub mod args;
 pub mod log;

@@ -1,12 +1,8 @@
-//! The PSF-signal family of frame-quality estimators (math reference §1;
-//! spec §4.1): the PSF Signal Weight / PSF SNR formulas. The elliptical
-//! Moffat fits, the star flux (from Plan A Task 10 the model's FWTM flux times the plane's aperture correction), the
-//! robust totals, the large-scale background residual and MRS
-//! noise moved to [`crate::star_measure`] (one star-measurement path, Plan A
-//! Task 2) and are re-exported here, so every `psf_signal::…` caller is
-//! unchanged. The released fit wrappers and the group β went with the released path (one yardstick, Task 11a): no
-//! group of stars shares a β any more.
-//! Coordinates are 0-based pixel centres.
+//! The PSF-signal family of frame-quality estimators (math reference §1): the PSF Signal Weight / PSF SNR formulas.
+//! The elliptical Moffat fits, the star flux (the model's FWTM flux times the plane's aperture correction), the
+//! robust totals, the large-scale background residual and MRS noise moved to [`crate::star_measure`] (one
+//! star-measurement path) and are re-exported here, so every `psf_signal::…` caller is unchanged. Coordinates are
+//! 0-based pixel centres.
 
 pub use crate::star_measure::domain::{
     BACKGROUND_MODEL_CELL_PX, MRS_LAYER1_GAIN, MRS_LAYERS, N_STAR_FROM_MAD,
