@@ -54,6 +54,13 @@ impl FiniteMask {
         Self::from_fn(width, height, |_| true)
     }
 
+    /// The mask as one flag per pixel (`true` = data), row-major, the form a measurement takes; `None` when every pixel
+    /// is data.
+    pub fn as_bools(&self) -> Option<Vec<bool>> {
+        let bits: Vec<bool> = (0..self.width * self.height).map(|k| (self.bits[k / 64] >> (k % 64)) & 1 == 1).collect();
+        bits.contains(&false).then_some(bits)
+    }
+
     /// Bit `k` (row-major) set where `f(k)`.
     fn from_fn(width: usize, height: usize, f: impl Fn(usize) -> bool) -> FiniteMask {
         let n = width * height;

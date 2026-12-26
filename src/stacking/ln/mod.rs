@@ -91,8 +91,9 @@ pub use scale::{
 /// common aperture's FWHM is the median over those (Athenaeum #50); 9 = the matched
 /// pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`] (Athenaeum #77); 10 = the stars the sensor clipped, by the
 /// SATURATED flags of the frame's list and of the lists of the reference's frames, give no pair, in place of the cut at a
-/// fraction of the plane's maximum and of 4's map (Athenaeum #80); bump it again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 10;
+/// fraction of the plane's maximum and of 4's map (Athenaeum #80); 11 = the reference and the warped target are measured
+/// and fitted on their covered pixels only, the canvas' fill is no sky and no noise (Athenaeum #129); bump it again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 11;
 
 /// How far from a reference star (px) a frame's star, mapped by its registration, may lie and still be that star: the
 /// pairing's radius, and the one a clipped star of a reference frame claims its reference star with.
@@ -549,7 +550,7 @@ impl<'a> LnReferenceForDetection<'a> {
     /// `measure` is the stack's own Measure options — the SAME ones [`normalize_frame`] is given and the frames' lists
     /// were read with: the reference's seeds come from the one measure path on each integrated plane.
     /// `pool` (perf tier 1 Task 2 fix round 1, item 3) is threaded straight
-    /// to [`scale::PreparedReferenceChannel::build`] — this runs once per
+    /// to [`scale::PreparedReferenceChannel::build_on_canvas`] — this runs once per
     /// group, not once per frame.
     ///
     /// `clipped` are the stars the sensor clipped in the frames `reference` is integrated from, in reference pixels
@@ -590,12 +591,15 @@ impl<'a> LnReferenceForDetection<'a> {
             .enumerate()
             .map(|(p, plane)| {
                 let _plane_span = tracing::debug_span!("ln_reference_plane", plane = p).entered();
-                let mut channel = scale::PreparedReferenceChannel::build(
+                // the median standing in for an uncovered pixel is no data
+                let mut channel = scale::PreparedReferenceChannel::build_on_canvas(
                     plane,
                     reference.width,
                     reference.height,
                     measure,
                     pool,
+                    present[p].as_bools().as_deref(),
+                    None,
                 );
                 channel.mark_clipped(clipped, LN_MATCH_RADIUS_PX);
                 channel
@@ -612,7 +616,7 @@ impl<'a> LnReferenceForDetection<'a> {
 
     /// The `Masked` preparation (plan 6b-3 D6): non-finite reference pixels
     /// — the grid no member covers — become 0.0 for detection, never the
-    /// median, and the reference's own stars within [`LN_MASK_MARGIN_PX`]
+    /// median (the measurement and the fits read the covered pixels only), and the reference's own stars within [`LN_MASK_MARGIN_PX`]
     /// of its coverage edge are dropped before they are fitted. `clipped` is [`Self::build`]'s.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
@@ -628,7 +632,8 @@ impl<'a> LnReferenceForDetection<'a> {
         for (p, plane) in reference.planes.iter().enumerate() {
             let _plane_span = tracing::debug_span!("ln_reference_plane", plane = p).entered();
             let finite: Vec<bool> = plane.iter().map(|v| v.is_finite()).collect();
-            let sanitized: Cow<'a, [f32]> = if finite.iter().all(|&f| f) {
+            let whole = finite.iter().all(|&f| f);
+            let sanitized: Cow<'a, [f32]> = if whole {
                 Cow::Borrowed(plane.as_slice())
             } else {
                 Cow::Owned(
@@ -644,13 +649,14 @@ impl<'a> LnReferenceForDetection<'a> {
                 reference.height,
                 LN_MASK_MARGIN_PX,
             );
-            let mut channel = scale::PreparedReferenceChannel::build_masked(
+            let mut channel = scale::PreparedReferenceChannel::build_on_canvas(
                 &sanitized,
                 reference.width,
                 reference.height,
                 measure,
                 pool,
-                &allowed,
+                (!whole).then_some(finite.as_slice()),
+                Some(&allowed),
             );
             channel.mark_clipped(clipped, LN_MATCH_RADIUS_PX);
             prepared.push(channel);
@@ -2758,12 +2764,12 @@ mod tests {
         assert!((scale::MIN_MATCHES..=40).contains(&selected), "{selected} selected");
     }
 
-    /// The model version is 10, and the normalization hash folds it.
+    /// The model version is 11, and the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_10() {
-        assert_eq!(LN_MODEL_VERSION, 10);
+    fn ln_model_version_is_11() {
+        assert_eq!(LN_MODEL_VERSION, 11);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(10));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(11));
     }
 
     /// Athenaeum issue #80 through `normalize_frame`, in legacy AND masked mode: with every reference star marked clipped no

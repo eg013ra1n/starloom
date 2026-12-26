@@ -698,13 +698,32 @@ pub fn measure_planes_diagnosed<'a, E>(
     plane: impl FnMut(usize) -> Result<Cow<'a, [f32]>, E>,
 ) -> Result<Vec<MeasuredPlane>, E> {
     let domain = sm::Domain::Calibrated { gain_e_per_unit, ceiling: None };
-    measure_planes_in_domain(n_planes, w, h, opts, pool, pixel_noise, domain, mosaic, plane)
+    measure_planes_in_domain(n_planes, w, h, opts, pool, pixel_noise, domain, mosaic, &|_| None, plane)
+}
+
+/// [`measure_planes_diagnosed`] of planes on a canvas their frames do not fill (a master, an LN reference; `Mixed` noise,
+/// no stated gain): `covered(p)` names the pixels of plane `p` that hold data, one flag per pixel; `None` = all. A pixel outside it holds the canvas' fill, not data: the noise, the sky, the background, the
+/// star list and every fit read the covered pixels only (Athenaeum issue #129).
+///
+/// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_planes_covered<'a, 'm, E>(
+    n_planes: usize,
+    w: usize,
+    h: usize,
+    opts: &MeasureOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    covered: impl Fn(usize) -> Option<&'m [bool]>,
+    plane: impl FnMut(usize) -> Result<Cow<'a, [f32]>, E>,
+) -> Result<Vec<MeasuredPlane>, E> {
+    let domain = sm::Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
+    measure_planes_in_domain(n_planes, w, h, opts, pool, sm::PixelNoise::Mixed, domain, None, &covered, plane)
 }
 
 /// [`measure_planes_diagnosed`] with the planes' [`sm::Domain`] stated whole: a file the host did not calibrate is the
 /// camera's counts ([`sm::Domain::RawAdu`], from [`file_domain`]), not a calibrated unit-range plane.
 #[allow(clippy::too_many_arguments)]
-fn measure_planes_in_domain<'a, E>(
+fn measure_planes_in_domain<'a, 'm, E>(
     n_planes: usize,
     w: usize,
     h: usize,
@@ -713,11 +732,15 @@ fn measure_planes_in_domain<'a, E>(
     pixel_noise: sm::PixelNoise,
     domain: sm::Domain,
     mosaic: Option<(&[f32], BayerPattern)>,
+    covered: &dyn Fn(usize) -> Option<&'m [bool]>,
     mut plane: impl FnMut(usize) -> Result<Cow<'a, [f32]>, E>,
 ) -> Result<Vec<MeasuredPlane>, E> {
-    let sopts = star_options(opts, n_planes, pixel_noise, domain);
     let t_list = Instant::now();
     let list_p = list_plane(n_planes);
+    let sopts = sm::MeasureOptions {
+        mask: covered(list_p).map(<[bool]>::to_vec),
+        ..star_options(opts, n_planes, pixel_noise, domain)
+    };
     let m = match mosaic {
         Some((mosaic, pattern)) => sm::green::measure_green_sites(mosaic, w, h, pattern, &sopts, pool),
         None => {
@@ -749,8 +772,8 @@ fn measure_planes_in_domain<'a, E>(
             let data = plane(p)?;
             let _span = tracing::debug_span!("measure_plane", plane = p).entered();
             let working = sm::to_working_units(&data, &sopts.domain);
-            let (noise, _phases) = sm::noise_model(&working, w, h, pool);
-            let sky = sm::sky_level(&data, w, h, &sopts.domain, opts.scale_estimator);
+            let (noise, _phases) = sm::noise_model(&working, w, h, covered(p), pool);
+            let sky = sm::sky_level(&data, w, h, covered(p), &sopts.domain, opts.scale_estimator);
             (noise, sky)
         };
         let channel = channel_of(&m, &ht, &noise, &sky, mosaic.is_some());
@@ -1091,6 +1114,7 @@ pub fn measure_frame_full(
         frame_pixel_noise(n),
         domain,
         mosaic_ref,
+        &|_| None,
         |plane| match raw.as_ref().and_then(|r| raw_plane(r, plane)) {
             Some(data) => {
                 if cancel.load(Ordering::Relaxed) {

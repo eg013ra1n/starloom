@@ -259,12 +259,13 @@ mod tests {
     /// fold; the calibration one stands. Issue #82, `MEASURE_STAGE_VERSION` 10 and `.athf` 5: the same three move.
     /// Issue #86, `MEASURE_STAGE_VERSION` 11 and `ALIGN_VERSION` 4, and `maxEccentricity` out of `registration.detection` and
     /// of the block's key: the same three move, the calibration one stands.
+    /// Issue #129, `LN_MODEL_VERSION` 11: the normalization pins move alone.
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "f4aaa9659b9f1dc9", "fbb01601229f743c", "3b8f2d189ed61d9b", "76334d67749f3d67"),
-            ("FastPreview", "f4aaa9659b9f1dc9", "fbb01601229f743c", "ac82c3f37f4d6118", "fb6e152050e498fa"),
-            ("MaximumQuality", "f4aaa9659b9f1dc9", "fbb01601229f743c", "aef8466ea1f750af", "400981b5fe155cfe"),
+            ("Default", "f4aaa9659b9f1dc9", "fbb01601229f743c", "3b8f2d189ed61d9b", "85ff190c6988a52f"),
+            ("FastPreview", "f4aaa9659b9f1dc9", "fbb01601229f743c", "ac82c3f37f4d6118", "425e3a89c1109690"),
+            ("MaximumQuality", "f4aaa9659b9f1dc9", "fbb01601229f743c", "aef8466ea1f750af", "e9896c9af4368762"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);

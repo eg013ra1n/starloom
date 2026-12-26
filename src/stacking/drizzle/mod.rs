@@ -43,7 +43,7 @@ use crate::stacking::drizzle::phase_table::PhaseTable;
 use crate::stacking::integrate::MIN_STATS_RECT_PX;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::LnFrameGrids;
-use crate::stacking::measure::{measure_planes_diagnosed, MeasureOptions};
+use crate::stacking::measure::{measure_planes_covered, MeasureOptions};
 use crate::stacking::rej::RejBitmap;
 
 pub use crate::stacking::config::DrizzleKernel;
@@ -155,23 +155,24 @@ pub struct DrizzleInput<'a> {
     /// deposit, so `deposit_band` is untouched; a drop whose weight is below
     /// `W`'s f32 resolution at that pixel is not counted.
     pub write_coverage: bool,
-    /// Whether the master's statistics are measured on the covered rectangle only (a grid drizzle) instead of
-    /// the whole plane.
+    /// Whether the statistics are measured on the master's own covered area (a grid drizzle) instead of every pixel
+    /// a drop reached.
     ///
     /// Plan 6b-3 ruling (b), fix round 1: a grid drizzle. When set, every
     /// plane's [`DrizzleStats`] fwhm/eccentricity/noise are measured on
-    /// [`Self::stats_rect`] scaled by the drizzle factor (the master's own,
-    /// already-validated covered rectangle: the same sky as the master's
+    /// [`Self::stats_area`] scaled by the drizzle factor (the master's own,
+    /// already-validated covered area: the same sky as the master's
     /// statistics, `CropRect::scaled`'s lattice model). Set with no
-    /// `stats_rect` it is the DEFENSIVE arm — unreachable on a grid once the
+    /// `stats_area` it is the DEFENSIVE arm — unreachable on a grid once the
     /// master passed its own floor — and fails with
     /// [`DrizzleError::BadInput`] (the caller keeps the master). Off:
-    /// whole-plane statistics, as ever (a frame set).
+    /// the whole plane (a frame set). Either way a pixel no drop reached holds
+    /// 0 for want of data and is never read (Athenaeum issue #129).
     pub stats_on_covered: bool,
-    /// The master's covered rectangle in MASTER pixels
-    /// ([`crate::stacking::integrate::GroupOutput::measure_rect`]); read only
+    /// The master's covered area in MASTER pixels
+    /// ([`crate::stacking::integrate::GroupOutput::measure_area`]); read only
     /// when [`Self::stats_on_covered`] is set.
-    pub stats_rect: Option<crate::stacking::crop::CropRect>,
+    pub stats_area: Option<&'a crate::stacking::crop::CoveredArea>,
     /// How the drizzled master's FWHM, eccentricity and noise are measured.
     pub measure: &'a MeasureOptions,
     /// Injected total system RAM, in bytes, for the memory refusal (ruling R-M3-7,
@@ -357,7 +358,11 @@ impl From<IntegrationError> for DrizzleError {
 /// makes while measuring a plane on the covered rectangle (at most one
 /// `out_w * out_h * 4` plane, alive only inside `measure_plane`, which
 /// already holds two such copies), and the coverage-on band snapshots (one
-/// `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread).
+/// `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread). Nor are the masks
+/// of the reached pixels (one byte per output pixel and plane) and the masked
+/// copy the noise is read from: the copy lives while the planes are measured,
+/// when the `I`/`W` pair counted above is gone, and an earlier plane's mask is
+/// an eighth of one plane's pair.
 pub fn estimate_memory_bytes(
     width: usize,
     height: usize,
@@ -985,6 +990,8 @@ fn drizzle_group_impl(
     let mut eccentricity = Vec::with_capacity(input.channels);
     let mut noise = Vec::with_capacity(input.channels);
     let mut coverage = Vec::with_capacity(input.channels);
+    // Per plane, the output pixels a drop reached; `None` = all of them.
+    let mut reached: Vec<Option<Vec<bool>>> = Vec::with_capacity(input.channels);
 
     // Minor 12 (fix round 1): accumulate `Duration`s, not per-frame
     // `as_millis() as u64` truncations — summing already-truncated
@@ -1280,6 +1287,7 @@ fn drizzle_group_impl(
         }
         let covered = w_buf.iter().filter(|&&v| v > 0.0).count();
         coverage.push(covered as f64 / plane_out_pixels as f64);
+        reached.push((covered < plane_out_pixels).then(|| w_buf.iter().map(|&v| v > 0.0).collect()));
 
         // Minor 14 (fix round 1): `duration_ms` covers this plane's whole
         // pass — every frame's deposit (the master measurement runs after
@@ -1306,12 +1314,12 @@ fn drizzle_group_impl(
     // (b), fix round 1: the master's own covered rectangle (already past
     // `MIN_STATS_RECT_PX`) scaled to the drizzle grid, for every plane.
     let crop = if input.stats_on_covered {
-        let Some(master_rect) = input.stats_rect else {
+        let Some(master_area) = input.stats_area else {
             return Err(DrizzleError::BadInput(
                 "a grid drizzle was given no covered rectangle for its statistics".to_string(),
             ));
         };
-        let r = master_rect.scaled(input.scale);
+        let r = master_area.rect.scaled(input.scale);
         if r.width < MIN_STATS_RECT_PX
             || r.height < MIN_STATS_RECT_PX
             || r.x0 + r.width > out_w
@@ -1328,24 +1336,40 @@ fn drizzle_group_impl(
             crop_y0 = r.y0,
             crop_width = r.width,
             crop_height = r.height,
-            "drizzle statistics on the master's covered rectangle"
+            "drizzle statistics on the master's covered area"
         );
         (!r.is_full(out_w, out_h)).then_some(r)
     } else {
         None
     };
     let (measure_w, measure_h) = crop.map_or((out_w, out_h), |r| (r.width, r.height));
+    // The pixels measured, per plane: a drop reached them and, on a grid, they lie in the master's covered area.
+    let master_area = input.stats_area.filter(|_| input.stats_on_covered);
+    let s = input.scale as usize;
+    let present: Vec<Option<Vec<bool>>> = reached
+        .into_iter()
+        .map(|reached| {
+            if reached.is_none() && master_area.is_none_or(|a| a.present.is_none()) {
+                return None;
+            }
+            crate::stacking::crop::present_mask(
+                crop.unwrap_or(crate::stacking::crop::CropRect::full(out_w, out_h)),
+                |i| {
+                    reached.as_ref().is_none_or(|m| m[i])
+                        && master_area.is_none_or(|a| a.holds(i % out_w / s, i / out_w / s))
+                },
+                out_w,
+            )
+        })
+        .collect();
     let measured = pool.install(|| {
-        measure_planes_diagnosed(
+        measure_planes_covered(
             input.channels,
             measure_w,
             measure_h,
             input.measure,
             None,
-            // A master is integrated / drizzled: its pixels are mixed (ruling C-10).
-            crate::star_measure::PixelNoise::Mixed,
-            None,
-            None,
+            |c| present[c].as_deref(),
             |c| {
                 // The run's cancel, as integrate's master measurement checks it: before each plane's read.
                 if cancel.load(Ordering::Relaxed) {
@@ -1791,6 +1815,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::stacking::measure::measure_planes_diagnosed;
     use crate::fits_writer::write_fits_f32;
     use crate::geometry::{Linear, LinearKind};
     use crate::integration::source::RejectionBitSink;
@@ -1952,7 +1977,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -2974,14 +2999,14 @@ mod tests {
     /// Plan 6b-3 ruling (b), fix round 1: on a grid the drizzle's statistics
     /// are measured, every plane, on the MASTER's covered rectangle scaled
     /// by the drizzle factor — bit-equal to `measure_plane` on the crop of
-    /// the drizzled plane, and different from the whole plane's (the
-    /// uncovered zeros and the noise gradient enter it). A frame set
-    /// (`stats_on_covered` off) is the whole-plane measurement as ever; a
+    /// the drizzled plane, and different from the whole plane's (the noise
+    /// gradient enters it). A frame set (`stats_on_covered` off) is measured on
+    /// every pixel a drop reached, never on the zeros of the others; a
     /// grid with no rectangle, a too-small one or one off the grid fails
     /// with `BadInput` (the caller keeps the master).
     #[test]
     fn grid_drizzle_statistics_use_the_masters_covered_rectangle() {
-        use crate::stacking::crop::{crop_plane, largest_covered_rect, CropRect};
+        use crate::stacking::crop::{crop_plane, largest_covered_rect, CoveredArea, CropRect};
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<PathBuf> = (0..3)
             .map(|i| {
@@ -3022,14 +3047,28 @@ mod tests {
             .channel
         };
 
-        // The frame-set path first: whole-plane statistics, unchanged. Its
+        // The frame-set path first: the reached pixels of the whole plane. Its
         // coverage plane also yields the master rectangle for the grid run.
         let mut input = base_input(&frames, &measure);
         (input.width, input.height) = (GRID_W, GRID_H);
         input.write_coverage = true;
         let whole =
             drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
-        let whole_ref = master_measure(&whole.data[..out_w * out_h], out_w, out_h);
+        let reached: Vec<bool> = whole.coverage.as_ref().unwrap()[..out_w * out_h].iter().map(|&c| c > 0.0).collect();
+        assert!(reached.contains(&false), "the premise: the moved frames leave a strip bare");
+        let whole_ref = measure_planes_covered(
+            1,
+            out_w,
+            out_h,
+            &measure,
+            None,
+            |_| Some(reached.as_slice()),
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(&whole.data[..out_w * out_h])),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement
+        .channel;
         assert!(whole_ref.fwhm_px.is_some(), "the whole plane figures are measured: {whole_ref:?}");
         assert_eq!(whole.stats.noise[0].to_bits(), whole_ref.noise.to_bits());
         assert_eq!(
@@ -3052,7 +3091,8 @@ mod tests {
         assert!(!master_rect.is_full(GRID_W, GRID_H) && master_rect.width >= MIN_STATS_RECT_PX);
 
         input.stats_on_covered = true;
-        input.stats_rect = Some(master_rect);
+        let master_area = CoveredArea { rect: master_rect, present: None };
+        input.stats_area = Some(&master_area);
         let grid = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         assert!(grid
             .data
@@ -3085,7 +3125,8 @@ mod tests {
             let mut i = base_input(&frames, &measure);
             (i.width, i.height) = (GRID_W, GRID_H);
             i.stats_on_covered = true;
-            i.stats_rect = rect;
+            let area = rect.map(|rect| CoveredArea { rect, present: None });
+            i.stats_area = area.as_ref();
             match drizzle_group(&i, &pool(), &AtomicBool::new(false), &no_progress()) {
                 Err(DrizzleError::BadInput(_)) => {}
                 other => panic!(
@@ -3192,7 +3233,7 @@ mod tests {
             write_weight_map: false,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: Some(1024),
             force_exact_overlap_for_measurement: false,
@@ -3240,7 +3281,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3692,7 +3733,7 @@ mod tests {
                 write_weight_map: true,
                 write_coverage: false,
                 stats_on_covered: false,
-                stats_rect: None,
+                stats_area: None,
                 measure: &measure,
                 ram_total_bytes: None,
                 force_exact_overlap_for_measurement: false,
@@ -3812,7 +3853,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3913,7 +3954,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3921,8 +3962,9 @@ mod tests {
     }
 
     /// Task 8 close, M-5: a 3-plane drizzle's statistics go through the multi-plane entry (the cross-plane rule
-    /// between the planes): the reported noise, FWHM and eccentricity are bit-equal to `measure_planes_diagnosed` on
-    /// the drizzled planes. (The mosaic is uniform per colour, so the numbers are the entry's no-star arm; the
+    /// between the planes): the reported noise, FWHM and eccentricity are bit-equal to `measure_planes_covered` on
+    /// the drizzled planes, each on the pixels its drops reached (at scale 1 one mosaic leaves the other colours' sites
+    /// bare, and those zeros are no noise: a uniform plane has none). (The mosaic is uniform per colour, so the numbers are the entry's no-star arm; the
     /// cross-plane rule itself is pinned in `star_measure` and `stacking::measure`.)
     #[test]
     fn three_plane_drizzle_statistics_come_from_the_multi_plane_entry() {
@@ -3946,21 +3988,22 @@ mod tests {
         let input = cfa_input(&frames, &measure, 1);
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         let n = W * H;
-        let want = measure_planes_diagnosed(
+        let reached: Vec<bool> = out.weight.as_ref().expect("the weight map").iter().map(|&w| w > 0.0).collect();
+        assert!((0..3).all(|c| reached[c * n..(c + 1) * n].contains(&false)), "the premise: every plane has bare sites");
+        let want = measure_planes_covered(
             3,
             W,
             H,
             &measure,
             None,
-            crate::star_measure::PixelNoise::Mixed,
-            None,
-            None,
+            |c| Some(&reached[c * n..(c + 1) * n]),
             |c| Ok::<_, DrizzleError>(Cow::Borrowed(&out.data[c * n..(c + 1) * n])),
         )
         .unwrap();
         assert_eq!(want.len(), 3);
         for (c, m) in want.iter().enumerate() {
             let cm = &m.measurement.channel;
+            assert_eq!(cm.noise, 0.0, "plane {c}: a uniform plane, whatever its bare sites hold");
             assert_eq!(
                 out.stats.noise[c].to_bits(),
                 cm.noise.to_bits(),

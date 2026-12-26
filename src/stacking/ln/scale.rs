@@ -39,8 +39,8 @@ use crate::geometry::{
 use crate::stacking::groups::median_f64;
 use crate::stacking::integrate::{LnAperture, LnFluxEstimator, LnStarSelection};
 use crate::stacking::psf_signal::{FitOutcome, Seed, StarFit};
-use crate::star_measure::{correct_at_ring, fit_stars_at, fit_stars_in_rounds, Domain, FitStarsOptions, PixelNoise};
-use crate::stacking::measure::{measure_plane_detailed, measure_planes_diagnosed, MeasureOptions, ADU_SCALE};
+use crate::star_measure::{correct_at_ring, fit_stars_at, fit_stars_in_rounds, Domain, FitStarsOptions};
+use crate::stacking::measure::{measure_plane_detailed, measure_planes_covered, MeasureOptions, ADU_SCALE};
 use crate::stacking::register::detect::SATURATION;
 
 /// Fewer surviving pairs than this and the frame cannot be trusted for
@@ -78,12 +78,16 @@ pub const LN_FIT_SCALE: f64 = working_per_native(&LN_FIT_DOMAIN);
 /// The fit options of an LN fit (F-5 round 4): the aperture correction reads
 /// LN's full scale and, in masked mode, the `allowed` region as its
 /// footprint (borrowed) — a star whose `12F` disc leaves it does not enter
-/// `c`; the fits themselves are what `FitParams::default()` gives.
-pub fn ln_fit_options(allowed: Option<&[bool]>) -> FitStarsOptions<'_> {
+/// `c`; the fits themselves are what `FitParams::default()` gives. `present`
+/// names the plane's data pixels (`None` = all): the rest hold the canvas'
+/// fill, which is no sky and has no noise, so nothing reads them (Athenaeum
+/// issue #129).
+pub fn ln_fit_options<'a>(present: Option<&[bool]>, allowed: Option<&'a [bool]>) -> FitStarsOptions<'a> {
     FitStarsOptions {
         // LN's planes are native [0, 1] calibrated planes.
         domain: LN_FIT_DOMAIN,
         full_scale: Some(LN_PLANE_FULL_SCALE),
+        mask: present.map(<[bool]>::to_vec),
         footprint: allowed,
         ..Default::default()
     }
@@ -129,6 +133,7 @@ struct PairCommonReference {
     width: usize,
     height: usize,
     seeds: Vec<Seed>,
+    present: Option<Vec<bool>>,
     allowed: Option<Vec<bool>>,
     fwhm: Option<f64>,
 }
@@ -148,6 +153,7 @@ fn ring_matched_reference<'p>(
     height: usize,
     tgt_seeds: &[Seed],
     tgt_outcome: &mut FitOutcome,
+    present: Option<&[bool]>,
     allowed: Option<&[bool]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Cow<'p, [StarFit]> {
@@ -176,7 +182,7 @@ fn ring_matched_reference<'p>(
             tgt_seeds,
             tgt_outcome,
             common,
-            &ln_fit_options(allowed),
+            &ln_fit_options(present, allowed),
             pool,
         );
     }
@@ -189,7 +195,7 @@ fn ring_matched_reference<'p>(
             &pc.seeds,
             &mut outcome,
             common,
-            &ln_fit_options(pc.allowed.as_deref()),
+            &ln_fit_options(pc.present.as_deref(), pc.allowed.as_deref()),
             pool,
         );
         Cow::Owned(outcome.fits)
@@ -411,27 +417,27 @@ fn allowed_at(allowed: &[bool], width: usize, x: f64, y: f64) -> bool {
         .unwrap_or(false)
 }
 
-/// The LN reference plane's seeds: the one measure path ([`measure_planes_diagnosed`], the stack's own
+/// The LN reference plane's seeds: the one measure path ([`measure_planes_covered`], the stack's own
 /// [`MeasureOptions`], Mixed noise as for every integrated master) read on the integrated plane, its accepted fits
 /// sorted by flux (brightest first), kept inside `allowed` when given. They are only the start positions of
 /// [`fit_stars_at`], which then refits them with LN's fit options (the one fit, no host gain, full scale 1.0).
+/// `present` names the plane's data pixels (`None` = all), the only ones the measurement reads.
 fn reference_seeds(
     plane: &[f32],
     width: usize,
     height: usize,
     measure: &MeasureOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
+    present: Option<&[bool]>,
     allowed: Option<&[bool]>,
 ) -> Vec<Seed> {
-    let measured: Result<Vec<_>, std::convert::Infallible> = measure_planes_diagnosed(
+    let measured: Result<Vec<_>, std::convert::Infallible> = measure_planes_covered(
         1,
         width,
         height,
         measure,
         pool,
-        PixelNoise::Mixed,
-        None,
-        None,
+        |_| present,
         |_| Ok(Cow::Borrowed(plane)),
     );
     let fits = match measured {
@@ -613,6 +619,7 @@ fn fit_until_the_quota(
     seeds: &[Seed],
     saturated: &[bool],
     radius: f64,
+    present: Option<&[bool]>,
     allowed: Option<&[bool]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
     inputs: &ScaleInputs<'_>,
@@ -649,7 +656,7 @@ fn fit_until_the_quota(
         }
         round
     };
-    let out = fit_stars_in_rounds(target_plane, width, height, seeds, &ln_fit_options(allowed), pool, &mut next);
+    let out = fit_stars_in_rounds(target_plane, width, height, seeds, &ln_fit_options(present, allowed), pool, &mut next);
     (out, frames_saturated)
 }
 
@@ -1150,7 +1157,7 @@ pub struct PreparedReferenceChannel {
     clipped: Vec<bool>,
     /// The ring geometry every scale call against this channel runs (Plan A
     /// Task 10b, ruling B3); `PerSide` from [`Self::build`] and
-    /// [`Self::build_masked`].
+    /// [`Self::build_on_canvas`].
     ring: RingGeometry,
     /// The reference's plane, seeds and footprint, kept only under
     /// [`RingGeometry::PairCommon`] ([`Self::build_pair_common`]).
@@ -1180,22 +1187,27 @@ impl PreparedReferenceChannel {
             measure,
             pool,
             None,
+            None,
             RingGeometry::PerSide,
         )
     }
 
-    /// The masked preparation (plan 6b-3 D6): the reference's own seeds are
-    /// kept only where `allowed` holds (the coverage eroded by the PSF fit
-    /// region), so no reference star is fitted across the coverage edge.
+    /// The preparation on a canvas the reference does not fill. `present`
+    /// names the plane's data pixels (`None` = all); the measurement and the
+    /// fits read no other (Athenaeum issue #129). With `allowed` (plan 6b-3
+    /// D6, a project's grid) the reference's own seeds are kept only where it
+    /// holds (the coverage eroded by the PSF fit region), so no reference
+    /// star is fitted across the coverage edge.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-    pub fn build_masked(
+    pub fn build_on_canvas(
         reference: &[f32],
         width: usize,
         height: usize,
         measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
-        allowed: &[bool],
+        present: Option<&[bool]>,
+        allowed: Option<&[bool]>,
     ) -> PreparedReferenceChannel {
         Self::build_with(
             reference,
@@ -1203,12 +1215,13 @@ impl PreparedReferenceChannel {
             height,
             measure,
             pool,
-            Some(allowed),
+            present,
+            allowed,
             RingGeometry::PerSide,
         )
     }
 
-    /// [`Self::build`] (`allowed` = `None`) or [`Self::build_masked`]
+    /// [`Self::build`] (`allowed` = `None`) or [`Self::build_on_canvas`]
     /// (`Some`) under the PAIR-COMMON ring geometry (Plan A Task 10b, ruling
     /// B3's evaluation arm, `ln_scale_probe --ln-ring pair-common`; the
     /// product keeps the per-side default until the joint cycle's decision):
@@ -1233,6 +1246,7 @@ impl PreparedReferenceChannel {
             height,
             measure,
             pool,
+            None,
             allowed,
             RingGeometry::PairCommon,
         )
@@ -1252,10 +1266,11 @@ impl PreparedReferenceChannel {
         height: usize,
         measure: &MeasureOptions,
         pool: Option<&Arc<rayon::ThreadPool>>,
+        present: Option<&[bool]>,
         allowed: Option<&[bool]>,
         ring: RingGeometry,
     ) -> PreparedReferenceChannel {
-        let ref_seeds = reference_seeds(reference, width, height, measure, pool, allowed);
+        let ref_seeds = reference_seeds(reference, width, height, measure, pool, present, allowed);
         // F-5 round 4: `fit_stars` with LN's full scale and `allowed` as the
         // aperture correction's footprint (`ln_fit_options`).
         let outcome = fit_stars_at(
@@ -1263,7 +1278,7 @@ impl PreparedReferenceChannel {
             width,
             height,
             &ref_seeds,
-            &ln_fit_options(allowed),
+            &ln_fit_options(present, allowed),
             pool,
         );
 
@@ -1276,6 +1291,7 @@ impl PreparedReferenceChannel {
             height,
             fwhm: outcome.ring_fwhm,
             seeds: ref_seeds,
+            present: present.map(<[bool]>::to_vec),
             allowed: allowed.map(<[bool]>::to_vec),
         });
 
@@ -1709,6 +1725,9 @@ fn relative_scale_from_seeds_core(
     let detect_ms = t.elapsed().as_millis() as u64;
 
     let t = Instant::now();
+    // the warped target's data pixels: the rest hold the canvas' fill
+    let present = inputs.target_present.as_bools();
+    let present = present.as_deref();
     // F-5 round 4: the one fit with LN's full scale and `allowed`
     // as the aperture correction's footprint (`ln_fit_options`).
     let (mut tgt_outcome, ref_frames_saturated) = fit_until_the_quota(
@@ -1719,6 +1738,7 @@ fn relative_scale_from_seeds_core(
         &seeds,
         &saturated,
         match_radius_px,
+        present,
         allowed,
         pool,
         inputs,
@@ -1731,6 +1751,7 @@ fn relative_scale_from_seeds_core(
         ref_height,
         &seeds,
         &mut tgt_outcome,
+        present,
         allowed,
         pool,
     );
@@ -2384,7 +2405,7 @@ mod tests {
         let dbg = |f: &[StarFit]| format!("{f:?}");
         let at = |ring: f64| FitStarsOptions {
             ring_fwhm: Some(ring),
-            ..ln_fit_options(None)
+            ..ln_fit_options(None, None)
         };
         for (reference, target) in [(&narrow, &broad), (&broad, &narrow)] {
             let per_side = PreparedReferenceChannel::build(
@@ -2405,19 +2426,19 @@ mod tests {
             assert_eq!(per_side.ring_geometry(), "per-side");
             assert_eq!(common.ring_geometry(), "pair-common");
             assert_eq!(dbg(&common.outcome.fits), dbg(&per_side.outcome.fits));
-            let tgt_seeds = reference_seeds(target, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None);
+            let tgt_seeds = reference_seeds(target, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None, None);
             let fitted = fit_stars_at(
                 target,
                 WIDTH,
                 HEIGHT,
                 &tgt_seeds,
-                &ln_fit_options(None),
+                &ln_fit_options(None, None),
                 None,
             );
 
             let mut t = fitted.clone();
             let r = ring_matched_reference(
-                &per_side, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None,
+                &per_side, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None, None,
             );
             assert!(matches!(r, Cow::Borrowed(_)), "per-side borrows");
             assert_eq!(dbg(&t.fits), dbg(&fitted.fits), "per-side: the target as fitted");
@@ -2428,9 +2449,9 @@ mod tests {
             assert!((f_r - f_t).abs() > 0.2, "the pair differs in seeing: {f_r} vs {f_t}");
             let mut t = fitted.clone();
             let r = ring_matched_reference(
-                &common, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None,
+                &common, target, WIDTH, HEIGHT, &tgt_seeds, &mut t, None, None, None,
             );
-            let ref_seeds = reference_seeds(reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None);
+            let ref_seeds = reference_seeds(reference, WIDTH, HEIGHT, &MeasureOptions::for_test(200), None, None, None);
             let ref_want = fit_stars_at(
                 reference,
                 WIDTH,
@@ -3204,7 +3225,7 @@ mod tests {
     /// constant is derived from the domain the options give every fit, and this pins that the two read one domain.
     #[test]
     fn the_ln_fit_scale_is_the_fit_options_domain_factor() {
-        assert_eq!(working_per_native(&ln_fit_options(None).domain), LN_FIT_SCALE);
+        assert_eq!(working_per_native(&ln_fit_options(None, None).domain), LN_FIT_SCALE);
         assert_eq!(LN_FIT_SCALE, ADU_SCALE as f64);
         let raw = Domain::RawAdu { clip: 1.0, full_scale: 65_535.0, gain_e_per_adu: None };
         assert_eq!(working_per_native(&raw), 1.0);
@@ -3343,9 +3364,9 @@ mod tests {
             ..measured_inputs(&reference, &target, &rn, &tn, LnStarSelection { max_stars, min_peak_snr, ..Default::default() })
         };
         let walk = |inp: &ScaleInputs<'_>, pool: Option<&Arc<rayon::ThreadPool>>| {
-            fit_until_the_quota(&prepared, &target, WIDTH, HEIGHT, &seeds, &vec![false; seeds.len()], 4.0, None, pool, inp).0
+            fit_until_the_quota(&prepared, &target, WIDTH, HEIGHT, &seeds, &vec![false; seeds.len()], 4.0, None, None, pool, inp).0
         };
-        let all = fit_stars_at(&target, WIDTH, HEIGHT, &seeds, &ln_fit_options(None), None);
+        let all = fit_stars_at(&target, WIDTH, HEIGHT, &seeds, &ln_fit_options(None, None), None);
         let kept = |out: &FitOutcome, inp: &ScaleInputs<'_>| {
             let at: Vec<Option<(f64, f64)>> = out.fits.iter().map(|f| Some((f.x, f.y))).collect();
             let (pairs, _) = choose_pairing_widened(&prepared.tree, &prepared.fit_of_point, &at, 4.0);
@@ -3735,18 +3756,19 @@ mod tests {
         println!("P-10 open-field growth factor {:?}", open.growth_factor);
     }
 
-    /// I-1: a target whose presence mask leaves fewer than MIN_MATCHES whole
+    /// I-1: a target whose stars are fitted but whose presence mask leaves fewer than MIN_MATCHES whole
     /// apertures reports the aperture shortfall (valid vs matched), not a
     /// matched-star count.
     #[test]
     fn too_few_whole_apertures_report_the_aperture_shortfall() {
         let (reference, target) = bright_pair(41);
         let (rn, tn) = (noise_of(&reference), noise_of(&target));
-        // Only a 100 x 100 corner of the target is present: a handful of
-        // whole circles, far under MIN_MATCHES.
-        let present: Vec<bool> = (0..WIDTH * HEIGHT)
-            .map(|k| k % WIDTH < 100 && k / WIDTH < 100)
-            .collect();
+        // One pixel is absent 1.6 FWHM right of every star but the first ten: inside its 2 FWHM aperture, no loss to its fit. (The
+        // fits read present pixels only, so a target present in one corner has no fits elsewhere to match.)
+        let mut present = vec![true; WIDTH * HEIGHT];
+        for &(x, y, _) in star_grid(41).iter().skip(10).chain([(500.0, 368.0, 0.0)].iter()) {
+            present[y.round() as usize * WIDTH + ((x + 1.6 * FWHM).round() as usize).min(WIDTH - 1)] = false;
+        }
         let tgt_mask = FiniteMask::from_bools(&present, WIDTH, HEIGHT);
         let ref_mask = FiniteMask::all(WIDTH, HEIGHT);
         let prepared = PreparedReferenceChannel::build(
@@ -3764,7 +3786,7 @@ mod tests {
         let err = against(
             &prepared, &target, WIDTH, HEIGHT, 200, 4.0, LN_RCR_LIMIT, false, None, &inputs,
         )
-        .expect_err("a 100 x 100 corner cannot hold 20 whole apertures");
+        .expect_err("ten stars cannot give 20 whole apertures");
         match err {
             LnError::CommonApertureShortfall {
                 valid,

@@ -398,7 +398,7 @@ pub(crate) fn drizzle(ctx: &Ctx<'_>, input: &Inputs<'_>) -> std::result::Result<
         write_weight_map: drizzle_cfg.write_weight_map,
         write_coverage: false,
         stats_on_covered: false,
-        stats_rect: None,
+        stats_area: None,
         measure: &measure,
         ram_total_bytes: None,
         force_exact_overlap_for_measurement: false,

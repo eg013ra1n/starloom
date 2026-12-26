@@ -34,7 +34,7 @@ use crate::stacking::common_set;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
 use crate::stacking::measure::{
-    measure_planes_diagnosed, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
+    measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
 };
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
@@ -597,10 +597,11 @@ pub struct GroupInput<'a> {
     /// (`master_location`, `_scale`, `_noise`, `_psf_snr`, `snr_gain`, FWHM,
     /// eccentricity) on covered pixels only — a grid master's uncovered
     /// pixels are 0.0 and would read as data. Implies the plane-0 count.
-    /// The rectangle is the largest one at least half the group's included
-    /// frames cover (`ceil(n / 2)`), falling back to one frame when that is
-    /// under [`MIN_STATS_RECT_PX`] (final review A1).
-    /// `false` for a frame set, whose statistics never move.
+    /// They are the pixels at least half the group's included frames cover
+    /// (`ceil(n / 2)`), whatever their outline, falling back to one frame when
+    /// those hold no rectangle of [`MIN_STATS_RECT_PX`] a side (final review
+    /// A1). `false` for a frame set: its statistics read every pixel at least
+    /// one frame covers (Athenaeum issue #129).
     pub stats_on_covered: bool,
     /// The group's anchor star set per plane, as (column, row) positions in the master's pixel grid.
     ///
@@ -619,7 +620,8 @@ pub struct GroupInput<'a> {
     pub psf_family: bool,
 }
 
-/// [`GroupStats::snr_gain_version`] of a gain measured now: `4` = `3` read at other positions (the anchor's candidate
+/// [`GroupStats::snr_gain_version`] of a gain measured now: `5` = `4` read on the pixels the master and the best sub both
+/// cover, not on the largest rectangle inside them (Athenaeum issue #129); `4` = `3` read at other positions (the anchor's candidate
 /// stars, not the stars nine tenths of the frames had; Athenaeum issue #82); `3` = the one yardstick's gain (spec 5.6): the master crop
 /// and the warped best sub are each measured on their own star list by the one path (Mixed noise, the stacking star
 /// limit, no width hint), a side reads the weight-1 voters of its own list only (`whole` as stored), and a pair with a
@@ -629,14 +631,15 @@ pub struct GroupInput<'a> {
 /// D1 fix r4 joined v2 before v2 shipped, so it did not bump). `1` = the same paired factor over every star of the two
 /// images (v0.7.0), each side on its own `c`. Absent (`0`) = the pre-v0.7.0 unpaired power ratio. Bump it when the
 /// formula changes again, and teach `src/components/stacking/snrGain.ts` the new value.
-pub const SNR_GAIN_VERSION: u32 = 4;
+pub const SNR_GAIN_VERSION: u32 = 5;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it enters
 /// no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens` test fails
-/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 4 = Auto rejects by
+/// until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose (spec SL-19). 5 = the master's
+/// statistics (noise, sky, star figures) read the covered pixels only; no pixel of the master moves (Athenaeum #129). 4 = Auto rejects by
 /// ESD, not the linear fit, from 20 frames (Athenaeum #78). 3 = no range floor by default: a sample at or below zero
 /// enters the combine (Athenaeum #72).
-pub const INTEGRATE_VERSION: u32 = 4;
+pub const INTEGRATE_VERSION: u32 = 5;
 
 /// The least number of stars the master's PSF SNR and the SNR gain are read on; their `reason` names "under 20 paired".
 const SNR_GAIN_MIN_STARS: usize = 20;
@@ -645,7 +648,8 @@ const SNR_GAIN_MIN_STARS: usize = 20;
 /// are measured on (plan 6b-3 D4 refinement). The noise and PSF estimators
 /// need a real image: B3-spline smoothing reflects two samples past an edge
 /// (a 1-2 px row panics) and both want at least 100 samples. A narrower
-/// covered rectangle fails the group instead.
+/// covered rectangle fails the group instead. The covered pixels must hold a
+/// rectangle this large; the statistics then read all of them.
 pub const MIN_STATS_RECT_PX: usize = 16;
 
 // `Clone, Serialize, Deserialize, ts_rs::TS` pulled forward from Task 9's own
@@ -820,13 +824,12 @@ pub struct GroupOutput {
     /// output the master is (the second, when large-scale rejection ran)
     /// supplies it; both passes see the same geometry.
     pub coverage: Option<Vec<f32>>,
-    /// The rectangle the master's statistics were measured on, `Some` only
-    /// when [`GroupInput::stats_on_covered`] was set (a grid master): the
-    /// largest rectangle every pixel of which at least half the frames cover
-    /// (one frame when that is too small), already past
-    /// [`MIN_STATS_RECT_PX`]. A grid drizzle measures its own statistics on
-    /// this rectangle scaled by the drizzle factor (plan 6b-3 ruling (b)).
-    pub measure_rect: Option<crate::stacking::crop::CropRect>,
+    /// The area the master's statistics were measured on, `Some` only when
+    /// [`GroupInput::stats_on_covered`] was set (a grid master): the pixels at
+    /// least half the frames cover (one frame when those are too few), already
+    /// past [`MIN_STATS_RECT_PX`]. A grid drizzle measures its own statistics on
+    /// the same sky, this area scaled by the drizzle factor (plan 6b-3 ruling (b)).
+    pub measure_area: Option<crate::stacking::crop::CoveredArea>,
 }
 
 /// Progress callbacks of one group's integration.
@@ -1081,22 +1084,22 @@ fn paired_common_snr(
     ))
 }
 
-/// The best sub registered into the delivered grid and cropped, plane by plane, to the largest rectangle it and the
-/// master both cover inside `base` (the gain's re-read of the sub; Plan D D1b). `Ok(None)`, with a warn, when that
-/// rectangle is under [`MIN_STATS_RECT_PX`] on either side: nothing to pair. One frame plane resident at a time, and
-/// the rectangle is set on plane 0 and shared by every plane. Factored out of [`paired_snr_gain`] so a test reads the
+/// The best sub registered into the delivered grid and cropped, plane by plane, to the area it and the master both cover
+/// inside `base` (the gain's re-read of the sub; Plan D D1b; the covered pixels and not a rectangle inside them since
+/// Athenaeum issue #129). `Ok(None)`, with a warn, when that area holds no rectangle of [`MIN_STATS_RECT_PX`] on either
+/// side: nothing to pair. One frame plane resident at a time, and the area is set on plane 0 and shared by every plane. Factored out of [`paired_snr_gain`] so a test reads the
 /// very crop the gain reads (Plan D D1 r3).
 fn registered_sub_crop(
     input: &GroupInput<'_>,
     best: &StackFrame,
     master: &[f32],
-    base: crate::stacking::crop::CropRect,
+    base: &crate::stacking::crop::CoveredArea,
     pool: &Arc<rayon::ThreadPool>,
     cancel: &AtomicBool,
-) -> Result<Option<(crate::stacking::crop::CropRect, Vec<Vec<f32>>)>, IntegrationError> {
+) -> Result<Option<(crate::stacking::crop::CoveredArea, Vec<Vec<f32>>)>, IntegrationError> {
     use crate::integration::banded::BandPlanes;
     use crate::integration::source::FrameSource;
-    use crate::stacking::crop::{crop_plane, largest_covered_rect, CropRect};
+    use crate::stacking::crop::{covered_area, crop_plane, largest_covered_rect, CoveredArea};
 
     let (w, h, channels) = (input.width, input.height, input.channels);
     let plane_len = w * h;
@@ -1111,7 +1114,7 @@ fn registered_sub_crop(
     .with_pool(Arc::clone(pool));
     let mut band = BandPlanes::new(&src);
     let mut plane = vec![0f32; plane_len];
-    let mut rect: Option<CropRect> = None;
+    let mut area: Option<CoveredArea> = None;
     let mut sub_planes: Vec<Vec<f32>> = Vec::with_capacity(channels);
     for p in 0..channels {
         if cancel.load(Ordering::Relaxed) {
@@ -1123,17 +1126,18 @@ fn registered_sub_crop(
         band.decode_frame_into(0, &mut plane);
         if p == 0 {
             let mut both = vec![f32::NAN; plane_len];
-            for y in base.y0..(base.y0 + base.height).min(h) {
-                for x in base.x0..(base.x0 + base.width).min(w) {
+            for y in base.rect.y0..(base.rect.y0 + base.rect.height).min(h) {
+                for x in base.rect.x0..(base.rect.x0 + base.rect.width).min(w) {
                     let k = y * w + x;
-                    if plane[k].is_finite() && master[k].is_finite() {
+                    if base.holds(x, y) && plane[k].is_finite() && master[k].is_finite() {
                         both[k] = 1.0;
                     }
                 }
             }
-            rect = largest_covered_rect(&both, w, h, 1)
-                .filter(|r| r.width >= MIN_STATS_RECT_PX && r.height >= MIN_STATS_RECT_PX);
-            if rect.is_none() {
+            area = largest_covered_rect(&both, w, h, 1)
+                .filter(|r| r.width >= MIN_STATS_RECT_PX && r.height >= MIN_STATS_RECT_PX)
+                .and_then(|_| covered_area(&both, w, h, 1));
+            if area.is_none() {
                 warn!(
                     frame_id = best.frame_id,
                     "snr_gain not measured: the best sub and the master share no usable rectangle; reporting 0.0"
@@ -1141,10 +1145,10 @@ fn registered_sub_crop(
                 return Ok(None);
             }
         }
-        let r = rect.expect("set on plane 0");
+        let r = area.as_ref().expect("set on plane 0").rect;
         sub_planes.push(crop_plane(&plane, w, r));
     }
-    Ok(rect.map(|r| (r, sub_planes)))
+    Ok(area.map(|a| (a, sub_planes)))
 }
 
 /// [`GroupStats::snr_gain`], per plane: `√(PSF SNR master / PSF SNR best
@@ -1159,10 +1163,9 @@ fn registered_sub_crop(
 /// through the very source [`integrate_planes`] read it from
 /// ([`materialized_frame`]: its registered artifact or the on-the-fly warp),
 /// and both images are measured with `measure` (the master's options) on
-/// one rectangle: the largest one inside `base` (the master's own
-/// statistics rectangle) where both are finite — a warped frame is NaN
-/// outside its footprint, and TFlux sums over the stars in the rectangle,
-/// so the areas must match.
+/// one area: the pixels inside `base` (the master's own statistics area)
+/// where both are finite — a warped frame is NaN outside its footprint, and
+/// TFlux sums over the stars in the area, so the areas must match.
 ///
 /// Since v2 (Plan D D1b, PD-3) each PSF SNR is read over the group's one star
 /// set only (since v4 the anchor's candidates) ([`GroupInput::common_stars`], the grid's coordinates, minus the
@@ -1178,7 +1181,7 @@ fn registered_sub_crop(
 /// measured (no frame figure) makes the pair not measured.
 ///
 /// One frame plane resident at a time (plus its crop). `0.0` for every
-/// plane, with a warn, when the common rectangle is under
+/// plane, with a warn, when the common area holds no rectangle of
 /// [`MIN_STATS_RECT_PX`]; `0.0` for a plane without a common set (`reason`
 /// "no positions": the plane fell back at the reweigh, or the group was never
 /// reweighed) or with fewer than [`SNR_GAIN_MIN_STARS`] stars paired (`reason` "under 20
@@ -1187,7 +1190,7 @@ fn paired_snr_gain(
     input: &GroupInput<'_>,
     best: &StackFrame,
     master: &[f32],
-    base: crate::stacking::crop::CropRect,
+    base: &crate::stacking::crop::CoveredArea,
     measure: &MeasureOptions,
     pool: &Arc<rayon::ThreadPool>,
     cancel: &AtomicBool,
@@ -1204,22 +1207,20 @@ fn paired_snr_gain(
         }
         return Ok(vec![0.0; channels]);
     }
-    let Some((r, sub_planes)) = registered_sub_crop(input, best, master, base, pool, cancel)? else {
+    let Some((area, sub_planes)) = registered_sub_crop(input, best, master, base, pool, cancel)? else {
         return Ok(vec![0.0; channels]);
     };
+    let r = area.rect;
 
     let measure_pair = |planes: &(dyn Fn(usize) -> Vec<f32> + Sync)| {
         pool.install(|| {
-            measure_planes_diagnosed(
+            measure_planes_covered(
                 channels,
                 r.width,
                 r.height,
                 measure,
                 None,
-                // Both images are resampled: mixed pixels (ruling C-10).
-                crate::star_measure::PixelNoise::Mixed,
-                None,
-                None,
+                |_| area.present.as_deref(),
                 |p| {
                     if cancel.load(Ordering::Relaxed) {
                         warn!(plane = p, "group integration cancelled");
@@ -1934,7 +1935,8 @@ pub fn integrate_group(
         recipe,
         input.integration.write_rejection_maps,
         CoverageOptions {
-            count: input.coverage_map || input.stats_on_covered,
+            // the statistics below read the covered pixels only
+            count: true,
             empty_as_nan: false,
         },
         pool,
@@ -2043,7 +2045,8 @@ pub fn integrate_group(
                         recipe,
                         input.integration.write_rejection_maps,
                         CoverageOptions {
-                            count: input.coverage_map || input.stats_on_covered,
+                            // the statistics below read the covered pixels only
+            count: true,
                             empty_as_nan: false,
                         },
                         pool,
@@ -2088,7 +2091,8 @@ pub fn integrate_group(
     bytes_read_total += pass_one_cost.2;
 
     let mut coverage: Option<Vec<f32>> = None;
-    let mut measure_rect: Option<crate::stacking::crop::CropRect> = None;
+    // The pixels the statistics read (Athenaeum issue #129).
+    let mut measure_area = crate::stacking::crop::CoveredArea::full(input.width, input.height);
     for (p, mut out) in outputs.into_iter().enumerate() {
         if p == 0 {
             coverage = out.coverage.take();
@@ -2143,16 +2147,25 @@ pub fn integrate_group(
         // Master measurement (spec §6) runs after this loop, every plane at
         // once (below); its rectangle is chosen here, on plane 0.
         // Plan 6b-3 D4 refinement (review I1, final review A1): on a grid the
-        // statistics come from the largest rectangle every pixel of which at
-        // least half the group's frames cover (`k = ceil(n / 2)`; plane 0's
-        // count, the planes share the footprint), so the deep centre of the
-        // stack is what they describe and not the one-frame fringe a wide
-        // offset frame adds. When that rectangle is empty or under
+        // statistics come from the pixels at least half the group's frames
+        // cover (`k = ceil(n / 2)`; plane 0's count, the planes share the
+        // footprint), so the deep centre of the stack is what they describe
+        // and not the one-frame fringe a wide offset frame adds. The pixels,
+        // not a rectangle inside them (issue #129): frames turned against the
+        // grid leave a rectangle under half of what they cover. When the
+        // largest rectangle those pixels hold is empty or under
         // [`MIN_STATS_RECT_PX`] on a side the measurement falls back to
         // `k = 1` (a `warn!` names both sizes). The group then fails,
         // visibly, when no frame covers the grid (the master would be all
         // zeros) or when the chosen rectangle is under [`MIN_STATS_RECT_PX`]:
-        // whole-plane statistics would read the uncovered 0.0 as data.
+        // whole-plane statistics would read the uncovered 0.0 as data. A frame
+        // set reads every pixel a frame covers, on the whole plane: the strips
+        // its shifted frames leave bare are 0.0 too.
+        if p == 0 && !input.stats_on_covered {
+            measure_area.present = coverage.as_deref().and_then(|c| {
+                crate::stacking::crop::present_mask(measure_area.rect, |i| c[i] >= 1.0, input.width)
+            });
+        }
         if p == 0 && input.stats_on_covered {
             let big_enough = |r: &crate::stacking::crop::CropRect| {
                 r.width >= MIN_STATS_RECT_PX && r.height >= MIN_STATS_RECT_PX
@@ -2166,8 +2179,8 @@ pub fn integrate_group(
                 })
             };
             let mut depth = half;
-            measure_rect = rect_at(half).filter(big_enough);
-            if measure_rect.is_none() {
+            let mut held = rect_at(half).filter(big_enough);
+            if held.is_none() {
                 let one = rect_at(1);
                 if let (true, Some(fallback)) = (half > 1, one) {
                     let deep = rect_at(half);
@@ -2181,17 +2194,22 @@ pub fn integrate_group(
                     );
                 }
                 depth = 1;
-                measure_rect = one;
+                held = one;
             }
-            match measure_rect {
+            match held {
                 Some(r) if big_enough(&r) => {
+                    measure_area = coverage
+                        .as_deref()
+                        .and_then(|c| crate::stacking::crop::covered_area(c, input.width, input.height, depth))
+                        .expect("a rectangle at this depth is covered");
+                    let r = measure_area.rect;
                     debug!(
                         crop_x0 = r.x0,
                         crop_y0 = r.y0,
                         crop_width = r.width,
                         crop_height = r.height,
                         count = depth,
-                        "master statistics on the covered rectangle"
+                        "master statistics on the covered area"
                     )
                 }
                 Some(r) => {
@@ -2243,21 +2261,18 @@ pub fn integrate_group(
     // with `None` for the explicit handle. `cancel` is checked before each
     // plane is handed over.
     let plane_len = input.width * input.height;
-    let crop = measure_rect.filter(|r| !r.is_full(input.width, input.height));
+    let crop = Some(measure_area.rect).filter(|r| !r.is_full(input.width, input.height));
     let (measure_w, measure_h) = crop.map_or((input.width, input.height), |r| (r.width, r.height));
     // The master is measured at the stacking star limit like every frame (the one yardstick has no `fitStars`).
     let master_measure = measure.clone();
     let measured = pool.install(|| {
-        measure_planes_diagnosed(
+        measure_planes_covered(
             input.channels,
             measure_w,
             measure_h,
             &master_measure,
             None,
-            // A master is integrated / drizzled: its pixels are mixed (ruling C-10).
-            crate::star_measure::PixelNoise::Mixed,
-            None,
-            None,
+            |_| measure_area.present.as_deref(),
             |p| {
                 if cancel.load(Ordering::Relaxed) {
                     warn!(plane = p, "group integration cancelled");
@@ -2331,10 +2346,7 @@ pub fn integrate_group(
         input,
         &frames[best_idx],
         &data,
-        measure_rect.unwrap_or(crate::stacking::crop::CropRect::full(
-            input.width,
-            input.height,
-        )),
+        &measure_area,
         &master_measure,
         pool,
         cancel,
@@ -2394,7 +2406,7 @@ pub fn integrate_group(
         second_pass_rej_ok,
         // The count taken only for the statistics is never a coverage map.
         coverage: if input.coverage_map { coverage } else { None },
-        measure_rect,
+        measure_area: input.stats_on_covered.then_some(measure_area),
         stats: GroupStats {
             frames: frames.len(),
             included: included_count,
@@ -2427,10 +2439,11 @@ pub fn integrate_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stacking::crop::CoveredArea;
     use crate::fits_writer::write_fits_f32;
     use crate::geometry::{Linear, LinearKind};
     use crate::integration::storage_class::StorageClass;
-    use crate::stacking::measure::{measure_frame, ChannelMeasurement};
+    use crate::stacking::measure::{measure_frame, measure_planes_diagnosed, ChannelMeasurement};
     use crate::stacking::rej::RejBitmap;
     use crate::test_support::{add_noise, centroid, moffat_stars_field};
 
@@ -3120,8 +3133,8 @@ mod tests {
         let mut now = old;
         now.snr_gain_version = SNR_GAIN_VERSION;
         let json = serde_json::to_string(&now).unwrap();
-        // A gain measured now is version 4 (3 and 2 = other positions, 1 = over every star).
-        assert!(json.contains(r#""snrGainVersion":4"#), "{json}");
+        // A gain measured now is version 5 (4 = on a rectangle, 3 and 2 = other positions, 1 = over every star).
+        assert!(json.contains(r#""snrGainVersion":5"#), "{json}");
         let back: GroupStats = serde_json::from_str(&json).unwrap();
         assert_eq!(back.snr_gain_version, SNR_GAIN_VERSION);
     }
@@ -3744,7 +3757,7 @@ mod tests {
         assert!((m / f - 1.0).abs() <= 0.01, "master fwhm {m} vs pair-free {f}");
     }
 
-    /// A cropped master (`measure_rect`): the group's positions are matched in the crop at its own origin, and only
+    /// A cropped master (`measure_area`): the group's positions are matched in the crop at its own origin, and only
     /// the positions inside the crop are asked for.
     #[test]
     fn common_psf_snr_maps_group_positions_through_the_crops_origin() {
@@ -4357,7 +4370,7 @@ mod tests {
             deep.width < wide.width,
             "the fixture discriminates: deep {deep:?} vs wide {wide:?}"
         );
-        assert_eq!(out.measure_rect, Some(deep), "k = ceil(5 / 2) = 3");
+        assert_eq!(out.measure_area, Some(CoveredArea { rect: deep, present: None }), "k = ceil(5 / 2) = 3");
         let sub = crate::stacking::crop::crop_plane(&out.data, 400, deep);
         let expect = master_channel(&sub, deep.width, deep.height);
         assert_eq!(out.stats.master_noise[0].to_bits(), expect.noise.to_bits());
@@ -4373,7 +4386,7 @@ mod tests {
             "no fallback here: {logs}"
         );
         assert!(
-            logs.contains("master statistics on the covered rectangle"),
+            logs.contains("master statistics on the covered area"),
             "{logs}"
         );
     }
@@ -4390,7 +4403,7 @@ mod tests {
         let out = out.unwrap();
         let cov = out.coverage.as_deref().expect("a coverage map");
         let one = crate::stacking::crop::largest_covered_rect(cov, 400, 300, 1).unwrap();
-        assert_eq!(out.measure_rect, Some(one), "fell back to k = 1");
+        assert_eq!(out.measure_area, Some(CoveredArea { rect: one, present: None }), "fell back to k = 1");
         assert!(
             logs.contains("statistics rectangle too small at half coverage"),
             "{logs}"
@@ -4404,9 +4417,11 @@ mod tests {
         let cov = out.coverage.as_deref().unwrap();
         assert!(crate::stacking::crop::largest_covered_rect(cov, 400, 300, 2).is_none());
         assert_eq!(
-            out.measure_rect,
-            crate::stacking::crop::largest_covered_rect(cov, 400, 300, 1)
+            out.measure_area,
+            crate::stacking::crop::covered_area(cov, 400, 300, 1),
+            "both footprints, the gap between them absent"
         );
+        assert!(out.measure_area.unwrap().present.is_some_and(|m| m.contains(&false)));
         assert!(
             logs.contains("width=0") && logs.contains("height=0"),
             "the missing deep rectangle reads 0 x 0: {logs}"
@@ -4706,11 +4721,13 @@ mod tests {
         let normalization = NormalizationConfig::default();
         let input = gain_input(&frames, Some(&set), &integration, &normalization);
         let (pool, cancel) = (pool(), AtomicBool::new(false));
-        let base = crate::stacking::crop::CropRect::full(GAIN_W, GAIN_H);
+        let base = CoveredArea::full(GAIN_W, GAIN_H);
         let best = &frames[GAIN_BEST];
-        let (rect, sub) = registered_sub_crop(&input, best, &out.data, base, &pool, &cancel)
+        let (area, sub) = registered_sub_crop(&input, best, &out.data, &base, &pool, &cancel)
             .unwrap()
             .expect("the sub and the master cover the grid");
+        assert_eq!(area.present, None, "the premise: both cover their whole rectangle");
+        let rect = area.rect;
         let measure = |d: &[f32]| {
             measure_planes_diagnosed(
                 1,
@@ -4767,14 +4784,14 @@ mod tests {
         assert!(wide > 0.0 && (narrow / wide - 1.0).abs() < 0.05, "gain {wide} at 4.2 px, {narrow} at {own}\n{}", measured_lines(&log));
     }
 
-    /// `SNR_GAIN_VERSION` is 4, and a gain measured now says so.
+    /// `SNR_GAIN_VERSION` is 5, and a gain measured now says so.
     #[test]
-    fn snr_gain_version_is_4() {
-        assert_eq!(SNR_GAIN_VERSION, 4);
+    fn snr_gain_version_is_5() {
+        assert_eq!(SNR_GAIN_VERSION, 5);
         let dir = tempfile::tempdir().unwrap();
         let frames = gain_frames(dir.path(), &GainSpec::default());
         let (out, _) = gain_run(&frames, Some(&[Some(gain_set())]));
-        assert_eq!(out.stats.snr_gain_version, 4);
+        assert_eq!(out.stats.snr_gain_version, 5);
     }
 
     /// Controller ruling 1 (spec 5.4): the gain reads weight-1 voters only. A side whose list is not whole has a rest

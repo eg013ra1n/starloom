@@ -17,9 +17,9 @@ it; each frame's weight is read against one anchor frame; every file enters by i
 | `LIGHT_CAL_VERSION` (now folded into the calibration stage hash) | 1 | 2 |
 | `MEASURE_STAGE_VERSION` | 1 | 11 |
 | `ALIGN_VERSION` | 1 | 4 |
-| `LN_MODEL_VERSION` | 5 | 10 |
-| `SNR_GAIN_VERSION` | 2 | 4 |
-| `INTEGRATE_VERSION` | 2 | 4 |
+| `LN_MODEL_VERSION` | 5 | 11 |
+| `SNR_GAIN_VERSION` | 2 | 5 |
+| `INTEGRATE_VERSION` | 2 | 5 |
 | `FITS_ARTIFACT_VERSION` (the `.athf` star list) | 3 | 5 |
 | `MEASURE_REPORT_VERSION` (`measure.json`) | 1 | 5 |
 | `NORMALIZE_REPORT_VERSION` (`normalize.json`; 1 to 3 are still read) | 1 | 4 |
@@ -125,6 +125,14 @@ Fields and helpers that were reached only through a removed item are not listed 
 - **Registration of a frame with far fewer stars than the reference** (issue #4), which failed with "quad seed failed".
   When the whole lists give no seed, it is taken once more on the brightest stars of each list, as many as the shorter
   list has; every later step still runs on the whole lists. The frame's result carries a warning.
+- **A canvas larger than its frames is no data.** The local normalization reference, the master and the drizzled master are
+  measured on the pixels the frames cover. Before, a reference on a canvas its frames covered a small part of took its
+  noise from the empty rest and gave no star. On a common canvas (`stats_on_covered`) the statistics read every pixel at
+  least half the frames cover, not the largest rectangle inside them, which frames turned against the canvas leave small;
+  a master of one frame set no longer reads the bare strips at its edges. The combination itself is as it was: a master
+  moves only where another local normalization scale rejects another sample. For hosts:
+  `measure::measure_planes_covered`, `crop::covered_area`, `GroupOutput::measure_area` (was `measure_rect`) and
+  `DrizzleInput::stats_area` (was `stats_rect`).
 - `range_low` and `range_high`, when set, are on the normalization stage's key: a bound set after a first run read the
   reference made without it.
 

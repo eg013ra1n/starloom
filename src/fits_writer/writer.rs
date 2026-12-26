@@ -400,9 +400,13 @@ mod tests {
 
     #[test]
     fn concurrent_same_target_writers_do_not_collide_on_tmp() {
-        // Two threads writing the same path: both must succeed (last rename
-        // wins) — with a fixed ".fits.tmp" suffix one thread unlinks the
-        // other's tmp and rename fails with NotFound.
+        // Two threads writing the same path (last rename wins) — with a fixed
+        // ".fits.tmp" suffix one thread unlinks the other's tmp and rename
+        // fails with NotFound. On POSIX both always succeed. Windows may
+        // refuse to replace a file another thread is replacing at that moment,
+        // and forty replaces in a row can outlast `rename_replace`'s retries
+        // (Athenaeum issue #129): that refusal is the system's answer, not a
+        // collision of temp files, so it alone is let pass there.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.fits");
         let mk = |v: f32| {
@@ -410,14 +414,21 @@ mod tests {
             std::thread::spawn(move || {
                 let data = vec![v; 64 * 64];
                 for _ in 0..20 {
-                    write_fits_f32(&path, 64, 64, 1, &data, &[]).unwrap();
+                    match write_fits_f32(&path, 64, 64, 1, &data, &[]) {
+                        Ok(()) => {}
+                        // 5 = access denied, 32 = sharing violation
+                        Err(FitsWriteError::Io(e)) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {}
+                        Err(e) => panic!("{e}"),
+                    }
                 }
             })
         };
         let (a, b) = (mk(1.0), mk(2.0));
         a.join().unwrap();
         b.join().unwrap();
-        assert!(path.exists());
+        // One whole file, and no temp file left behind.
+        assert_eq!(std::fs::metadata(&path).unwrap().len() % 2880, 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
