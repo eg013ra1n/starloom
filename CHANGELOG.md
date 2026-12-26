@@ -52,6 +52,10 @@ whose `refusedByReason` names one of the six reasons rustafits removed still ope
 **The frame-common star set no longer reads a blend-neighbour mark** (Athenaeum issue #56). rustafits removed
 `StarFlags::BLEND_NEIGHBOUR`. Nothing had set it, so no set and no weight moves.
 
+**rustafits' `MEASURE_VERSION` 16** (Athenaeum issue #83). A star of a Bayer mosaic carries the aperture sum in its
+`.athf` record (`ap_sum`), which was NaN; nothing here reads it yet, so no weight and no master moves. The measurement,
+registration and normalization stage hashes move with the version they fold; no stage golden checksum moved.
+
 **rustafits' `MEASURE_VERSION` 15** (Athenaeum issue #57). The star SNR reads the plane's noise correlation and the
 debayer's shot spreading again, on planes stated mixed or unknown. The measurement, registration and normalization stage
 hashes move with the version they fold; no stage golden checksum moved.
