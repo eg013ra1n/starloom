@@ -17,7 +17,7 @@ positions).
 Both frames of a pair are read in one disc with one sky ring: the first of the radii `4 x 2^(k/2)` px at or over 3 x the
 wider FWHM (a disc of each frame's own FWHM holds more of a soft frame's star, and the light followed the seeing, by
 +7.7 % per pixel of FWHM on one rig). `.athf` version 5 holds the seven sums of every star (89 bytes a record; a version 4
-file is refused and measured again), the `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`,
+file is refused: run `starloom measure` again on the folder), the `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`,
 `MEASURE_STAGE_VERSION` 10. A star within the ring's radius of a frame's edge is not shared by that pair.
 
 - Gone: `common_flux`, `CommonOutcome`, `Usable`, `COMMON_MIN_STARS`, `COMMON_MIN_PRESENCE`, `COMMON_WARN_SHARE`,

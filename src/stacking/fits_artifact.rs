@@ -4,11 +4,11 @@
 //! of re-detecting the same stars a second time.
 //!
 //! One [`StarFit`] per record, every field narrowed from the in-memory
-//! `f64` to a little-endian `f32` (16 × 4 bytes: the 13 fit numbers, the
-//! aperture sum `S` (Plan D D2b), the vote SNR and the fit's weight under the
+//! `f64` to a little-endian `f32` (22 × 4 bytes: the 13 fit numbers, the
+//! seven disc sums (version 5), the vote SNR and the fit's weight under the
 //! star limit (version 4)) plus one flags byte ([`StarFlags`], Plan A
-//! Task 4: the byte was reserved and written 0 before) — 65 bytes per fit
-//! (57 in versions 2 and 3, 53 in version 1), and one `whole` byte in the
+//! Task 4: the byte was reserved and written 0 before) — 89 bytes per fit
+//! (65 in version 4, 57 in 2 and 3, 53 in 1), and one `whole` byte in the
 //! header: whether the star limit visited every candidate of the frame, so
 //! every weight is 1 (spec 5.2). The
 //! narrowing is deliberate (spec §2.2.1): the values downstream feed a
@@ -566,10 +566,10 @@ mod tests {
         }
     }
 
-    /// Version 4 adds two numbers per record, a header byte and three flag bits, so a version-3 file (the same 57-byte
-    /// record as version 2) is refused with its error and never read at the new width.
+    /// A file of an older version (4 with one aperture sum, 3 and 2 with 57-byte records) is refused with its error and
+    /// never read at the new width.
     #[test]
-    fn an_athf_v3_file_is_not_read_as_v4() {
+    fn an_athf_file_of_an_older_version_is_refused() {
         assert_eq!(FITS_ARTIFACT_VERSION, 5);
         let d = tempfile::tempdir().unwrap();
         for (version, name) in [(4u16, "v4.athf"), (3u16, "v3.athf"), (2u16, "v2.athf")] {

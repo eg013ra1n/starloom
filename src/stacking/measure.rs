@@ -187,7 +187,7 @@ pub struct ChannelMeasurement {
     pub aperture_correction_group: Option<f64>,
     /// The frame's light against its group's anchor, in normalized units.
     ///
-    /// One per frame (spec 5.4; Athenaeum issue #82): the median ratio of this frame's aperture sums to the anchor's over
+    /// One per frame (spec 5.4; Athenaeum issue #82): the median ratio of this frame's disc sums to the anchor's over
     /// the stars the two share, times the anchor's summed `signal` (with the group's `c` stand-in;
     /// [`crate::stacking::common_set::CommonFlux`]). The same value on every plane of the frame. `psf_signal_weight` /
     /// `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5, so these three fields tell where

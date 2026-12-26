@@ -167,19 +167,19 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 
 | Constant | Value | Layer | Enters |
 | ---- | ---- | ---- | ---- |
-| `ALIGN_VERSION` (`stacking/register/align.rs`) | 2 | `stack` | the registration stage hash, and the key of a host's reference pick (Athenaeum's two-pass pick) |
+| `ALIGN_VERSION` (`stacking/register/align.rs`) | 3 | `stack` | the registration stage hash, and the key of a host's reference pick (Athenaeum's two-pass pick) |
 | `LN_MODEL_VERSION` (`stacking/ln/mod.rs`) | 10 | `stack` | the normalization stage hash (hash) |
-| `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 3 | `stack` | the group statistics and the run summary |
+| `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 4 | `stack` | the group statistics and the run summary |
 | `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |
 | `LN_GRID_VERSION` (`stacking/ln/grid.rs`, the `.athln` `VERSION`) | 1 | `stack` | the `.athln` sidecar header |
-| `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 4 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
-| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 1 | base | nothing inside starloom; the caller marks its calibrated lights with it |
-| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 6 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
-| `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | signal: enters no hash |
+| `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 5 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
+| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 2 | base | nothing inside starloom; the caller marks its calibrated lights with it |
+| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 10 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
+| `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 4 | `stack` | signal: enters no hash |
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
 | `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
-| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 5, 1, 1, 3 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 to 4 too; `normalize.json` also reads the older versions) |
-| `MEASURE_VERSION` | 15 | lives in `rustafits` | star measurement; unchanged by starloom |
+| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 5, 1, 1, 4 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 to 4 too; `normalize.json` also reads the older versions) |
+| `MEASURE_VERSION` | 16 | lives in `rustafits` | star measurement; unchanged by starloom |
 
 A change that moves a stage's bytes bumps the stage's version in the same change; the stage goldens below are what notices when it does not.
 

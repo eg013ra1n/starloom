@@ -896,7 +896,7 @@ mod tests {
     }
 
     /// The fitted flux reads 15 % low in one corner of the field and the frame shares stars there only: the light follows
-    /// the aperture sums.
+    /// the disc sums.
     #[test]
     fn the_light_follows_the_disc_sums_not_the_fitted_flux() {
         let world = sky(300, 33);
