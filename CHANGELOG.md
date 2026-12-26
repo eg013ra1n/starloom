@@ -42,7 +42,9 @@ Fields and helpers that were reached only through a removed item are not listed 
 - **Library, measurement**: `measure_frame_pass1`, `measure_frame_pass2` and the pass-1 artifact, the group beta, seed
   sources, the `structure` and `prefilter` modules, `fit_stars`, `PsfModelTs` and `register::detect::detect_stars` are
   gone. `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a config
-  (`MeasurementConfig::measure_options` is gone). `snr_gain` is now `gain`. `FrameMeasurement::mean_fwhm_px` and
+  (`MeasurementConfig::measure_options` is gone); it loses `psf_model`, `min_snr`, `detection_sigma` and the seed fields
+  and gains `detection_threshold` and `block_floor`. `measure::StarPopulation` and the constants
+  `MONO_LIST_PER_REGISTRATION_STAR`, `COLOUR_LIST_STARS`, `NATIVE_UNITS_MAX` and `APERTURE_SUM_PLANES` are gone. `snr_gain` is now `gain`. `FrameMeasurement::mean_fwhm_px` and
   `mean_eccentricity` are `mean_fwhm_px_measured` and `mean_eccentricity_measured` and give an `Option`; a channel's, a
   master's and a drizzle's FWHM and eccentricity are `Option` too. Also gone: `register::detect::luminance`,
   `pipeline::measure::pass1_path`, `config::clamp_detection_sigma` with the detection sigma, seed and fit-star constants.
