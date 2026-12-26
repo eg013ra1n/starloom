@@ -25,8 +25,10 @@ keys and the `--psf` option are gone, and most of the measurement API of the lib
   by 0.3.0 can stay; one that does not state its scale is judged from its values.
 - Remove `--psf` from your scripts. There is one star model, and each star gets its own fit. `--keep-mosaic` does nothing
   now: the mosaic is always kept.
-- `--gain` is per unit of the measured file. For the float files `calibrate` writes, multiply the camera's e-/ADU by
-  65535. You rarely need it: `calibrate` passes the camera's gain on.
+- `--gain`: nothing changes for float files, which is what `calibrate` writes. The number was and is electrons per 1.0 of
+  the file, the camera's e-/ADU times 65535 for a 16-bit camera (0.25 e-/ADU is `--gain 16383.75`). The help of 0.3.0 said
+  e-/ADU, which was wrong: correct your number only if you passed plain e-/ADU. For an integer file give plain e-/ADU now.
+  You rarely need the option: `calibrate` passes the camera's gain on.
 - A config file with a removed key still loads; the key is ignored. In `--set`, replace `measurement.seedThreshold` by
   `measurement.detectionThreshold`, and drop the other removed keys.
 - For the old rejection of long stacks, add `--rejection linearFitClip`.
@@ -36,7 +38,7 @@ keys and the `--psf` option are gone, and most of the measurement API of the lib
 
 | 0.3.0 | 0.4.0 |
 | ---- | ---- |
-| `measure_frame_pass1`, then `measure_frame_pass2` | `measure::measure_frame_full` or `measure_frame_with_fits`, one call |
+| `measure_frame_pass1`, then `measure_frame_pass2` | `measure::measure_frame_with_fits`, one call; or `measure_frame_full`, which takes a colour frame's `mosaic` and the gain, and no `SeedOverride` |
 | `MeasureOptions::default()`, `MeasurementConfig::measure_options()` | `AlgorithmConfig::measure_options()` |
 | `register::detect::detect_stars` | `register::detect::stars_from_fits`, on the frame's star list |
 | `reference_stars`, `detect_frame_stars`, `register_frame` with optional fits | the same names; the star list and its `whole` flag are required |
@@ -79,37 +81,59 @@ Fields and helpers that were reached only through a removed item are not listed 
   are dropped (a `seedThreshold` becomes the detection threshold when the file has none); `--set` of one is refused as an
   unknown key.
 - **Command line**: `--psf` is gone from `measure` and `run` (exit 2, an unknown argument). `--keep-mosaic` is accepted,
-  hidden, and warns that it is implied. `--gain` is in electrons per unit of the measured file's samples: per ADU for an
-  integer file, per calibrated unit for a float file (it was per ADU for both).
+  hidden, and warns that it is implied. For an integer file `--gain` is in electrons per ADU; 0.3.0 read it as
+  electrons per 1.0 of the calibrated scale for every file, whatever its help said. For a float file that is still so.
 - **File formats**: an `.athf` file or a `measure.json` of 0.3.0 is refused: run `starloom measure` again. The
   `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`. A figure a frame does not have is `null` or an
   empty cell, never 0. `normalize` no longer writes a saturation map beside its reference.
-- **Library, measurement**: `measure_frame_pass1`, `measure_frame_pass2` and the pass-1 artifact, the group beta, seed
-  sources, the `structure` and `prefilter` modules, `fit_stars`, `PsfModelTs` and `register::detect::detect_stars` are
-  gone. `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a config
-  (`MeasurementConfig::measure_options` is gone); it loses `psf_model`, `min_snr`, `detection_sigma` and the seed fields
-  and gains `detection_threshold` and `block_floor`. `measure::StarPopulation` and the constants
-  `MONO_LIST_PER_REGISTRATION_STAR`, `COLOUR_LIST_STARS`, `NATIVE_UNITS_MAX` and `APERTURE_SUM_PLANES` are gone. `PlaneMeasurement::snr_gain` is now `gain`.
-  `ChannelMeasurement::stars_fitted` and `stars_unsaturated` are weighted counts, `f64`. `FrameMeasurement::mean_fwhm_px` and
-  `mean_eccentricity` are `mean_fwhm_px_measured` and `mean_eccentricity_measured` and give an `Option`; a channel's, a
-  master's and a drizzle's FWHM and eccentricity are `Option` too. Also gone: `register::detect::luminance`,
-  `pipeline::measure::pass1_path`, `config::clamp_detection_sigma` with the detection sigma, seed and fit-star constants.
+- **Library, measuring**: gone are the two passes (`measure_frame_pass1`, `measure_frame_pass1_gain`,
+  `measure_frame_pass2`, `measure_planes_pass1`, `measure_planes_pass2`) with the `pass1_artifact` module and
+  `pipeline::pass1_path`; the calls that took seeds or hints (`measure_frame_with_seeds`, `measure_plane_with_seeds`,
+  `measure_planes_with_width_hints`, `measure_plane_diagnosed`, `SeedOverride`); the `structure` and `prefilter` modules;
+  `psf_signal`'s `PsfModel`, `PsfModelTs`, `fit_stars`, `fit_stars_with_beta`, `frame_shape` and `group_beta`;
+  `register::detect`'s `detect_stars` and `luminance`; and `StarPopulation`. `measure_frame_full` and
+  `measure_frame_with_fits` return one star list per frame, not one per plane. `measure_frame_full`,
+  `measure_plane_detailed` and `measure_planes_diagnosed` lose the `seed_source` argument; `measure_frame_full` and
+  `measure_planes_diagnosed` gain `mosaic`, and `measure_plane_detailed` returns the `PlaneMeasurement` alone.
+- **Library, measurement options**: `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a
+  config (`MeasurementConfig::measure_options` is gone). It keeps none of `psf_model`, `min_snr`, `detection_sigma`,
+  `fit_stars`, `population`, `structure` and the seed fields, and gains `detection_threshold` and `block_floor`. The
+  constants and the clamp that went with the old fields are gone too.
+- **Library, figures**: a figure that may be missing is an `Option`: `fwhm_px`, `eccentricity` and `beta` of
+  `ChannelMeasurement`, the FWHM and eccentricity of `GroupStats` and `DrizzleStats`, and
+  `PlaneMeasurement::aperture_stars`. `FrameMeasurement::mean_fwhm_px` and `mean_eccentricity` are
+  `mean_fwhm_px_measured` and `mean_eccentricity_measured`. `ChannelMeasurement::stars_fitted` and `stars_unsaturated` are
+  weighted counts, `f64`.
+- **Library, fields gone**:
+  - `ChannelMeasurement`: `beta_own`, `beta_own_at_cap`, `field_width_at_floor`;
+  - `PlaneMeasurement`: the verdicts (`trailed`, `trail_share`, `defocused`, `defocus_donuts`, `verdict_fit_failed`), the
+    counters (`snr_missing`, `ring_sky_missing`, `aperture_below_snr`, `aperture_rescued`, `aperture_ratios`,
+    `point_source_screened`, `cross_flags`), and `beta_source`, `field_width`, `population`, `snr_noise`, `sub_steps`;
+    `snr_gain` is now `gain`;
+  - `MeasuredPlane`: `seeds`, `diagnostics`, `verdict_ms`; `MeasureTimings`: `noise_ms`, `background_ms`, `detect_ms`,
+    `fit_ms`;
+  - `MeasureReport`: `group_beta`; `NormalizeReport`: `calibration_frames`, `k`, `reference_beta`, `reference_saturation`.
+- **Library, new fields and variants** (code that builds the struct or matches the enum names them): `GroupInput`
+  (`psf_family`), `WeightInput` (`kept`), `MeasureFrame` (`folded_from`), `SelectionConfig` (four), `ChannelMeasurement`
+  (ten), `PlaneMeasurement` (`gain_source`), `LightCalOutcome` (`scale_divisor`, `gain_factor`, `ceiling`),
+  `ScaleResult` (`saturated`), `SelectionSide` (`clipped`, in place of `frames_saturation`);
+  `FitsArtifactError::Malformed`, `IntegrationError::Scale`, `XisfBounds::UpTo`.
 - **Library, star lists**: `fits_artifact::write_fits(path, whole, fits)` takes the frame's `whole` flag, and `read_fits`
   returns a `FitsArtifact` (`whole`, `fits`), not a `Vec<StarFit>`.
-- **Library, weights and normalization**: `common_flux`, `CommonOutcome`, `Usable` and the `COMMON_*` constants are gone
-  (`member_light`, `light_scale_spread`), and `MemberPlane` is `MemberFrame`; `ln::scale::relative_scale_against` and its
-  variants are gone; so are the seeds calibration, `SaturationMask`, the reference-frames saturation
-  map and `LnStarSelection::saturation` (`ln::clipped_stars`, `PreparedReferenceChannel::mark_clipped`),
-  `CleaningParams::low_clip`, and the `empty_as_nan` argument of `build_reference`.
+- **Library, weights**: `common_flux`, `CommonOutcome`, `Usable` and the `COMMON_*` constants are gone (`member_light`,
+  `light_scale_spread`); `MemberPlane` is `MemberFrame`; `Candidate` carries `ap` and `alone_px` in place of `mean`,
+  `ap_sum` and `ap_mean`; `pick_anchor` and `match_member` changed their types.
+- **Library, normalization**: gone are `relative_scale_against` and its variants, the seeds calibration, `SaturationMask`,
+  the reference-frames saturation map and `LnStarSelection::saturation` (`ln::clipped_stars` and
+  `PreparedReferenceChannel::mark_clipped` do its work), `LnScaleSeeds::ForcedDetection` and `NoFits`,
+  `ScaleResult::beta`, `LnFrameOutcome::channel_from_seeds`, `CleaningParams::low_clip`, and `max` and `plane_max` of the
+  tile types. `build_reference` loses `empty_as_nan`, `normalize_frame` loses `seeds_calibration`, `ln_fit_options` gains
+  `present`, and `relative_scale` and the builders of the prepared reference take `MeasureOptions` in place of a profile
+  and a star count.
 - **Library, reading**: `banded::PlaneKind` is `astroimage::stored::SampleKind`; `FitsInfo`, `probe_fits` and
   `fits_info_from_reader` are `astroimage::stored::{Reader, Layout}`. `LightCalInputs::scale_divisor`,
   `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone; `PreloadedPlane` and `FlatPrecal::MasterFrame` carry a
-  `scale`; `IntegrationError` gains `Scale`; `XisfBounds` gains `UpTo`, is no longer `Eq`, and its `attr` gives a `String`.
-- **Library, other**: `MeasureReport` loses `group_beta`, and `NormalizeReport` loses `calibration_frames`, `k`,
-  `reference_beta` and `reference_saturation`. `GroupInput` gains `psf_family`, `WeightInput` gains `kept`, and
-  `SelectionConfig`, `ChannelMeasurement` and `PlaneMeasurement` gain fields, so code that builds them field by field
-  names the new ones. The arguments of `build_reference`, `normalize_frame`, `relative_scale`, `ln_fit_options`,
-  `measure_plane_detailed`, `measure_planes_diagnosed`, `pick_anchor` and `match_member` changed.
+  `scale`; `XisfBounds` is no longer `Eq`, and its `attr` gives a `String`.
 - **Rust 1.96** is stated as the oldest compiler (`rust-version`).
 
 ### Changed

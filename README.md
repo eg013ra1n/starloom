@@ -141,7 +141,7 @@ Every command takes these:
 
 **Weights.** `stack --weights` takes `psfSignalWeight` (the default), `psfSnr`, `noise`, `formula`, `exposure`, `keyword` or `none`. It weighs again from the stored measurements; nothing is measured twice.
 
-**Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the SNR has no photon term, and a warning names the frames. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), so 0.25 e-/ADU of a 16-bit camera is `--gain 16384`.
+**Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the SNR has no photon term, and a warning names the frames. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), which is the camera's e-/ADU times 65535 for a 16-bit camera: 0.25 e-/ADU is `--gain 16383.75`.
 
 **Quote your globs** (`--dark 'darks/*.fits'`). The command then expands them the same way on every platform. An unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
 
@@ -213,7 +213,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 | ---- | ---- | ---- |
 | none | geometry, resampling, the FITS and XISF writers, light-calibration parameter types | nothing heavy |
 | `engine` | integration, light calibration, hot-pixel correction | `rustafits` |
-| `stack` | star measurement, registration, local normalization, rejection, drizzle, weights, the config | `engine`, `solvemyastro` |
+| `stack` | star measurement, registration, local normalization, rejection, drizzle, weights, the config | `engine`, `solvemyastro`, `postcard` |
 | `pipeline` | the working-folder stages behind the command (`master` to `stack`, and `run`) | `stack`, `toml`, `glob` |
 | `cli` | the `starloom` command, with its logs and history | `pipeline`, `clap`, `tracing-subscriber` |
 | `ts` | TypeScript type derives | `ts-rs` |

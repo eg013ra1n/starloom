@@ -422,11 +422,11 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 
 /// Measures `frames` (calibrated plain-FITS frames) and writes `<work>/measure/` ([module docs](self)).
 ///
-/// `cfg` is the effective config; the stage reads its `measurement` (the profile, the detection settings, the weight
+/// `cfg` is the effective config; the stage reads its `measurement` (the star limit, the detection threshold, the weight
 /// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in this
 /// order (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
-/// `gain` is `--gain`: the e- per calibrated unit every frame is measured with. Without it a frame's gain is
+/// `gain` is `--gain`, for every frame: e- per calibrated unit of a float file, e- per ADU of an integer one. Without it a frame's gain is
 /// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have none says so once.
 /// `stars_csv` adds a CSV of every accepted star per plane.
 ///
