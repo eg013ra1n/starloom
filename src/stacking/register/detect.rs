@@ -4,8 +4,9 @@
 //! # Trailed stars (Athenaeum #86)
 //!
 //! Registration asks nothing of a star's shape. A frame's own trailing (tracking, wind) is common to its stars, so it moves
-//! none of them against the others, and the map is fitted on their mutual places. What is no star (a galaxy, a satellite's
-//! trail, a blend) matches nothing in the other frame, and the RANSAC and the coverage gate are what refuse it. The cut
+//! none of them against the others, and the map is fitted on their mutual places. A galaxy or a blended pair sits on the sky
+//! and matches in the other frame as a star does; a satellite's trail or a cosmic ray matches nothing there, and the RANSAC
+//! drops it. The map itself is judged by its inliers, its coverage and its residual, never by the stars' shapes. The cut
 //! that stood here (0.8 of eccentricity) left an evenly trailed frame no stars at all: LDN 621 registered 28 of its 33
 //! frames with it and 33 without, M 4 12 of 28 and 28.
 //!
@@ -44,7 +45,8 @@ pub struct Star {
     /// Star flux in the plane's native normalized units (the fit's `signal` divided back by `ADU_SCALE`);
     /// the brightest-first sort key.
     pub flux: f64,
-    /// Fitted centroid σ per axis (px) when the fit gave one; `None` leaves the centroid unweighted.
+    /// The star's own width per axis (px, FWHM / 2.355) when the fit gave one, the measure of how well its centre is known;
+    /// `None` leaves the star unweighted.
     pub sigma: Option<(f64, f64)>,
 }
 

@@ -215,9 +215,8 @@ pub enum RegistrationGeometry {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
 pub struct DetectionConfig {
-    /// Smallest signal-to-noise ratio (unitless) a detected star must reach to be kept. On the detector path it is the
-    /// detector's aperture-photometry SNR, `flux / sqrt(flux + pi r^2 sigma^2)` (not a peak SNR); on the PSF-fit
-    /// path it is compared with `1 / residual` of the fit.
+    /// Smallest signal-to-noise ratio (unitless) a measured star must reach to be kept, read as `1 / residual` of its
+    /// fit: the star's peak over the fit's own noise, not the aperture SNR of the star list.
     pub min_snr: f32,
 }
 

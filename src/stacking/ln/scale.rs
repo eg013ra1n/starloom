@@ -1351,7 +1351,7 @@ fn map_seed_position(
 /// applied to the WARPED plane's own pixel value at a mapped seed position
 /// (native `[0, 1]` units — [`SATURATION`]) instead of a Measure fit's
 /// NATIVE `background + amplitude`. Measure's own acceptance already
-/// covers eccentricity/SNR on the native frame — what it cannot know is
+/// covers the star's SNR on the native frame — what it cannot know is
 /// whether the WARPED pixel at the mapped position is unusable (a
 /// registration shift walking a seed onto a brighter neighbour, or
 /// resampling landing on a hot/bad pixel), which would corrupt the fresh
