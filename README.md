@@ -33,11 +33,11 @@ Prebuilt binaries are on the [GitHub release page](https://github.com/eg013ra1n/
 Each archive holds the `starloom` binary, `LICENSE`, `README.md` and `CHANGELOG.md`. Check the download against its checksum, unpack it and put `starloom` on your `PATH`:
 
 ```
-shasum -a 256 -c starloom-0.3.0-aarch64-apple-darwin.tar.gz.sha256    # macOS; `sha256sum -c` on Linux
-tar -xzf starloom-0.3.0-aarch64-apple-darwin.tar.gz
+shasum -a 256 -c starloom-*-aarch64-apple-darwin.tar.gz.sha256    # macOS; `sha256sum -c` on Linux
+tar -xzf starloom-*-aarch64-apple-darwin.tar.gz
 ```
 
-On Windows, `certutil -hashfile starloom-0.3.0-x86_64-pc-windows-msvc.zip SHA256` prints the hash to compare with the `.sha256` file, and the archive unpacks with Explorer or `tar -xf`.
+On Windows, `certutil -hashfile starloom-<version>-x86_64-pc-windows-msvc.zip SHA256` prints the hash to compare with the `.sha256` file, and the archive unpacks with Explorer or `tar -xf`.
 
 The macOS binary is not signed, so macOS marks it as downloaded from the internet and refuses to start it. Clear the mark once:
 
@@ -47,7 +47,7 @@ xattr -d com.apple.quarantine ./starloom
 
 To build it yourself, `cargo install starloom --features cli --locked` installs it from crates.io. The binaries and that install are built with the release profile (`lto = "thin"`, `codegen-units = 4`, set in `Cargo.toml`) and the default target CPU: it is Athenaeum's release profile, and equality with Athenaeum is claimed for that profile only. Building and installing need nothing more; to run the tests of the crates.io tarball (`cargo test` in the unpacked crate), add `--features test-support`, because the self dev-dependency that enables it in a checkout is stripped when the crate is published. `starloom --version` and `starloom <command> --help` describe everything below in full.
 
-As a library, `starloom = "0.3"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.3", default-features = false, features = ["engine"] }`, with the features of the table above.
+As a library, `starloom = "0.4"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.4", default-features = false, features = ["engine"] }`, with the features of the table above.
 
 ### Commands
 
@@ -92,7 +92,7 @@ A stage builds each product beside its destination and renames it into place, an
 
 ### Formats and versions
 
-Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 5), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 3; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 4) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
+Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 5), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 4; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 5) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
 
 ### The cards
 
@@ -114,7 +114,7 @@ On the pixel path the command mirrors Athenaeum's run step for step. It differs 
 
 - one reference for every frame: a calibrated FITS you name (`--reference FILE`, inside or outside the frames) or `auto`, the best-weighted frame at register time. There is no two-pass reference pick, no plate-solve seed, no project grid and no `registration.geometry`; a frame Athenaeum rescues with the plate-solve seed can fail here, and `register` runs no star detection of its own: every frame's stars are read from its `measure` star list (a missing list is an error), and a reference outside the frames is measured on the fly with the stack's Measure options, its list written nowhere;
 - with fewer than three included frames `measure` and `register` warn and go on, where Athenaeum skips the group; `stack` still refuses to integrate fewer than three;
-- an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id; so does an exact weight tie in local normalization's seed-calibration frame selection (another sample can mean another scale);
+- an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id;
 - a Bayer drizzle needs the calibrated mosaics, which `calibrate` always keeps beside each debayered frame (`--keep-mosaic` is accepted and says it is implied), and is refused without them; no drizzle coverage map is written;
 - frames are ordered by DATE-OBS, then by input position; frame paths are compared as `Path`s on Linux and macOS, and on Windows without regard to letter case (the drive letter included) or to `/` against `\`: `D:\Lights\L_01.FITS` typed at one stage and `d:/lights/l_01.fits` at the next are one frame, and the manifest and the reports keep the spelling first recorded;
 - `run --reference FILE` needs the file to exist before calibration: give a calibrated frame, or use `auto`;
@@ -173,7 +173,7 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 | `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |
 | `LN_GRID_VERSION` (`stacking/ln/grid.rs`, the `.athln` `VERSION`) | 1 | `stack` | the `.athln` sidecar header |
 | `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 5 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
-| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 2 | base | nothing inside starloom; the caller marks its calibrated lights with it |
+| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 2 | base | the calibration stage hash (hash), and `SLM_LCV` on calibrated lights |
 | `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 10 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
 | `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 4 | `stack` | signal: enters no hash |
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
