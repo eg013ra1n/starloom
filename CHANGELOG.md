@@ -26,21 +26,31 @@ it; each frame's weight is read against one anchor frame; every file enters by i
 
 ### Breaking
 
+Fields and helpers that were reached only through a removed item are not listed one by one.
+
 - **Config keys removed**: `measurement.psfModel`, `seedSource`, `seedDetector`, `seedThreshold`, `seedPrefilter`,
-  `fitStars` and `detectionSigma`, and `normalization.local.psfModel`. A stored config that has them loads and the keys
+  `fitStars` and `detectionSigma`, and `normalization.local.psfModel` and
+  `normalization.local.starSelection.saturation`. A stored config that has them loads and the keys
   are dropped (a `seedThreshold` becomes the detection threshold when the file has none); `--set` of one is refused as an
   unknown key.
 - **Command line**: `--psf` is gone from `measure` and `run` (exit 2, an unknown argument). `--keep-mosaic` is accepted,
-  hidden, and warns that it is implied.
+  hidden, and warns that it is implied. `--gain` is in electrons per unit of the measured file's samples: per ADU for an
+  integer file, per calibrated unit for a float file (it was per ADU for both).
 - **File formats**: an `.athf` file or a `measure.json` of 0.3.0 is refused: run `starloom measure` again. The
   `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`. A figure a frame does not have is `null` or an
   empty cell, never 0.
 - **Library, measurement**: `measure_frame_pass1`, `measure_frame_pass2` and the pass-1 artifact, the group beta, seed
   sources, the `structure` and `prefilter` modules, `fit_stars`, `PsfModelTs` and `register::detect::detect_stars` are
-  gone. `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a config. `gain`, the frame
-  means and the master's and the drizzle's FWHM and eccentricity are `Option`.
+  gone. `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a config
+  (`MeasurementConfig::measure_options` is gone). `snr_gain` is now `gain`. `FrameMeasurement::mean_fwhm_px` and
+  `mean_eccentricity` are `mean_fwhm_px_measured` and `mean_eccentricity_measured` and give an `Option`; a channel's, a
+  master's and a drizzle's FWHM and eccentricity are `Option` too. Also gone: `register::detect::luminance`,
+  `pipeline::measure::pass1_path`, `config::clamp_detection_sigma` with the detection sigma, seed and fit-star constants.
+- **Library, star lists**: `fits_artifact::write_fits(path, whole, fits)` takes the frame's `whole` flag, and `read_fits`
+  returns a `FitsArtifact` (`whole`, `fits`), not a `Vec<StarFit>`.
 - **Library, weights and normalization**: `common_flux`, `CommonOutcome`, `Usable` and the `COMMON_*` constants are gone
-  (`member_light`, `light_scale_spread`); so are the seeds calibration, `SaturationMask`, the reference-frames saturation
+  (`member_light`, `light_scale_spread`), and `MemberPlane` is `MemberFrame`; `ln::scale::relative_scale_against` and its
+  variants are gone; so are the seeds calibration, `SaturationMask`, the reference-frames saturation
   map and `LnStarSelection::saturation` (`ln::clipped_stars`, `PreparedReferenceChannel::mark_clipped`),
   `CleaningParams::low_clip`, and the `empty_as_nan` argument of `build_reference`.
 - **Library, reading**: `banded::PlaneKind` is `astroimage::stored::SampleKind`; `FitsInfo`, `probe_fits` and
@@ -82,6 +92,7 @@ it; each frame's weight is read against one anchor frame; every file enters by i
 - **A calibrated light states its gain and its ceiling**: it keeps `EGAIN` and states `SLM_GAIN`, electrons per 1.0 of its
   own values (not after a flat applied without normalization), and `SLM_CEIL` when the camera clips under half scale.
   `measure` reads them. A frame with no gain source has no photon term.
+- **A multiplicative normalization leaves a frame whose location is zero or below as it is.**
 - **Local normalization**: stars the sensor clipped give no pair, by the mark `measure` made on the frame's own pixels; a
   frame is refitted only on the stars its scale uses (0.3.0 fitted all of them); star pairs that disagree are dropped at
   Chauvenet's limit, 0.5 (was 0.3); the reference marks a pixel no member covers NaN, never 0.

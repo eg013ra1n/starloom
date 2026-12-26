@@ -47,7 +47,7 @@ xattr -d com.apple.quarantine ./starloom
 
 To build it yourself, `cargo install starloom --features cli --locked` installs it from crates.io. The binaries and that install are built with the release profile (`lto = "thin"`, `codegen-units = 4`, set in `Cargo.toml`) and the default target CPU: it is Athenaeum's release profile, and equality with Athenaeum is claimed for that profile only. Building and installing need nothing more; to run the tests of the crates.io tarball (`cargo test` in the unpacked crate), add `--features test-support`, because the self dev-dependency that enables it in a checkout is stripped when the crate is published. `starloom --version` and `starloom <command> --help` describe everything below in full.
 
-As a library, `starloom = "0.3"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.3", default-features = false, features = ["engine"] }`, with the features of the table above.
+As a library, `starloom = "0.4"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.4", default-features = false, features = ["engine"] }`, with the features of the table above.
 
 ### Commands
 
@@ -92,7 +92,7 @@ A stage builds each product beside its destination and renames it into place, an
 
 ### Formats and versions
 
-Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 5), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 3; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 4) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
+Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 5), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 4; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 5) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
 
 ### The cards
 
