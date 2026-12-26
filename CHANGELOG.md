@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Each frame's weight is read against one anchor frame** (Athenaeum issue #82). The PSF-family weight read a frame's
+flux on the stars 90 % of the group had, at least 20 of them; a group of several framings or with cloud had none and kept
+each frame's own total, up to 45 % off. A frame's light is now the median ratio of its disc sums to the anchor's
+over the stars the two share, among those whose predicted light in the frame has SNR 20 or more. A frame sharing under 3
+stars is weighed as a not-measured frame and warned. `SNR_GAIN_VERSION` 4 (the gain is read at the anchor's candidate
+positions).
+
+Both frames of a pair are read in one disc with one sky ring: the first of the radii `4 x 2^(k/2)` px at or over 3 x the
+wider FWHM (a disc of each frame's own FWHM holds more of a soft frame's star, and the light followed the seeing, by
++7.7 % per pixel of FWHM on one rig). `.athf` version 5 holds the seven sums of every star (89 bytes a record; a version 4
+file is refused: run `starloom measure` again on the folder), the `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`,
+`MEASURE_STAGE_VERSION` 10. A star within the ring's radius of a frame's edge is not shared by that pair.
+
+- Gone: `common_flux`, `CommonOutcome`, `Usable`, `COMMON_MIN_STARS`, `COMMON_MIN_PRESENCE`, `COMMON_WARN_SHARE`,
+  `set_is_small_against_candidates`, `Candidate::mean`, the anchor-map warning.
+- New: `member_light`, `light_scale_spread`, `Candidate::ap` and `alone_px`; `match_member` returns the signals.
+
 **Local normalization leaves out the stars the sensor clipped** (Athenaeum issue #80). Measure marks a star that hit the
 sensor's limit on the frame's own pixels; the scale fit did not read the mark. It looked for clipped stars on the
 resampled plane, at 0.75 of the plane's maximum, where most of them no longer show. A star marked in the frame's list now
@@ -51,6 +68,10 @@ whose `refusedByReason` names one of the six reasons rustafits removed still ope
 
 **The frame-common star set no longer reads a blend-neighbour mark** (Athenaeum issue #56). rustafits removed
 `StarFlags::BLEND_NEIGHBOUR`. Nothing had set it, so no set and no weight moves.
+
+**rustafits' `MEASURE_VERSION` 16** (Athenaeum issue #83). A star of a Bayer mosaic carries the aperture sum in its
+`.athf` record (`ap_sum`), which was NaN; nothing here reads it yet, so no weight and no master moves. The measurement,
+registration and normalization stage hashes move with the version they fold; no stage golden checksum moved.
 
 **rustafits' `MEASURE_VERSION` 15** (Athenaeum issue #57). The star SNR reads the plane's noise correlation and the
 debayer's shot spreading again, on planes stated mixed or unknown. The measurement, registration and normalization stage

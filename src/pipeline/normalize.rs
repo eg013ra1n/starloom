@@ -56,6 +56,7 @@ use crate::pipeline::weights::{current_weights, subset_measure};
 use crate::pipeline::measure::athf_in;
 use crate::pipeline::{common_cards, config_hash, frame_stem, ln_runs, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage};
 use crate::resample::Interpolation;
+use crate::stacking::common_set;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::integrate::{GroupInput, StackFrame};
@@ -646,6 +647,17 @@ fn build(
             }
         }
         report.frames.push(row);
+    }
+    // A check for the log, never a gate (Athenaeum issue #82): a frame's light (the weights') and its LN scale are two
+    // readings of its transparency. `report.frames` is in `stack_frames`' order.
+    let readings: Vec<(f64, f64)> = report
+        .frames
+        .iter()
+        .zip(stack_frames.iter())
+        .filter_map(|(row, f)| Some((f.measurement.channels.first()?.common_tflux?, row.scale?)))
+        .collect();
+    if let Some(spread) = common_set::light_scale_spread(&readings) {
+        tracing::info!(count = readings.len(), light_scale_sd = spread, "ln: frame light against ln scale");
     }
     if aperture_shortfalls > 0 {
         let message = format!(

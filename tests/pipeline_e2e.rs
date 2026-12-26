@@ -2107,48 +2107,6 @@ fn doctor_fits(work: &Path, frame: &Path) {
     starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
 }
 
-/// Task 13x (review r1 finding 3): the reweigh passes "any member of the group is not whole" to the anchor's candidates.
-/// Frame 0 is the anchor (the sharpest, with the most stars); its stored list carries the block bit on its 100 brightest
-/// fits alone. With every member whole the candidates are all its voters; with frame 3 not whole (its measurement says so)
-/// they are the block's 100, so the set cannot grow past them.
-#[test]
-fn a_bound_member_gives_the_common_set_the_anchors_block() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = shifted_frames(&tmp.path().join("cal"));
-    let c = cfg();
-    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
-    // Frame 0 is the anchor: the most unsaturated stars, the sharpest.
-    let mut group = measured.clone();
-    for (k, f) in group.frames.iter_mut().enumerate() {
-        let ch = &mut f.measurement.as_mut().unwrap().channels[0];
-        if k == 0 {
-            ch.stars_unsaturated = 1.0e6;
-        } else {
-            ch.fwhm_px = ch.fwhm_px.map(|w| w + 5.0);
-        }
-    }
-    // The anchor's list: the block bit on the 100 brightest fits only (a list is stored brightest first).
-    let path = athf_path(&work, &frames[0], 0);
-    let mut artifact = read_fits(&path).unwrap();
-    assert!(artifact.fits.len() > 120, "{} fits", artifact.fits.len());
-    for f in artifact.fits.iter_mut().skip(100) {
-        f.flags = starloom::star_measure::StarFlags(f.flags.0 & !starloom::star_measure::StarFlags::BLOCK.0);
-    }
-    starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
-
-    let whole_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
-    let unbound = whole_group.common_stars[0].as_ref().unwrap().len();
-    assert!(unbound > 100, "every member whole: the anchor's voters are the candidates, the set holds {unbound}");
-
-    group.frames[3].measurement.as_mut().unwrap().channels[0].whole = false;
-    let bound_group = current_weights(&env.ctx(&work), &group, &registered, &c).unwrap();
-    let bound = bound_group.common_stars[0].as_ref().unwrap().len();
-    assert!((20..=100).contains(&bound), "one member not whole: the anchor's block is the candidates, the set holds {bound}");
-}
-
 #[test]
 fn registration_reads_every_frames_stored_list_whatever_the_plane_count() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2316,7 +2274,8 @@ fn the_reweigh_writes_the_common_set_terms_and_the_weights_of_the_members_only()
             continue;
         }
         let ch = &f.measurement.as_ref().unwrap().channels[0];
-        assert_eq!(ch.common_stars, Some(set));
+        // all the set but the stars near the frame's edge, whose ring at the pair's step leaves the plane
+        assert!(ch.common_stars.is_some_and(|n| n <= set && 10 * n > 9 * set), "{:?} of {set}", ch.common_stars);
         let (tflux, tmean) = (ch.common_tflux.unwrap(), ch.common_tmean_flux.unwrap());
         assert!(tflux > 0.0 && tmean > 0.0);
         // The PSF terms are the ones the common flux gives, in the channel's own units.
@@ -3826,7 +3785,9 @@ fn an_osc_group_builds_one_common_set_per_frame() {
         let m = f.measurement.as_ref().unwrap();
         assert_eq!(m.channels.len(), 3);
         for ch in &m.channels {
-            assert_eq!(ch.common_stars, Some(first.len()));
+            // all the set but the stars near the frame's edge, whose ring at the pair's step leaves the plane
+            assert!(ch.common_stars.is_some_and(|n| n <= first.len() && 10 * n > 9 * first.len()), "{:?}", ch.common_stars);
+            assert_eq!(ch.common_stars, m.channels[0].common_stars);
             assert_eq!(ch.common_tflux.map(f64::to_bits), m.channels[0].common_tflux.map(f64::to_bits));
             assert_eq!(ch.common_tmean_flux.map(f64::to_bits), m.channels[0].common_tmean_flux.map(f64::to_bits));
         }
@@ -4012,4 +3973,96 @@ fn an_old_local_normalization_config_with_a_psf_model_still_loads() {
     let local: starloom::stacking::integrate::LocalNormalizationConfig =
         serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 }, "scale": 512 })).unwrap();
     assert_eq!(local.scale, 512);
+}
+
+/// Athenaeum issue #82: every frame but the first lacks a different fifth of the field, so no star is on nine tenths of
+/// the frames. Each frame is still lit, by its ratio to the anchor over the stars the two share.
+#[test]
+fn register_lights_every_frame_when_no_star_is_on_all_of_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let cal = tmp.path().join("cal");
+    let gains = [1.0, 0.9, 0.8, 0.6, 1.0, 0.7];
+    let frames: Vec<PathBuf> = SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let stars: Vec<_> =
+                grid_stars().into_iter().enumerate().filter(|(n, _)| k == 0 || n % 5 != k - 1).map(|(_, s)| s).collect();
+            field_frame(&cal.join(format!("c_Light_{k:04}.fits")), &stars, dx, dy, gains[k], 40 + k as u64, &[])
+        })
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let light: Vec<f64> = report
+        .weights
+        .frames
+        .iter()
+        .map(|f| f.measurement.as_ref().unwrap().channels[0].common_tflux.expect("every frame is lit"))
+        .collect();
+    for k in 1..6 {
+        let got = light[k] / light[0];
+        assert!((got / gains[k] - 1.0).abs() < 0.04, "frame {k}: light {got} against {}", gains[k]);
+    }
+    assert!(report.weights.frames.iter().all(|f| f.included));
+}
+
+/// Athenaeum issue #82: twelve drawn frames of known light (1 down to 0.25), FWHM 2 to 5 px, two framings and a sky noise
+/// of 1 to 3 times, every star with a halo the seeing does not widen. Each frame's light against the anchor's is the drawn
+/// one within 3 %: the two frames of a pair are read in one disc.
+#[test]
+fn the_light_of_drawn_frames_with_a_halo_is_the_drawn_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let (w, h) = (768usize, 512usize);
+    // (light, FWHM px, sky noise, shift)
+    let drawn: Vec<(f64, f64, f64, (f64, f64))> = (0..12)
+        .map(|k| {
+            let light = 1.0 - 0.75 * f64::from(k) / 11.0;
+            let fwhm = [2.0, 3.0, 4.0, 5.0][(k % 4) as usize];
+            let noise = 0.0005 * f64::from(1 + k % 3);
+            let (dx, dy) = SHIFTS[(k % 6) as usize];
+            (light, fwhm, noise, if k >= 6 { (dx + 37.0, dy - 23.0) } else { (dx, dy) })
+        })
+        .collect();
+    let frames: Vec<PathBuf> = drawn
+        .iter()
+        .enumerate()
+        .map(|(k, &(light, fwhm, noise, (dx, dy)))| {
+            // the same flux at every width: a Moffat's flux goes as its peak times its width squared
+            let core: Vec<(f64, f64, f64)> = grid_stars().iter().map(|&(x, y, a)| (x + dx, y + dy, a * light * (4.0 / fwhm) * (4.0 / fwhm))).collect();
+            let mut data = starloom::test_support::moffat_stars_field(w, h, &core, fwhm, 4.0, 0.08);
+            // the halo: a Gaussian of sigma 5 px holding 20 % of the flux of a Moffat of FWHM 4 px (about 1.3 A F^2)
+            for &(x, y, a) in &grid_stars() {
+                let (x, y) = (x + dx, y + dy);
+                let peak = 0.2 * 1.3 * a * light * 16.0 / (std::f64::consts::TAU * 25.0);
+                for py in (y as i64 - 22).max(0)..(y as i64 + 23).min(h as i64) {
+                    for px in (x as i64 - 22).max(0)..(x as i64 + 23).min(w as i64) {
+                        let d2 = (px as f64 - x).powi(2) + (py as f64 - y).powi(2);
+                        data[py as usize * w + px as usize] += (peak * (-d2 / 50.0).exp()) as f32;
+                    }
+                }
+            }
+            starloom::test_support::add_noise(&mut data, noise as f32, 300 + k as u64);
+            let dir = tmp.path().join("cal");
+            std::fs::create_dir_all(&dir).unwrap();
+            write_f32(&dir.join(format!("c_Light_{k:04}.fits")), w, h, &data, &[])
+        })
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let light: Vec<f64> = report
+        .weights
+        .frames
+        .iter()
+        .map(|f| f.measurement.as_ref().unwrap().channels[0].common_tflux.expect("a light"))
+        .collect();
+    for (k, (got, d)) in light.iter().zip(&drawn).enumerate() {
+        let ratio = got / light[0];
+        assert!((ratio / d.0 - 1.0).abs() < 0.03, "frame {k} (FWHM {}): {ratio} against {}", d.1, d.0);
+    }
 }

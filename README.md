@@ -167,19 +167,19 @@ A stage version is a public constant. A change to a stage's output bits bumps th
 
 | Constant | Value | Layer | Enters |
 | ---- | ---- | ---- | ---- |
-| `ALIGN_VERSION` (`stacking/register/align.rs`) | 2 | `stack` | the registration stage hash, and the key of a host's reference pick (Athenaeum's two-pass pick) |
+| `ALIGN_VERSION` (`stacking/register/align.rs`) | 3 | `stack` | the registration stage hash, and the key of a host's reference pick (Athenaeum's two-pass pick) |
 | `LN_MODEL_VERSION` (`stacking/ln/mod.rs`) | 10 | `stack` | the normalization stage hash (hash) |
-| `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 3 | `stack` | the group statistics and the run summary |
+| `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 4 | `stack` | the group statistics and the run summary |
 | `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |
 | `LN_GRID_VERSION` (`stacking/ln/grid.rs`, the `.athln` `VERSION`) | 1 | `stack` | the `.athln` sidecar header |
-| `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 4 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
-| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 1 | base | nothing inside starloom; the caller marks its calibrated lights with it |
-| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 6 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
-| `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | signal: enters no hash |
+| `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 5 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
+| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 2 | base | nothing inside starloom; the caller marks its calibrated lights with it |
+| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 10 | `stack` | the measurement, registration and normalization hashes when not 1 (hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
+| `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 4 | `stack` | signal: enters no hash |
 | `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
 | `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
-| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 5, 1, 1, 3 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 to 4 too; `normalize.json` also reads the older versions) |
-| `MEASURE_VERSION` | 15 | lives in `rustafits` | star measurement; unchanged by starloom |
+| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1, 5, 1, 1, 4 | `pipeline` | the tag of the working-folder file each names; a file by another version is refused (`measure.json` of version 1 to 4 too; `normalize.json` also reads the older versions) |
+| `MEASURE_VERSION` | 16 | lives in `rustafits` | star measurement; unchanged by starloom |
 
 A change that moves a stage's bytes bumps the stage's version in the same change; the stage goldens below are what notices when it does not.
 
@@ -220,7 +220,13 @@ The hot-pixel map (a threshold of `median + k · 1.4826 · MAD` over a master da
 | The design weights of the star limit's sample, which the frame's sums and the gross trail bar's streak share read | Horvitz, D. G., Thompson, D. J. (1952). A Generalization of Sampling Without Replacement From a Finite Universe. Journal of the American Statistical Association 47, 663. [doi:10.1080/01621459.1952.10483446](https://doi.org/10.1080/01621459.1952.10483446) |
 | The ring census (a star far out of focus is the pupil's image, a ring with a dark core), which the gross defocus bar reads | Tokovinin, A., Heathcote, S. (2006). DONUT: Measuring Optical Aberrations from a Single Extrafocal Image. Publications of the Astronomical Society of the Pacific 118, 1165. [doi:10.1086/506972](https://doi.org/10.1086/506972) |
 
-The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow math reference §1, and the weight reads the frame-common star set described in `src/stacking/common_set.rs`.
+The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow math reference §1, and the weight reads each frame's flux against one anchor frame (`src/stacking/common_set.rs`), by the methods of the next table.
+
+| What it gives us | Paper |
+| ---- | ---- |
+| A frame's scale as the median flux ratio of its reference stars | Annis, J., Soares-Santos, M., Strauss, M. A., Becker, A. C., Dodelson, S., Fan, X., Gunn, J. E., Hao, J., Ivezic, Z., Jester, S., Jiang, L., Johnston, D. E., Kubo, J. M., Lampeitl, H., Lin, H., Lupton, R. H., Miknaitis, G., Seo, H.-J., Simet, M., Yanny, B. (2014). The Sloan Digital Sky Survey Coadd: 275 deg2 of deep SDSS imaging on Stripe 82. The Astrophysical Journal 794, 120. [doi:10.1088/0004-637X/794/2/120](https://doi.org/10.1088/0004-637X/794/2/120) |
+| Weighing a frame by its flux scale, noise and star size; the flux in an aperture that holds the star | Zackay, B., Ofek, E. O. (2017). How to COAAD images. I. Optimal source detection and photometry of point sources using ensembles of images. The Astrophysical Journal 836, 187. [doi:10.3847/1538-4357/836/2/187](https://doi.org/10.3847/1538-4357/836/2/187) |
+| Why a star counts by its predicted light, never by its own noisy one | Hogg, D. W., Turner, E. L. (1998). A maximum likelihood method to improve faint-source flux and color estimates. Publications of the Astronomical Society of the Pacific 110, 727. [doi:10.1086/316173](https://doi.org/10.1086/316173) |
 
 The gross trail bar's cover (the share of the field's 8 × 8 cells in which the streaks are the majority, so a satellite or a comet's tail does not make a frame trailed) has no paper; it is a count over equal areas, and the published test for streaks on one line, the Hough transform (Duda, R. O., Hart, P. E. (1972). Use of the Hough transformation to detect lines and curves in pictures. Communications of the ACM 15, 11. [doi:10.1145/361237.361242](https://doi.org/10.1145/361237.361242)), was not needed by the data.
 

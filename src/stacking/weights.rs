@@ -701,7 +701,7 @@ pub fn select_frames(
 }
 
 /// [`select_frames`] with the weight gate deferred (Plan D D1w, ruling PD-5): the PSF-family weights are recomputed on the
-/// frame-common star set at the end of Register, and the 5 % floor ([`weight_gate`]) is applied to THAT weight, so this
+/// anchor star set at the end of Register, and the 5 % floor ([`weight_gate`]) is applied to THAT weight, so this
 /// early pass refuses a weight of zero only, with its own reason ("weight 0: no PSF signal"). Every other check and
 /// reason is [`select_frames`]'s.
 pub fn select_frames_deferring_weight_gate(
@@ -773,7 +773,7 @@ pub fn selection_drop(
 
 /// The weight floor of [`select_frames`] (spec §4.2): why a frame's normalized weight is below
 /// `SelectionConfig::min_weight_fraction` of the group maximum, `None` when it clears the floor. Factored out so the run
-/// can apply the same floor, with the same text, to the frame-common weight after Register (Plan D D1w, PD-5).
+/// can apply the same floor, with the same text, to the anchor-compared weight after Register (Plan D D1w, PD-5).
 pub fn weight_gate(w: &FrameWeight, cfg: &SelectionConfig) -> Option<String> {
     (w.normalized_mean < cfg.min_weight_fraction).then(|| {
         format!(
@@ -845,7 +845,7 @@ impl NoReference {
     }
 }
 
-/// The scale a frame that is no member of the frame-common star set is weighed on (Athenaeum issue #38): per channel, the
+/// The scale a frame that is no member of the anchor star set is weighed on (Athenaeum issue #38): per channel, the
 /// median over the members of their set weight over their Measure-time weight (raw values), and the members' maximum
 /// set weight. Built by [`NotMeasuredScale::of_members`]; read by [`NotMeasuredScale::weigh`].
 #[derive(Debug, Clone, PartialEq)]
@@ -859,7 +859,7 @@ pub struct NotMeasuredScale {
 
 impl NotMeasuredScale {
     /// The scale of one group's members: `measure_time[k]` is member `k`'s weight as Measure gave it, `set[k]` its weight
-    /// recomputed on the frame-common set ([`compute_group_weights`] over the members, so a gross member weighs 0 and sets
+    /// recomputed on the anchor star set ([`compute_group_weights`] over the members, so a gross member weighs 0 and sets
     /// no maximum). Both in the members' order.
     pub fn of_members(measure_time: &[&FrameWeight], set: &[FrameWeight]) -> NotMeasuredScale {
         let nch = set.iter().map(|w| w.channels.len()).max().unwrap_or(0);
@@ -921,7 +921,7 @@ fn deferred_weight_gate(w: &FrameWeight, _cfg: &SelectionConfig) -> Option<Strin
 }
 
 /// Whether `mode`'s weight gate is deferred to the end of Register (Plan D D1w, PD-5): the PSF family, whose weights
-/// are recomputed on the frame-common star set. Every other mode is selected as before and its weights are never
+/// are recomputed on the anchor star set. Every other mode is selected as before and its weights are never
 /// recomputed; its groups still get the set, for the SNR gain (Plan D DF-c, PD-19 b).
 pub fn defers_weight_gate(mode: WeightMode) -> bool {
     matches!(mode, WeightMode::PsfSignalWeight | WeightMode::PsfSnr)
@@ -2017,7 +2017,7 @@ mod tests {
         assert_eq!(r[4], None);
     }
 
-    /// Plan D D1w, PD-5: under a PSF-family mode stage 3 defers the 5 % floor to the frame-common weight and refuses only a
+    /// Plan D D1w, PD-5: under a PSF-family mode stage 3 defers the 5 % floor to the anchor-compared weight and refuses only a
     /// weight of zero, with its own reason (the fraction text would be wrong: nothing here was compared to a maximum
     /// that means anything yet). Every other filter and the other reasons are as in [`select_frames`].
     #[test]

@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(b["registrationBlock"]["stars"], serde_json::json!(2000));
         assert_eq!(c, b, "the limit is the only difference");
         assert_eq!(a["measureStageVersion"], serde_json::json!(MEASURE_STAGE_VERSION));
-        assert_eq!(a["fitsArtifactVersion"], serde_json::json!(4));
+        assert_eq!(a["fitsArtifactVersion"], serde_json::json!(5));
         // The weighting is not folded: it never re-measures.
         let mut weighted = base.clone();
         weighted.measurement.weight_mode = WeightMode::PsfSnr;

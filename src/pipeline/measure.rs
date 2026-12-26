@@ -314,7 +314,7 @@ fn csv_field(text: &str) -> String {
 }
 
 /// The columns of a per-star CSV, in order: every [`StarFit`] field (`flags` as the `.athf` byte, then its names).
-const STAR_COLUMNS: [&str; 22] = [
+const STAR_COLUMNS: [&str; 28] = [
     "x",
     "y",
     "background",
@@ -333,7 +333,13 @@ const STAR_COLUMNS: [&str; 22] = [
     "sky_ring_sigma",
     "sky_ring_n",
     "snr",
-    "ap_sum",
+    "ap0",
+    "ap1",
+    "ap2",
+    "ap3",
+    "ap4",
+    "ap5",
+    "ap6",
     "hfr",
     "flags",
     "flag_names",
@@ -343,7 +349,7 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
     let mut text = STAR_COLUMNS.join(",");
     text.push('\n');
     for f in fits {
-        let row = [
+        let mut row = vec![
             num(f.x),
             num(f.y),
             num(f.background),
@@ -362,11 +368,13 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
             num(f.sky_ring_sigma),
             f.sky_ring_n.to_string(),
             num(f.snr),
-            num(f.ap_sum),
+        ];
+        row.extend(f.ap.map(num));
+        row.extend([
             num(f.hfr),
             f.flags.0.to_string(),
             f.flags.names().join("|"),
-        ];
+        ]);
         text.push_str(&row.join(","));
         text.push('\n');
     }
@@ -873,7 +881,7 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
         // A gross frame sets no maximum and weighs 0 (`compute_group_weights`), so it never floors a healthy frame.
         let w = compute_group_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()], &cfg.selection);
         let manual = vec![false; inputs.len()];
-        // The PSF family's 5 % floor is applied to the frame-common weight after registration; here only a weight of zero
+        // The PSF family's 5 % floor is applied to the anchor-compared weight after registration; here only a weight of zero
         // is refused.
         let sel = if defers_weight_gate(mode) {
             select_frames_deferring_weight_gate(&inputs, &w, &manual, &cfg.selection)

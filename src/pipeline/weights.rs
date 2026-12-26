@@ -1,7 +1,7 @@
 //! The weights a stage stacks with: Athenaeum's reweigh, over the stored measurements and the stored transforms.
 //!
 //! Measure weighs every frame on its own measurement. Under the PSF family the weight that counts is the one read on
-//! the stars every member has in common, which needs the registration maps: each member's `.athf` star fits are
+//! the stars it shares with the group's anchor, which needs the registration maps: each member's `.athf` star fits are
 //! matched through its own map, no pixel is read. [`current_weights`] is that step (`reweigh_groups` in Athenaeum's
 //! run) for one group: it takes the stored measurements through [`finish`] under the caller's config, checks that
 //! every frame the config includes has a transform, and reweighs. `register`, `normalize` and `stack` each call it,
@@ -33,9 +33,6 @@ use crate::stacking::psf_signal::{self, StarFit};
 use crate::stacking::run_helpers::map_scale;
 use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, NotMeasuredScale, WeightInput};
 
-/// `reason` of a fallback names "under 20 common stars"; the count it names is the module's.
-const _: () = assert!(common_set::COMMON_MIN_STARS == 20);
-
 /// The frames of `measure` that are among `frames`, in `measure`'s order (the pipeline's frame order, P2-R10): the
 /// report a command works on when it was given a subset. A frame with no row in `measure` is an error naming it and
 /// `starloom measure`.
@@ -53,47 +50,32 @@ pub fn subset_measure(measure: &MeasureReport, frames: &[PathBuf]) -> Result<Mea
     Ok(out)
 }
 
-/// Why a group keeps its Measure-time weight inputs (ruling PD-6). Nothing here is per frame, and nothing per plane: the
-/// group has one set (spec 5.4).
+/// Why a group keeps its Measure-time weight inputs (ruling PD-6). Nothing here is per plane: the group has one anchor.
 #[derive(Debug, Clone, PartialEq)]
 enum Fallback {
-    /// Fewer than `COMMON_MIN_STARS` stars are common to the members.
-    TooFewStars(usize),
     /// This member has no readable `.athf` (or no measurement).
     MissingFits(usize),
     /// No member at or above the median star count has a FWHM, so there is no anchor.
     NoAnchor,
-    /// The match table did not fit the candidates: a wiring bug of this module, never a property of the sky.
-    MalformedTable,
 }
 
 impl Fallback {
     /// The text of the fallback warning.
     fn reason(&self) -> &'static str {
         match self {
-            Fallback::TooFewStars(_) => "under 20 common stars",
             Fallback::MissingFits(_) => "member without a readable .athf",
             Fallback::NoAnchor => "no anchor",
-            Fallback::MalformedTable => "match table malformed",
-        }
-    }
-
-    /// The set size when one was counted, else 0.
-    fn common_stars(&self) -> usize {
-        match self {
-            Fallback::TooFewStars(n) => *n,
-            _ => 0,
         }
     }
 }
 
-/// The group's set after the match: the set and every member's flux over it, or why there is none.
+/// The group's members read against the anchor: the anchor's candidates and every member's light, or why there is none.
 enum FrameOutcome {
     Measured {
+        /// The anchor's candidate stars in group coordinates (the SNR gain's stars).
         positions: Vec<(f64, f64)>,
-        per_member: Vec<common_set::CommonFlux>,
-        /// The anchor's candidate stars the set was drawn from: the denominator of the anchor-map warning (PD-39).
-        candidates: usize,
+        /// Each member's light, in member order; `None` for a member that shares under three stars with the anchor.
+        light: Vec<Option<common_set::CommonFlux>>,
     },
     Fallback(Fallback),
 }
@@ -111,7 +93,7 @@ fn read_member_fits(fits_root: &Path, file: &Path) -> Option<Vec<StarFit>> {
     }
 }
 
-/// The frame's list as the common set reads it: its stored figures and `.athf` fits. A frame that is not measured has no
+/// The frame's list as the anchor comparison reads it: its stored figures and `.athf` fits. A frame that is not measured has no
 /// FWHM and so no `MemberFrame`: `None`.
 fn member_frame<'a>(ch: &ChannelMeasurement, fits: &'a [StarFit], map: &'a PixelMap) -> Option<common_set::MemberFrame<'a>> {
     Some(common_set::MemberFrame {
@@ -124,11 +106,9 @@ fn member_frame<'a>(ch: &ChannelMeasurement, fits: &'a [StarFit], map: &'a Pixel
     })
 }
 
-/// The common set of the group and every member's flux over it: the anchor's candidates, then each member's match
-/// through its own stored map, one member's fits resident at a time (`frame_outcome` of Athenaeum's reweigh, reading the
-/// `.athf` files of `fits_root`, the folder of the measurement report in use). One set per FRAME: an OSC frame's three
-/// channels share its one list, so the group has one set. A frame that is not measured (no FWHM) is no member of the set (its few
-/// voters would count against the set's presence): it has no list to match.
+/// Every member's light against the anchor: the anchor's candidates, then each member read through its own stored map,
+/// one member's fits resident at a time (`frame_outcome` of Athenaeum's reweigh, reading the `.athf` files of
+/// `fits_root`, the folder of the measurement report in use). One list per FRAME: an OSC frame's three channels share it.
 fn frame_outcome(
     ctx: &Ctx<'_>,
     fits_root: &Path,
@@ -139,8 +119,6 @@ fn frame_outcome(
 ) -> Result<FrameOutcome> {
     let channel_of = |k: usize| frames[members[k]].measurement.as_ref()?.channels.first();
     let missing = |k: usize| FrameOutcome::Fallback(Fallback::MissingFits(members[k]));
-    // When any member binds (its list is not whole), the candidates and the warning share use the anchor's block.
-    let group_binds = (0..members.len()).any(|k| channel_of(k).is_some_and(|ch| !ch.whole));
 
     let cands = {
         let Some(ch) = channel_of(anchor) else {
@@ -152,9 +130,9 @@ fn frame_outcome(
         let Some(frame) = member_frame(ch, &fits, maps[anchor]) else {
             return Ok(FrameOutcome::Fallback(Fallback::NoAnchor));
         };
-        common_set::candidates(&frame, group_binds)
+        common_set::candidates(&frame)
     };
-    let mut usable = Vec::with_capacity(members.len());
+    let mut light = Vec::with_capacity(members.len());
     for k in 0..members.len() {
         // Between members: the group's members' `.athf` reads are the longest stretch of the reweigh.
         ctx.check_cancelled()?;
@@ -164,21 +142,9 @@ fn frame_outcome(
         let Some(fits) = read_member_fits(fits_root, &frames[members[k]].file) else {
             return Ok(missing(k));
         };
-        usable.push(match member_frame(ch, &fits, maps[k]) {
-            Some(frame) => common_set::match_member(&cands, &frame),
-            None => vec![None; cands.len()],
-        });
+        light.push(member_frame(ch, &fits, maps[k]).and_then(|frame| common_set::member_light(&cands, &frame)));
     }
-    Ok(match common_set::common_flux(&cands, &usable, anchor) {
-        common_set::CommonOutcome::Measured { positions, per_member } => {
-            FrameOutcome::Measured { positions, per_member, candidates: cands.len() }
-        }
-        common_set::CommonOutcome::TooFewStars { stars } => FrameOutcome::Fallback(Fallback::TooFewStars(stars)),
-        common_set::CommonOutcome::MalformedTable => {
-            tracing::error!(candidates = cands.len(), members = usable.len(), "weights: common-set match table malformed");
-            FrameOutcome::Fallback(Fallback::MalformedTable)
-        }
-    })
+    Ok(FrameOutcome::Measured { positions: cands.iter().map(|c| (c.x, c.y)).collect(), light })
 }
 
 /// The weights `cfg` gives the frames of `measure` once they sit on `register`'s transforms: [`finish`] over the stored
@@ -189,7 +155,7 @@ fn frame_outcome(
 /// working folder's own).
 ///
 /// Under the PSF family every member's weight is recomputed on the stars the members have in common and the weight
-/// floor that Measure deferred is applied to it. In every mode the common set is built and returned in the report, for
+/// floor that Measure deferred is applied to it. In every mode the anchor comparison is built and returned in the report, for
 /// the SNR gain. The reweigh never re-admits an excluded frame. A frame that registration failed on is excluded under
 /// `selection.exclude_on_registration_failure` and is an error otherwise.
 ///
@@ -213,7 +179,7 @@ pub fn current_weights(
 /// A manual pin stays in the stack: when `named` (the reference the user named, when they named one) is a frame of
 /// `finished` that the selection left out, it is included again, with no reason and a warning, as stage 4 of
 /// Athenaeum's run forces its manual reference in (`run/reference.rs`: `included = true`, `reason = None`, "kept despite
-/// selection"). `register` and [`current_weights`] both call it right after [`finish`], so the common set, the members'
+/// selection"). `register` and [`current_weights`] both call it right after [`finish`], so the anchor comparison, the members'
 /// weights and the stack see the same frames. A frame with no measurement cannot be weighed, so it cannot be kept: that
 /// is an error naming it, as Athenaeum refuses a manual reference whose calibrated file is missing.
 pub(crate) fn keep_named_reference(ctx: &Ctx<'_>, finished: &mut MeasureReport, named: Option<&Path>) -> Result<()> {
@@ -278,7 +244,7 @@ pub(crate) fn weigh(
     let mut report = WeightsReport::new(settings);
 
     // The members: included, measured (ten voters or more), weighed, registered. A frame under ten voters is no member of
-    // the common set (its few voters would count against the set's presence); under the PSF family it is weighed apart
+    // the anchor comparison (it has no FWHM to match at); under the PSF family it is weighed apart
     // (issue #38), as Athenaeum's reweigh does.
     let members: Vec<usize> = finished
         .frames
@@ -313,8 +279,9 @@ pub(crate) fn weigh(
     Ok(report)
 }
 
-/// `reweigh_group` for the one group: the anchor, the frame's one common set, the PSF family's weights over it and the
-/// deferred floor. The frames of `finished` are updated in place and the sets land in `report`.
+/// `reweigh_group` for the one group: the anchor, every member's light against it, the PSF family's weights over the
+/// lit members and the deferred floor. The frames of `finished` are updated in place and the anchor's stars land in
+/// `report`.
 #[allow(clippy::too_many_arguments)]
 fn reweigh(
     ctx: &Ctx<'_>,
@@ -327,8 +294,8 @@ fn reweigh(
     cfg: &AlgorithmConfig,
     report: &mut WeightsReport,
 ) -> Result<()> {
-    // PD-19 b: the set is built in every mode; the channel writes and the weights (phases 2 and 3 below) are the PSF
-    // family's.
+    // PD-19 b: the anchor's stars are read in every mode; the channel writes and the weights (phases 2 and 3 below) are
+    // the PSF family's.
     let psf_family = defers_weight_gate(cfg.measurement.weight_mode);
     let fits_root = finished.fits_root(ctx.work_dir);
 
@@ -367,16 +334,43 @@ fn reweigh(
     };
     let anchor_file = anchor.map(|a| finished.frames[members[a]].file.clone());
 
-    // Phase 2: record the outcome. Every channel of a frame carries the frame's one set and its one PSF-family weight;
+    // Phase 2: record the outcome. Every channel of a frame carries the frame's one light and its one PSF-family weight;
     // the group's `common_stars` record keeps one entry per plane for the consumers that index it by plane.
-    let any_measured = matches!(outcome, FrameOutcome::Measured { .. });
-    let mut paired: Option<Vec<usize>> = None;
+    // `members` become the frames weighed on their light; a member with none joins the not-measured frames.
+    let mut members = members.to_vec();
+    let mut sparse = sparse.to_vec();
+    let mut paired: Vec<usize> = Vec::new();
     let set: Option<Vec<(f64, f64)>> = match outcome {
-        FrameOutcome::Measured { positions, per_member, candidates } => {
-            let stars = positions.len();
+        FrameOutcome::Measured { positions, light } => {
+            let mut shared: Vec<usize> = light.iter().flatten().map(|l| l.paired).collect();
+            shared.sort_unstable();
+            tracing::info!(
+                anchor = anchor_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                candidates = positions.len(),
+                count = members.len(),
+                unlit = members.len() - shared.len(),
+                shared_least = shared.first().copied().unwrap_or(0),
+                shared_median = shared.get(shared.len() / 2).copied().unwrap_or(0),
+                "weights: shared stars"
+            );
             if psf_family {
-                for (&i, cf) in members.iter().zip(&per_member) {
-                    let Some(m) = finished.frames[i].measurement.as_mut() else { continue };
+                let mut lit = Vec::with_capacity(members.len());
+                for (i, cf) in std::mem::take(&mut members).into_iter().zip(&light) {
+                    let frame = &mut finished.frames[i];
+                    let Some(m) = frame.measurement.as_mut() else { continue };
+                    let Some(cf) = cf else {
+                        m.channels.iter_mut().for_each(|ch| ch.common_stars = Some(0));
+                        sparse.push(i);
+                        // With no lit member at all the group is told once, after the loop.
+                        if !shared.is_empty() {
+                            tracing::warn!(path = %frame.file.display(), "weights: no star shared with the anchor");
+                            warn_user(ctx, &format!(
+                                "{}: under 3 stars shared with the anchor frame; weighed as a frame that was not measured",
+                                frame.file.display()
+                            ));
+                        }
+                        continue;
+                    };
                     // The weight is read once per frame, on the list's own noise (the green sites' for an OSC frame), and
                     // written to every channel (spec 5.4). All native units: the estimators are scale-invariant.
                     let (noise, m_star) = m.channels.first().map_or((0.0, 0.0), |c| (c.list_noise, c.list_m_star));
@@ -384,61 +378,46 @@ fn reweigh(
                     for ch in &mut m.channels {
                         ch.common_tflux = Some(cf.tflux);
                         ch.common_tmean_flux = Some(cf.tmean_flux);
-                        ch.common_stars = Some(stars);
+                        ch.common_stars = Some(cf.paired);
                         ch.psf_signal_weight = weight;
                         ch.psf_snr = snr;
                     }
+                    lit.push(i);
+                    paired.push(cf.paired);
                 }
-            }
-            paired = Some(per_member.iter().map(|cf| cf.paired).collect());
-            tracing::info!(
-                anchor = anchor_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-                common_stars = stars,
-                candidates,
-                count = members.len(),
-                "weights: frame-common star set"
-            );
-            // PD-39: candidates enter group coordinates through the anchor's one registration map, so an error of that
-            // map larger than the match radius takes a star out of every member at once.
-            if common_set::set_is_small_against_candidates(stars, candidates) {
-                tracing::warn!(
-                    common_stars = stars,
-                    candidates,
-                    "weights: common set far under the anchor's candidates; the anchor's registration map may be wrong"
-                );
+                members = lit;
+                if shared.is_empty() {
+                    tracing::warn!(candidates = positions.len(), fallback = "measure_time", "weights: no frame shares stars with the anchor");
+                    warn_user(ctx, "no frame shares 3 stars with the anchor frame; the weights keep the Measure-time values");
+                }
             }
             Some(positions)
         }
         FrameOutcome::Fallback(f) => {
-            tracing::warn!(
-                common_stars = f.common_stars(),
-                fallback = "measure_time",
-                reason = f.reason(),
-                "weights: no frame-common star set"
-            );
+            tracing::warn!(fallback = "measure_time", reason = f.reason(), "weights: frames not read against an anchor");
             // Outside the PSF family the group has no weights to keep (they are Measure's either way): what it loses is
             // the SNR gain.
             let consequence = if psf_family { "its weights keep the Measure-time values" } else { "its SNR gain is not measured" };
             let named = match &f {
                 Fallback::MissingFits(i) => format!(" ({}; {})", f.reason(), finished.frames[*i].file.display()),
-                _ => format!(" ({})", f.reason()),
+                Fallback::NoAnchor => format!(" ({})", f.reason()),
             };
-            warn_user(ctx, &format!("no frame-common star set{named}; {consequence}"));
+            warn_user(ctx, &format!("no frame could be read against an anchor{named}; {consequence}"));
             None
         }
     };
-    // The record stays whenever this phase ran: a group whose set fell back reaches integrate as `Some([None, ...])`, a
+    let any_measured = set.is_some() && !members.is_empty();
+    // The record stays whenever this phase ran: a group that fell back reaches integrate as `Some([None, ...])`, a
     // fallback that warns, so an empty list means "never reweighed" and nothing else.
     report.common_stars = vec![set; nch];
-    let paired_by_plane: Vec<Option<Vec<usize>>> = vec![paired; nch];
     if !psf_family {
         // PD-19 b: Measure's weights and its floor stand as they are (PD-5).
         return Ok(());
     }
 
-    // Phase 3: the weights over the members, and the floor that Measure deferred. A group whose set fell back keeps the
-    // weights Measure gave it, on its one scale (PD-6); the floor runs on them. Otherwise the members' weights are
-    // recomputed from the frame's one set and normalized over the members.
+    // Phase 3: the weights over the lit members, and the floor that Measure deferred. A group that fell back keeps the
+    // weights Measure gave it, on its one scale (PD-6); the floor runs on them. Otherwise the lit members' weights are
+    // recomputed from their light and normalized over them.
     let recomputed: Option<Vec<FrameWeight>> = any_measured.then(|| {
         let inputs: Vec<WeightInput> = members
             .iter()
@@ -469,19 +448,19 @@ fn reweigh(
     let pinned: Option<&Path> = transforms.reference_pinned.then_some(transforms.reference.as_path());
     for (k, w) in weights.into_iter().enumerate() {
         let i = members[k];
-        for (plane, paired) in paired_by_plane.iter().enumerate() {
-            if let (Some(paired), Some(weight)) = (paired, w.normalized.get(plane)) {
-                tracing::debug!(path = %finished.frames[i].file.display(), plane, paired_stars = paired[k], weight = *weight, "frame reweighed");
+        if let Some(&stars) = paired.get(k) {
+            for (plane, &weight) in w.normalized.iter().enumerate() {
+                tracing::debug!(path = %finished.frames[i].file.display(), plane, paired_stars = stars, weight, "frame reweighed");
             }
         }
         let gate = weight_gate(&w, &cfg.selection);
         finished.frames[i].weight = Some(w);
         apply_weight_floor(ctx, &mut finished.frames[i], gate, pinned);
     }
-    weigh_not_measured(ctx, finished, sparse, scale.as_ref(), pinned, cfg);
+    weigh_not_measured(ctx, finished, &sparse, scale.as_ref(), pinned, cfg);
     // One scale per weights table (PD-6): a frame the reweigh did not weigh carries no weight.
     if any_measured {
-        let member_set: HashSet<usize> = members.iter().chain(sparse).copied().collect();
+        let member_set: HashSet<usize> = members.iter().chain(&sparse).copied().collect();
         for (i, f) in finished.frames.iter_mut().enumerate() {
             if !member_set.contains(&i) {
                 f.weight = None;
@@ -506,8 +485,8 @@ fn apply_weight_floor(ctx: &Ctx<'_>, frame: &mut MeasureFrame, gate: Option<Stri
 }
 
 /// `weigh_not_measured` of Athenaeum's reweigh: weighs the included, not-measured frames of a PSF-family group (issue #38)
-/// on the members' scale when the group has a set (`scale`), at their Measure-time weight when it fell back or has no
-/// member (`None`); then the floor and the named-reference exception, as for a member. One `info!` names the frames.
+/// on the members' scale when the group has lit members (`scale`), at their Measure-time weight when it fell back or has
+/// none (`None`); then the floor and the named-reference exception, as for a member. One `info!` names the frames.
 fn weigh_not_measured(
     ctx: &Ctx<'_>,
     finished: &mut MeasureReport,

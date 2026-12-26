@@ -111,7 +111,9 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// 8 = never released (used by work that was dropped).
 /// 9 = a calibrated file that states its camera's ceiling (`CEILING_CARD`) is judged for clipped stars against it
 /// (Athenaeum issue #47; rustafits' `MEASURE_VERSION` 14).
-pub const MEASURE_STAGE_VERSION: u32 = 9;
+/// 10 = every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (Athenaeum issues #82
+/// and #83; `.athf` 5): the lists move, no figure of a channel does.
+pub const MEASURE_STAGE_VERSION: u32 = 10;
 
 /// Wall time of one plane's read (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change
@@ -183,24 +185,24 @@ pub struct ChannelMeasurement {
     /// run), so `None` and never serialized wherever the fold did not substitute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture_correction_group: Option<f64>,
-    /// This plane's total star flux over the group's frame-common star set, in normalized units.
+    /// The frame's light against its group's anchor, in normalized units.
     ///
-    /// Plan D D1w (PD-3), one set per frame (spec 5.4): this member's flux over its group's frame-common star set - the
-    /// paired ratio to the group's anchor (of the fits' `signal`) times the anchor's sums over the whole set (`signal` with
-    /// the group's `c` stand-in; [`crate::stacking::common_set::CommonFlux`]), native units. The same value on every plane
-    /// of the frame. `psf_signal_weight` / `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5,
-    /// so these three fields tell where the weight came from. `Some` only on a frame that was reweighed; `None` (and never
-    /// serialized) at Measure time, in the `metrics` artifact, on a frame that fell back (PD-6), and for the weight modes
-    /// outside the PSF family. In memory and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload stays
-    /// byte-identical.
+    /// One per frame (spec 5.4; Athenaeum issue #82): the median ratio of this frame's disc sums to the anchor's over
+    /// the stars the two share, times the anchor's summed `signal` (with the group's `c` stand-in;
+    /// [`crate::stacking::common_set::CommonFlux`]). The same value on every plane of the frame. `psf_signal_weight` /
+    /// `psf_snr` are recomputed from it (and `common_tmean_flux`) at the end of stage 5, so these three fields tell where
+    /// the weight came from. `Some` only on a frame that was reweighed; `None` (and never serialized) at Measure time, in
+    /// the `metrics` artifact, on a frame with no light or in a group that fell back (PD-6), and for the weight modes
+    /// outside the PSF family. In memory and in `stacking_run_frames.metrics_json` only: the `metrics` artifact payload
+    /// stays byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_tflux: Option<f64>,
-    /// The mean-flux twin of [`Self::common_tflux`] (`common_tmean_flux`, PD-3); `Some` exactly when it is.
+    /// The mean-flux twin of [`Self::common_tflux`]: it over the median FWTM area of the frame's own voters; `Some`
+    /// exactly when it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_tmean_flux: Option<f64>,
-    /// How many stars the group's frame-common set holds: the same number for every member and every plane,
-    /// `Some` exactly when [`Self::common_tflux`] is. How many of them THIS member has is the debug line
-    /// `"frame reweighed"`'s `paired_stars`.
+    /// How many stars this frame's light was read on, the ones it shares with the anchor; `Some(0)` for a frame that
+    /// shares under three (it has no [`Self::common_tflux`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub common_stars: Option<usize>,
     /// The frame's star FWHM, in pixels: the median over the voters of each one's effective FWHM (the weighted median when
