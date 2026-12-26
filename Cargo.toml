@@ -62,7 +62,7 @@ cli = ["pipeline", "dep:clap", "dep:tracing-subscriber"]
 # ts-rs derives (the TypeScript types the app generates).
 ts = ["dep:ts-rs"]
 # Test hooks and fixtures that tests in dependent crates read (SL-17); never in default. It forwards rustafits' hooks
-# (`PlanePrep::zero_timings`) when the `engine` layer is on.
+# (`star_measure::StarFit::test_at`) when the `engine` layer is on.
 test-support = ["rustafits?/test-support"]
 
 # The stage goldens hold for the build profile they were recorded under: Athenaeum's dev profile, opt-level 2 for
