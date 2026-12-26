@@ -808,6 +808,69 @@ mod tests {
         );
     }
 
+    /// The stars of an evenly trailed frame: each star of `stars` drawn as 21 equal images along a segment of `length` px at
+    /// `angle_deg`, centred on the star's place (a constant drift over the exposure).
+    fn evenly_trailed(stars: &[(f64, f64, f64)], length: f64, angle_deg: f64) -> Vec<(f64, f64, f64)> {
+        const IMAGES: usize = 21;
+        let (s, c) = angle_deg.to_radians().sin_cos();
+        stars
+            .iter()
+            .flat_map(|&(x, y, a)| {
+                (0..IMAGES).map(move |k| {
+                    let t = length * (k as f64 / (IMAGES - 1) as f64 - 0.5);
+                    (x + t * c, y + t * s, 2.0 * a / IMAGES as f64)
+                })
+            })
+            .collect()
+    }
+
+    /// Athenaeum #86: a frame of evenly trailed stars registers onto a round one, and onto one trailed the other way, mono
+    /// and OSC. The trail is the frame's own and common to its stars, so it moves none of them against the others: the
+    /// shift comes back within 0.05 px. A cut on the stars' shape (0.8 of eccentricity until #86) left such a frame none.
+    #[test]
+    fn a_frame_of_evenly_trailed_stars_registers_onto_a_round_one() {
+        use crate::test_support::moffat_stars_field;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = SplitMix64(86);
+        let refs: Vec<(f64, f64, f64)> = (0..140)
+            .map(|_| (40.0 + rng.next_f64() * 640.0, 40.0 + rng.next_f64() * 430.0, 0.15 + rng.next_f64() * 0.3))
+            .collect();
+        let (dx, dy) = (3.25, -1.5);
+        let subs: Vec<(f64, f64, f64)> = refs.iter().map(|&(x, y, a)| (x + dx, y + dy, a)).collect();
+        let mono = |name: &str, stars: &[(f64, f64, f64)], seed: u64| {
+            let mut plane = moffat_stars_field(768, 512, stars, 4.24, 4.0, 0.08);
+            add_noise(&mut plane, 0.002, seed);
+            let path = dir.path().join(name);
+            write_fits_f32(&path, 768, 512, 1, &plane, &[]).unwrap();
+            let (fits, whole) = measured(&path);
+            (path, fits, whole)
+        };
+        let osc = |name: &str, stars: &[(f64, f64, f64)], seed: u64| osc_frame(dir.path(), name, stars, seed);
+        let trailed = evenly_trailed(&subs, 10.0, 30.0);
+        let other_way = evenly_trailed(&refs, 10.0, 120.0);
+        let cfg = RegistrationConfig::default();
+        for (reference, subject, what) in [
+            (mono("mono-round.fits", &refs, 1), mono("mono-trailed.fits", &trailed, 2), "mono onto round"),
+            (mono("mono-other.fits", &other_way, 3), mono("mono-trailed-2.fits", &trailed, 4), "mono onto the other way"),
+            (osc("osc-round.fits", &refs, 5), osc("osc-trailed.fits", &trailed, 6), "OSC onto round"),
+        ] {
+            let (r, rfits, rwhole) = reference;
+            let (s, sfits, swhole) = subject;
+            let mut ecc: Vec<f64> = sfits.iter().map(StarFit::eccentricity).collect();
+            ecc.sort_by(f64::total_cmp);
+            assert!(sfits.len() > 80 && ecc[ecc.len() / 10] > 0.8, "{what}: premise, a trailed frame: {} fits", sfits.len());
+            let reference = reference_stars(&r, &cfg, &rfits, rwhole).unwrap();
+            let detected = detect_frame_stars(&s, &cfg, &sfits, swhole).unwrap();
+            let reg = register_detected(&reference, &detected, &cfg, None, SeedPolicy::QuadFirst, SCALE_RANGE);
+            let a = reg.outcome.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(
+                (a.translation.0 + dx).abs() < 0.05 && (a.translation.1 + dy).abs() < 0.05,
+                "{what}: the shift ({dx}, {dy}) within 0.05 px, got {:?}",
+                a.translation
+            );
+        }
+    }
+
     /// A frame whose list gives fewer usable stars than registration needs takes the too-few-stars outcome, as a
     /// frame whose detection found too few did.
     #[test]

@@ -208,28 +208,21 @@ pub enum RegistrationGeometry {
     Native,
 }
 
-/// Detection cuts. There is no detection sigma: the fast detector's
-/// adaptive ladder is threshold-free (it targets `maxStars`), so `minSnr`
-/// is the sensitivity dial.
+/// Registration's cut on the stars it reads. It is a cut on noise alone: a star's shape is not asked, because a frame's own
+/// trailing is common to its stars (Athenaeum #86; a stored `maxEccentricity` is ignored). There is no detection sigma:
+/// registration reads the frame's measured star list, so `minSnr` is the sensitivity dial.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", default)]
 pub struct DetectionConfig {
-    /// Smallest signal-to-noise ratio (unitless) a detected star must reach to be kept. On the detector path it is the
-    /// detector's aperture-photometry SNR, `flux / sqrt(flux + pi r^2 sigma^2)` (not a peak SNR); on the PSF-fit
-    /// path it is compared with `1 / residual` of the fit.
+    /// Smallest signal-to-noise ratio (unitless) a measured star must reach to be kept, read as `1 / residual` of its
+    /// fit: the star's peak over the fit's own noise, not the aperture SNR of the star list.
     pub min_snr: f32,
-    /// Largest eccentricity a detected star may have to be kept: 0 is round, values toward 1 are elongated
-    /// (unitless).
-    pub max_eccentricity: f32,
 }
 
 impl Default for DetectionConfig {
     fn default() -> Self {
-        DetectionConfig {
-            min_snr: 10.0,
-            max_eccentricity: 0.8,
-        }
+        DetectionConfig { min_snr: 10.0 }
     }
 }
 
@@ -481,10 +474,7 @@ mod tests {
         assert_eq!(d.ransac_max_iterations, 2000);
         assert_eq!(d.max_rms_px, 2.0);
         assert!(!d.fail_on_max_rms && !d.write_registered_frames);
-        assert_eq!(
-            (d.detection.min_snr, d.detection.max_eccentricity),
-            (10.0, 0.8)
-        );
+        assert_eq!(d.detection.min_snr, 10.0);
     }
 
     #[test]
@@ -503,7 +493,7 @@ mod tests {
             "\"ransacMaxIterations\":2000",
             "\"maxRmsPx\":2.0",
             "\"failOnMaxRms\":false",
-            "\"detection\":{\"minSnr\":10.0,\"maxEccentricity\":0.8}",
+            "\"detection\":{\"minSnr\":10.0}",
             "\"writeRegisteredFrames\":false",
         ] {
             assert!(json.contains(needle), "{needle} missing in {json}");
@@ -516,7 +506,6 @@ mod tests {
         assert_eq!(partial.model, ModelChoice::Homography);
         assert_eq!(partial.distortion, DistortionChoice::Polynomial3);
         assert_eq!(partial.detection.min_snr, 7.5);
-        assert_eq!(partial.detection.max_eccentricity, 0.8);
         assert_eq!(partial.max_stars, 2000);
         let empty: RegistrationConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, RegistrationConfig::default());

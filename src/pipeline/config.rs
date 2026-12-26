@@ -257,12 +257,14 @@ mod tests {
     /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three; the registration pins alone with `ALIGN_VERSION` 2 → 3, issue #37: the measurement and normalization pins stand, the block's floor key is absent at N 9000 and B 2000; and again with `MEASURE_STAGE_VERSION` 4, issue #37 round F1: the measurement, registration and normalization pins all move, the calibration one stands; and again with the floor at every positive budget, issue #37 round F2: the block's floor key is folded at N 9000 and B 2000 too, so the measurement and normalization pins move, the registration and calibration ones stand; and again with `MEASURE_STAGE_VERSION` 5, issue #29: the measurement, registration and normalization pins all move with the version they fold, the calibration one stands, and no subtree reads `selection`, whose gross bars are hashed only where selection is: the stack stage hash and the config hash); and again with `MEASURE_STAGE_VERSION` 6, issue #29 part 2: the measurement, registration and normalization pins all move with the version they fold (was b0403ceaaec1c22a / 22e899b241314f2f / f69d82df6ccde941 for the Default measurement, registration, normalization), the calibration one stands, and `selection` (now with `maxElongationPx`) is still read by no subtree; and again with `MEASURE_STAGE_VERSION` 7 and rustafits' `MEASURE_VERSION` 12, issue #42: the measurement, registration and normalization pins all move with the versions they fold (was db821530fa485015 / 0d18507e484b55b5 / a0f38633d4822815 for the Default measurement, registration, normalization), the calibration one stands; and again with `MEASURE_STAGE_VERSION` 9, `MEASURE_VERSION` 14 and `LIGHT_CAL_VERSION` 2, Athenaeum issue #70: all four move, the calibration one too (was 0f3177998fbce0da / d7948798bcdb0089 / cfa3d9943cf439a2 / 9c38abbb6423d20e for Default); and the normalization pins alone with `LN_MODEL_VERSION` 7, Athenaeum issue #72 (was fba554322f18752c for Default). With rustafits' `MEASURE_VERSION` 15, Athenaeum issue #57: the measurement, registration and normalization pins all move with the version they fold (was 476aa49cba1a9808 / 6c46b130a9f867aa / 4d311ea7f901adf7 for Default), the calibration one stands.
     /// Issue #83, `MEASURE_VERSION` 16: the measurement, registration and normalization pins move with the version they
     /// fold; the calibration one stands. Issue #82, `MEASURE_STAGE_VERSION` 10 and `.athf` 5: the same three move.
+    /// Issue #86, `MEASURE_STAGE_VERSION` 11 and `ALIGN_VERSION` 4, and `maxEccentricity` out of `registration.detection` and
+    /// of the block's key: the same three move, the calibration one stands.
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "f4aaa9659b9f1dc9", "5f49a3f7082b6202", "935e2e41aae90e64", "85e17760e1e66198"),
-            ("FastPreview", "f4aaa9659b9f1dc9", "5f49a3f7082b6202", "bfa68ef83b21db78", "705231912d8460ed"),
-            ("MaximumQuality", "f4aaa9659b9f1dc9", "5f49a3f7082b6202", "de04ff6cdf1ae70b", "d79eb5e013923fd6"),
+            ("Default", "f4aaa9659b9f1dc9", "fbb01601229f743c", "3b8f2d189ed61d9b", "76334d67749f3d67"),
+            ("FastPreview", "f4aaa9659b9f1dc9", "fbb01601229f743c", "ac82c3f37f4d6118", "fb6e152050e498fa"),
+            ("MaximumQuality", "f4aaa9659b9f1dc9", "fbb01601229f743c", "aef8466ea1f750af", "400981b5fe155cfe"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);
@@ -418,6 +420,22 @@ mod tests {
             effective_config(None, None, &[("measurement.detectionSigma".to_string(), "20".to_string())]).unwrap_err()
         );
         assert!(err.contains("unknown key `detectionSigma`") && err.contains("detectionThreshold"), "{err}");
+
+        // Registration's cut on a star's shape is gone (Athenaeum issue #86): a stored file that holds it reads as one that
+        // does not and is told so, whatever the value, and it is no key to set; the selection's own cap is another key.
+        let (plain, _) = effective_config(None, None, &[]).unwrap();
+        let shaped = dir.path().join("shaped.json");
+        for cut in ["0.8", "0.5"] {
+            std::fs::write(&shaped, format!("{{\"registration\":{{\"detection\":{{\"minSnr\":10,\"maxEccentricity\":{cut}}}}}}}")).unwrap();
+            let (cfg, ignored) = effective_config(None, Some(&shaped), &[]).unwrap();
+            assert_eq!(cfg, plain, "{cut}");
+            assert_eq!(config_hash(&cfg), config_hash(&plain), "{cut}");
+            assert_eq!(ignored, ["registration.detection.maxEccentricity"]);
+        }
+        let set = |path: &str| effective_config(None, None, &[(path.to_string(), "0.9".to_string())]);
+        let err = format!("{:#}", set("registration.detection.maxEccentricity").unwrap_err());
+        assert!(err.contains("unknown key `maxEccentricity`") && err.contains("minSnr"), "{err}");
+        assert_eq!(set("selection.maxEccentricity").unwrap().0.selection.max_eccentricity, Some(0.9));
 
         // A JSON file works the same.
         let json_path = dir.path().join("c.json");

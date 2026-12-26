@@ -60,8 +60,7 @@
     "maxRmsPx": 2.0,
     "failOnMaxRms": false,
     "detection": {
-      "minSnr": 10.0,
-      "maxEccentricity": 0.8
+      "minSnr": 10.0
     },
     "writeRegisteredFrames": false
   },

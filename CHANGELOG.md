@@ -15,8 +15,8 @@ it; each frame's weight is read against one anchor frame; every file enters by i
 | Version | 0.3.0 | Now |
 | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` (now folded into the calibration stage hash) | 1 | 2 |
-| `MEASURE_STAGE_VERSION` | 1 | 10 |
-| `ALIGN_VERSION` | 1 | 3 |
+| `MEASURE_STAGE_VERSION` | 1 | 11 |
+| `ALIGN_VERSION` | 1 | 4 |
 | `LN_MODEL_VERSION` | 5 | 10 |
 | `SNR_GAIN_VERSION` | 2 | 4 |
 | `INTEGRATE_VERSION` | 2 | 4 |
@@ -29,7 +29,7 @@ it; each frame's weight is read against one anchor frame; every file enters by i
 Fields and helpers that were reached only through a removed item are not listed one by one.
 
 - **Config keys removed**: `measurement.psfModel`, `seedSource`, `seedDetector`, `seedThreshold`, `seedPrefilter`,
-  `fitStars` and `detectionSigma`, and `normalization.local.psfModel` and
+  `fitStars` and `detectionSigma`, `registration.detection.maxEccentricity`, and `normalization.local.psfModel` and
   `normalization.local.starSelection.saturation`. A stored config that has them loads and the keys
   are dropped (a `seedThreshold` becomes the detection threshold when the file has none); `--set` of one is refused as an
   unknown key.
@@ -98,7 +98,9 @@ Fields and helpers that were reached only through a removed item are not listed 
 - **Local normalization**: stars the sensor clipped give no pair, by the mark `measure` made on the frame's own pixels; a
   frame is refitted only on the stars its scale uses (0.3.0 fitted all of them); star pairs that disagree are dropped at
   Chauvenet's limit, 0.5 (was 0.3); the reference marks a pixel no member covers NaN, never 0.
-- **Registration keeps clipped stars** and no longer cuts a star for a bright fitted peak.
+- **Registration keeps clipped stars** and no longer cuts a star for a bright fitted peak, nor for its shape
+  (`maxEccentricity`, 0.8): a frame's own trailing is common to its stars, so evenly trailed frames register. A frame
+  whose stars a jerk of the mount broke up may still be refused.
 - **Stars in a flat-divided frame are fitted with the noise at their place**, so the corners vote as the centre does.
 - **Float XISF is read as stored**, and 8-bit frames give 0 to 255 counts in a master whatever the container. A synthetic
   bias is in ADU and converted by the first flat's scale. A FITS that is not read in rows (gzipped, tile-compressed, in an
