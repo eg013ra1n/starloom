@@ -151,24 +151,25 @@ const GOLDENS: &[Golden] = &[
     // x86_64-windows, GitHub runner windows-2025-vs2026, image 20261116.315.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
     // (PR #2), never computed by hand; the rows of measure, register, ln_model, integrate and snr_gain are replaced just below.
     // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC): warp copied from the output of Athenaeum pipeline 563 (job 2425, test/issue-37 at 5bf3a44c, rustafits feat/one-yardstick 6c19f2b, `ALIGN_VERSION` 3); measure, register, ln_model, integrate and snr_gain copied from the output of Athenaeum pipeline 565 (job 2429, test/issue-29 at 9936ef0f, rustafits feat/one-yardstick e9286e6 through Athenaeum's [patch], `MEASURE_STAGE_VERSION` 6, Athenaeum issue #29), never computed by hand; against pipeline 563's rows only the measure checksum moved (0x59dc8a4f83b5df70 to 0x95b6867b9c43fba7, the aarch64-macos value: the channel carries the gross facts and `elongationPx`), the other four are re-keyed only. Measure, register, ln_model, integrate and snr_gain re-recorded at `MEASURE_STAGE_VERSION` 7 and `MEASURE_VERSION` 12 from the output of Athenaeum pipeline 569 (job 2438, test/issue-42-rows at 0e80c2fb, this test run with --nocapture, rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch], Athenaeum issue #42), never computed by hand: register moved (0x1c7046b06a8c46ae to 0x4ce6e21be31faf8b) and ln_model (0x883c4ae308fcf727 to 0xa473dca3f4a17959, the aarch64-macos value) with the calibrated fixture's fits, measure, integrate and snr_gain are re-keyed only.
-    Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 7), ("MEASURE_VERSION", 12)], checksum: 0x95b6867b9c43fba7 },
-    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 3), ("MEASURE_STAGE_VERSION", 7), ("MEASURE_VERSION", 12)], checksum: 0x4ce6e21be31faf8b },
-    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 3)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 6), ("MEASURE_STAGE_VERSION", 7), ("MEASURE_VERSION", 12)], checksum: 0xa473dca3f4a17959 },
-    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 7), ("MEASURE_VERSION", 12)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 3), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 7), ("MEASURE_VERSION", 12)], checksum: 0x8642bb50ff9e394a },
+    // x86_64-windows, GitLab runner EVO-X2: the nine rows of the round's versions (measure, register, warp, ln_model, integrate, snr_gain, light_cal, cosmetic, pipeline), copied from the output of Athenaeum pipeline 579 (job 2462, `afd4fe6f`, starloom a3a2150, rustafits 1a583ce, Athenaeum issue #16), never computed by hand; ln_model's and pipeline's checksums moved (issues #61, #77, #80, #82, #86), the others stand.
+    Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x95b6867b9c43fba7 },
+    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x4ce6e21be31faf8b },
+    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
+    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 10), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
+    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 4), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 4), ("INTEGRATE_VERSION", 4), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x8642bb50ff9e394a },
     Golden { stage: "drizzle", platform: "x86_64-windows", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
-    Golden { stage: "light_cal", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
-    Golden { stage: "cosmetic", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
+    Golden { stage: "light_cal", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x1c7a4c66d0374d8c },
+    Golden { stage: "cosmetic", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x7f7b15225c17ae02 },
     // x86_64-windows: the four rejection-kernel stages, copied from the CI output of run 46185787088 (PR #3), never computed by hand.
     Golden { stage: "master_linear_fit", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xb31a98695445be92 },
     Golden { stage: "master_esd", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("ALIGN_VERSION", 2), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 10), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 4), ("SNR_GAIN_VERSION", 4), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x225538b264656add },
 ];
 
 /// The live value of a named version constant.
