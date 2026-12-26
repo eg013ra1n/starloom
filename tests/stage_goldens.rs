@@ -158,9 +158,10 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x95b6867b9c43fba7 },
     Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x4ce6e21be31faf8b },
     Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 10), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
-    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 4), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 4), ("INTEGRATE_VERSION", 4), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x8642bb50ff9e394a },
+    // x86_64-windows: ln_model, integrate and snr_gain at `LN_MODEL_VERSION` 11, `INTEGRATE_VERSION` 5 and `SNR_GAIN_VERSION` 5 (Athenaeum issue #129), copied from the output of Athenaeum pipeline 594 (job 2489, GitLab runner EVO-X2), never computed by hand; no checksum moved. The pipeline row is owed: Athenaeum's CI builds no `pipeline` feature.
+    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 11), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
+    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 5), ("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x8642bb50ff9e394a },
     Golden { stage: "drizzle", platform: "x86_64-windows", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
