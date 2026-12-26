@@ -111,7 +111,9 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// 8 = never released (used by work that was dropped).
 /// 9 = a calibrated file that states its camera's ceiling (`CEILING_CARD`) is judged for clipped stars against it
 /// (Athenaeum issue #47; rustafits' `MEASURE_VERSION` 14).
-pub const MEASURE_STAGE_VERSION: u32 = 9;
+/// 10 = every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (Athenaeum issues #82
+/// and #83; `.athf` 5): the lists move, no figure of a channel does.
+pub const MEASURE_STAGE_VERSION: u32 = 10;
 
 /// Wall time of one plane's read (perf tier 1 Task 0).
 /// Skipped by serde: the cached `metrics` artifact payload must not change

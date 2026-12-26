@@ -932,7 +932,7 @@ fn common_signals(
             x: x - ox,
             y: y - oy,
             signal: 0.0,
-            ap: f64::NAN,
+            ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
             alone_px: f64::INFINITY,
             anchor_fwhm_px: other_fwhm,
         })

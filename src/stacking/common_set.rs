@@ -12,9 +12,11 @@
 //! or more there. A cut on the frame's own noisy value would keep the faint stars that noise lifted and read the frame
 //! too bright (Hogg & Turner 1998). The ratio and the set are read again until the set stops moving.
 //!
-//! The flux read is the aperture sum ([`StarFit::ap_sum`], 3 ring FWHM): the fitted star flux follows the star's shape,
-//! which changes over some rigs' fields. A group whose lists carry no aperture sum (colour frames today) reads
-//! [`StarFit::signal`] in every step, the whole group one kind.
+//! The flux read is one disc for both frames of a pair ([`StarFit::ap`], a ladder of fixed radii `4 x 2^(k/2)` px, each
+//! sum less its own ring sky): the first step at or over 3 x the wider of the two frames' FWHM, the top step when none.
+//! A disc of each frame's own width holds a share of the star that grows with its FWHM, and its sky ring moves with it; in
+//! one disc and one ring everything that is read is the same for both and scales with the frame's transparency. The fitted
+//! star flux is not used: it follows the star's shape, which changes over some rigs' fields.
 //!
 //! One list per FRAME: an OSC frame has one star list (its mosaic's green sites), shared by its three channels. Pure
 //! logic, no I/O and no weights: the caller (`pipeline/weights.rs`, and Athenaeum's run) reads one member's `.athf` fits
@@ -31,6 +33,8 @@
 //! - Barak Zackay, Eran O. Ofek, "How to COAAD images. I. Optimal source detection and photometry of point sources using
 //!   ensembles of images", The Astrophysical Journal 836, 187 (2017): a frame's weight needs its flux scale; the flux is
 //!   read in an aperture that holds the star whatever the seeing.
+//! - Peter B. Stetson, "On the growth-curve method for calibrating stellar photometry with CCDs", Publications of the
+//!   Astronomical Society of the Pacific 102, 932 (1990): a ladder of concentric apertures.
 //! - David W. Hogg, Edwin L. Turner, "A maximum likelihood method to improve faint-source flux and color estimates",
 //!   Publications of the Astronomical Society of the Pacific 110, 727 (1998): a source selected and measured on one image
 //!   reads high near the detection limit.
@@ -38,7 +42,7 @@
 use crate::geometry::{KdTree2, PixelMap};
 use crate::stacking::measure::ADU_SCALE;
 use crate::star_measure::photometry::{
-    CORRECTION_ISOLATION_PER_FIELD_FWHM, CORRECTION_MIN_SNR,
+    disc_radius_sq, CORRECTION_ISOLATION_PER_FIELD_FWHM, CORRECTION_MIN_SNR, DISC_STEPS,
 };
 use crate::star_measure::StarFit;
 
@@ -49,6 +53,10 @@ const POINT_SOURCE_MATCH_PX: f64 = 1.5;
 /// The match radius's growth with the field FWHM (`max(POINT_SOURCE_MATCH_PX, this x max(F_anchor, F_member))`): the
 /// removed `photometry::POINT_SOURCE_MATCH_PER_FIELD_FWHM` (0.5), kept here as above.
 const POINT_SOURCE_MATCH_PER_FIELD_FWHM: f64 = 0.5;
+
+/// The least radius of a pair's disc, per FWHM of its wider frame. The ladder's steps are x 1.41 apart, so the disc stays
+/// under `3 x sqrt(2)` = 4.25 FWHM: inside the [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] (6) the star is alone in.
+const DISC_RADIUS_PER_FWHM: f64 = 3.0;
 
 /// The least number of stars a frame's light is read on: the least at which a median outvotes one wrong star.
 const SHARED_MIN_STARS: usize = 3;
@@ -84,8 +92,8 @@ pub struct Candidate {
     pub y: f64,
     /// The star's `signal` with the stand-in `c`, in normalized units (summed over the star).
     pub signal: f64,
-    /// The star's aperture sum in normalized units; NaN when the list has none for it.
-    pub ap: f64,
+    /// The star's disc sums ([`StarFit::ap`]) in normalized units; NaN at a step the list has none for.
+    pub ap: [f64; DISC_STEPS],
     /// The distance to the nearest other fit of the anchor, anchor pixels; infinite when there is none.
     pub alone_px: f64,
     /// The anchor's field FWHM, px: the match radius and the isolation of every member read it.
@@ -212,7 +220,7 @@ pub fn candidates(anchor: &MemberFrame<'_>) -> Vec<Candidate> {
             x,
             y,
             signal: signal * c,
-            ap: fit.ap_sum / adu,
+            ap: fit.ap.map(|v| v / adu),
             alone_px: nearest_other(&tree, pts[k], isolation),
             anchor_fwhm_px: f,
         });
@@ -290,14 +298,21 @@ fn frame_area(member: &MemberFrame<'_>) -> Option<f64> {
     (!areas.is_empty()).then(|| median(&mut areas))
 }
 
+/// The ladder step the two frames of a pair are read at: the first whose radius is [`DISC_RADIUS_PER_FWHM`] x the wider
+/// FWHM or more, the top step when none is.
+fn pair_step(widest_fwhm_px: f64) -> usize {
+    let radius = DISC_RADIUS_PER_FWHM * widest_fwhm_px;
+    (0..DISC_STEPS).find(|&k| disc_radius_sq(k) >= radius * radius).unwrap_or(DISC_STEPS - 1)
+}
+
 /// One member's light against the anchor, from the anchor's [`candidates`]; the anchor's own is read the same way and
 /// its ratio is exactly 1.
 ///
 /// A candidate is shared when it stands alone in the anchor within [`CORRECTION_ISOLATION_PER_FIELD_FWHM`] x the wider
 /// of the two frames' FWHM, exactly one fit of the member lies within the match radius, that fit is not clipped, and
-/// both have the flux (module docs). The ratio is the median of member flux over anchor flux across the shared stars
+/// both have the sum at the pair's step (module docs). The ratio is the median of member flux over anchor flux across the shared stars
 /// whose predicted light in the member (anchor flux x ratio) has an SNR of [`CORRECTION_MIN_SNR`] or more over the
-/// member's noise and star size; it starts as the median over all shared stars. A negative aperture sum in the member
+/// member's noise and star size; it starts as the median over all shared stars. A negative disc sum in the member
 /// stays in: it is noise, and cutting it is a bias. `None` (no light) under [`SHARED_MIN_STARS`] stars, or for a member
 /// with no usable noise, FWHM or voter.
 pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<CommonFlux> {
@@ -305,9 +320,6 @@ pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<Com
         return None;
     }
     let area = frame_area(member)?;
-    // One kind for the whole group, the anchor's.
-    let aperture = cands.iter().any(|c| c.ap.is_finite());
-    let c = c_factor(member.c_stand_in);
     let adu = ADU_SCALE as f64;
     // (anchor flux, member flux) of every shared star.
     let shared: Vec<(f64, f64)> = cands
@@ -319,12 +331,9 @@ pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<Com
             if fit.flags.saturated() || cand.alone_px <= CORRECTION_ISOLATION_PER_FIELD_FWHM * widest {
                 return None;
             }
-            let (a, m) = if aperture {
-                (cand.ap, fit.ap_sum / adu)
-            } else {
-                (cand.signal, fit.signal / adu * c)
-            };
-            (a.is_finite() && a > 0.0 && m.is_finite() && (aperture || m > 0.0)).then_some((a, m))
+            let k = pair_step(widest);
+            let (a, m) = (cand.ap[k], fit.ap[k] / adu);
+            (a.is_finite() && a > 0.0 && m.is_finite()).then_some((a, m))
         })
         .collect();
     if shared.len() < SHARED_MIN_STARS {
@@ -411,7 +420,7 @@ mod tests {
         let bound = MemberFrame { whole: false, ..plane(&block_fits, &map, f) };
         let bound_xs: Vec<f64> = candidates(&bound).iter().map(|c| c.x).collect();
         assert_eq!(bound_xs, vec![100.0, 300.0, 500.0], "every voter, not a BLOCK fit that does not vote");
-        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: 1.0, alone_px: f64::INFINITY, anchor_fwhm_px: f }];
+        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: [1.0; DISC_STEPS], alone_px: f64::INFINITY, anchor_fwhm_px: f }];
         assert!(match_member(&at_flagged, &bound).iter().all(Option::is_none), "a BLOCK fit that does not vote is not matched");
     }
 
@@ -539,8 +548,8 @@ mod tests {
             sky_ring: f64::NAN,
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
-            // A fixture without an opinion on the aperture sum: it is the model's signal (c = 1).
-            ap_sum: signal_native * ADU,
+            // A fixture without an opinion on the disc sums: every step is the model's signal (c = 1).
+            ap: [signal_native * ADU; DISC_STEPS],
             snr: f64::NAN,
             hfr: f64::NAN,
             flags,
@@ -774,7 +783,7 @@ mod tests {
         assert_eq!(xs, vec![100.0, 300.0, 700.0, 700.0 + 6.1 * f, 1100.0, 1700.0]);
         // The stand-in c is in the candidate's flux; the SNR proxy reads the fit without it.
         assert!(rel(cands[0].signal, bright * 1.2) < 1e-12);
-        assert_eq!(cands[0].ap, bright, "the aperture sum carries no c");
+        assert_eq!(cands[0].ap, [bright; DISC_STEPS], "the disc sums carry no c");
         assert_eq!(cands[0].anchor_fwhm_px, f);
         // A plane with no noise or no FWHM has no isolation radius or SNR to judge by: no candidates, never a panic.
         assert!(candidates(&MemberFrame { noise: 0.0, ..plane(&fits, &map, f) }).is_empty());
@@ -889,7 +898,7 @@ mod tests {
     /// The fitted flux reads 15 % low in one corner of the field and the frame shares stars there only: the light follows
     /// the aperture sums.
     #[test]
-    fn the_light_follows_the_aperture_sums_not_the_fitted_flux() {
+    fn the_light_follows_the_disc_sums_not_the_fitted_flux() {
         let world = sky(300, 33);
         let mut member = fits_of(&world, &Shot::new(0.8, 3.0));
         member.retain(|f| f.x < 1000.0 && f.y < 700.0);
@@ -918,7 +927,7 @@ mod tests {
         let world = sky(10, 35);
         let mut member = fits_of(&world, &Shot::new(0.9, 3.0));
         member[4].signal *= 2.0;
-        member[4].ap_sum *= 2.0;
+        member[4].ap = member[4].ap.map(|v| v * 2.0);
         let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
         assert!(rel(ratio(&light, 1), 0.9) < 0.01, "{}", ratio(&light, 1));
     }
@@ -949,27 +958,48 @@ mod tests {
         }
     }
 
-    /// Lists with no aperture sum (colour frames) are read on the fitted flux, the stand-in `c` included.
+    /// Every step of the ladder holds another share of the light in the member; the ratio names the step read.
     #[test]
-    fn a_group_without_aperture_sums_reads_the_fitted_flux() {
+    fn a_pair_is_read_at_the_first_step_at_or_over_three_wider_fwhm() {
         let world = sky(40, 38);
-        let bare = |t: f64| {
-            let mut fits = fits_of(&world, &Shot::new(t, 3.0));
-            fits.iter_mut().for_each(|f| f.ap_sum = f64::NAN);
-            fits
-        };
-        let (_c, light) = run(&[(bare(1.0), 3.0, 1.0), (bare(0.5), 3.0, 1.0), (bare(0.5), 3.0, 1.3)], 0);
-        assert!(rel(ratio(&light, 1), 0.5) < 1e-12);
-        assert!(rel(ratio(&light, 2), 0.65) < 1e-12, "a floored frame's stand-in c scales its fitted flux");
+        // (anchor FWHM, member FWHM, step): 3 F = 4 px, just over 4, 6, 9, 24, 33 and 36 px
+        for (fa, fm, k) in [(4.0 / 3.0, 1.0, 0), (1.34, 1.0, 1), (2.0, 1.5, 2), (2.0, 3.0, 3), (8.0, 2.0, 6), (2.0, 11.0, 6), (12.0, 2.0, 6)] {
+            let anchor = fits_of(&world, &Shot::new(1.0, fa));
+            let mut member = fits_of(&world, &Shot::new(1.0, fm));
+            for f in &mut member {
+                for (step, v) in f.ap.iter_mut().enumerate() {
+                    *v *= 1.0 + step as f64;
+                }
+            }
+            let (_c, light) = run(&[(anchor, fa, 1.0), (member, fm, 1.0)], 0);
+            assert!(rel(ratio(&light, 1), 1.0 + k as f64) < 1e-12, "F {fa} / {fm}: {} at step {k}", ratio(&light, 1));
+        }
     }
 
-    /// A negative aperture sum of a shared star is noise and stays in the median.
+    /// A star with no sum at the pair's step (a disc past the plane, a hole) is not shared; a smaller step's does not stand in.
     #[test]
-    fn a_negative_aperture_sum_stays_in_the_ratio() {
+    fn a_star_without_the_sum_at_that_step_is_not_shared() {
+        let world = sky(5, 40);
+        let mut member = fits_of(&world, &Shot::new(0.5, 3.0));
+        // 3 F = 9 px: step 3
+        for f in &mut member[..2] {
+            f.ap[3] = f64::NAN;
+        }
+        let (_c, light) = run(&[shot(&world, 1.0), (member.clone(), 3.0, 1.0)], 0);
+        assert_eq!(light[1].expect("three others").paired, 3);
+        assert!(rel(ratio(&light, 1), 0.5) < 1e-12);
+        member[2].ap[3] = f64::NAN;
+        let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
+        assert!(light[1].is_none());
+    }
+
+    /// A negative disc sum of a shared star is noise and stays in the median.
+    #[test]
+    fn a_negative_disc_sum_stays_in_the_ratio() {
         let world = sky(5, 39);
         let mut member = fits_of(&world, &Shot::new(1.0, 3.0));
-        member[0].ap_sum = -member[0].ap_sum;
-        member[1].ap_sum *= 0.5;
+        member[0].ap = member[0].ap.map(|v| -v);
+        member[1].ap = member[1].ap.map(|v| v * 0.5);
         let (_c, light) = run(&[shot(&world, 1.0), (member, 3.0, 1.0)], 0);
         assert_eq!(light[1].unwrap().paired, 5);
         assert!(rel(ratio(&light, 1), 1.0) < 1e-12);
