@@ -1,5 +1,13 @@
-//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the eccentricity / SNR
-//! cuts and the brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
+//! Registration stars (spec 5.3): the frame's stored star list, chosen by its stored flags, then the SNR cut and the
+//! brightest-`maxStars` truncation. Nothing in starloom runs a detection of its own.
+//!
+//! # Trailed stars (Athenaeum #86)
+//!
+//! Registration asks nothing of a star's shape. A frame's own trailing (tracking, wind) is common to its stars, so it moves
+//! none of them against the others, and the map is fitted on their mutual places. What is no star (a galaxy, a satellite's
+//! trail, a blend) matches nothing in the other frame, and the RANSAC and the coverage gate are what refuse it. The cut
+//! that stood here (0.8 of eccentricity) left an evenly trailed frame no stars at all: LDN 621 registered 28 of its 33
+//! frames with it and 33 without, M 4 12 of 28 and 28.
 //!
 //! # Clipped stars (Athenaeum #37)
 //!
@@ -12,9 +20,9 @@
 //! whose window meets a clipped pixel carries too. It applies no absolute amplitude cut of its own: the old one
 //! (a fitted `background + amplitude` of 0.95 of full scale) was not a test of clipping, because an undersampled,
 //! unclipped star's fitted peak passes the level (on the LDN 1217 set at limit 1000 it refused 273 of 506 block fits a
-//! frame, none of them flagged clipped), and the clipped ones are already told apart by their flag. The eccentricity
-//! and SNR cuts stay, and they are rustafits' [`BlockFloor::keeps`], the predicate the star limit's block floor counts
-//! with, so the block holds registration's budget of the stars it keeps.
+//! frame, none of them flagged clipped), and the clipped ones are already told apart by their flag. The SNR
+//! cut stays, and it is rustafits' [`BlockFloor::keeps`], the predicate the star limit's block floor counts with, so the
+//! block holds registration's budget of the stars it keeps.
 
 use super::DetectionConfig;
 use crate::stacking::measure::ADU_SCALE;
@@ -40,25 +48,19 @@ pub struct Star {
     pub sigma: Option<(f64, f64)>,
 }
 
-/// Registration's eccentricity / SNR cuts, applied to a frame's stored PSF fit (spec 5.3): registration runs no detection of
-/// its own, so these cuts are what keeps an elongated or noisy fit out of the alignment. Measure's own acceptance
-/// (`psf_signal::accept`: centroid tolerance, residual cap, region containment) does not reject an elongated star, so the
-/// rule is applied here explicitly. There is no amplitude cut: a clipped star is the `SATURATED` flag's, and registration
-/// keeps it (the module doc; Athenaeum #37). LN reads the list's fits as seed positions only and re-fits on the warped
-/// plane (ruling C-12: a Moffat fit's `signal` is not warp-invariant); it does not call this.
+/// Registration's SNR cut, applied to a frame's stored PSF fit (spec 5.3): registration runs no detection of its own, so
+/// this cut is what keeps a noisy fit out of the alignment. There is no cut on the star's shape (the module doc; Athenaeum
+/// #86) and no amplitude cut: a clipped star is the `SATURATED` flag's, and registration keeps it (Athenaeum #37). LN reads
+/// the list's fits as seed positions only and re-fits on the warped plane (ruling C-12: a Moffat fit's `signal` is not
+/// warp-invariant); it does not call this.
 ///
 /// [`StarFit`] carries no raw detection SNR (nothing is detected here), so this uses `1 / residual` as a proxy:
 /// [`StarFit::residual`] is `sqrt(cost/n) / amplitude`, the fit's own RMS residual as a fraction of its amplitude, so
 /// its reciprocal reads as an amplitude-to-noise ratio. It cuts a fit whose noise is a large fraction of its own signal.
 pub(crate) fn passes_register_cuts(fit: &StarFit, cfg: &DetectionConfig) -> bool {
     // rustafits' predicate, the one the measurement's block floor counts with (`AlgorithmConfig::block_floor` builds the
-    // same from the same two numbers): the two cannot differ
-    BlockFloor {
-        stars: 0,
-        max_eccentricity: f64::from(cfg.max_eccentricity),
-        min_fit_snr: f64::from(cfg.min_snr),
-    }
-    .keeps(fit)
+    // same from the same number): the two cannot differ
+    BlockFloor { stars: 0, min_fit_snr: f64::from(cfg.min_snr) }.keeps(fit)
 }
 
 /// Gaussian FWHM -> sigma, `2 * sqrt(2 * ln 2)` — the same conversion
@@ -179,18 +181,21 @@ mod tests {
         }
     }
 
+    /// Athenaeum #86: a star's shape is no reason to leave it out. A frame's own trailing is common to its stars, so evenly
+    /// trailed stars keep their mutual places. An elongated fit is read, of a whole list and of a block, clipped or not.
     #[test]
-    fn passes_register_cuts_drops_an_elongated_fit() {
-        let elongated = StarFit {
-            fwhm_x: 10.0,
-            fwhm_y: 1.0,
-            ..good_fit()
-        };
-        assert!(elongated.eccentricity() > DetectionConfig::default().max_eccentricity as f64);
-        assert!(!passes_register_cuts(
-            &elongated,
-            &DetectionConfig::default()
-        ));
+    fn an_elongated_fit_is_a_registration_star() {
+        let cfg = DetectionConfig::default();
+        for fwhm_y in [1.0, 0.1] {
+            let elongated = StarFit { fwhm_x: 10.0, fwhm_y, ..good_fit() };
+            assert!(elongated.eccentricity() > 0.99);
+            assert!(passes_register_cuts(&elongated, &cfg));
+            for flags in [StarFlags::VOTER | StarFlags::BLOCK, StarFlags::SATURATED | StarFlags::BLOCK] {
+                let fit = StarFit { flags, ..elongated };
+                assert_eq!(stars_from_fits(&[fit], true, &cfg, 10).len(), 1, "a whole list");
+                assert_eq!(stars_from_fits(&[fit], false, &cfg, 10).len(), 1, "a block");
+            }
+        }
     }
 
     #[test]
@@ -233,17 +238,7 @@ mod tests {
             residual: 0.5,
             ..good_fit()
         };
-        let elongated = StarFit {
-            fwhm_x: 10.0,
-            fwhm_y: 1.0,
-            ..good_fit()
-        };
-        let stars = stars_from_fits(
-            &[good_fit(), noisy, elongated],
-            true,
-            &DetectionConfig::default(),
-            10,
-        );
+        let stars = stars_from_fits(&[good_fit(), noisy], true, &DetectionConfig::default(), 10);
         assert_eq!(stars.len(), 1, "only the good fit must survive: {stars:?}");
     }
 
@@ -330,31 +325,21 @@ mod tests {
         assert_eq!(stars_from_fits(&fits, true, &DetectionConfig::default(), 100).len(), 5);
     }
 
-    /// The eccentricity cut still applies to a clipped fit: an elongated flagged fit is cut.
+    /// The SNR cut applies to a clipped fit too: a noisy flagged fit is cut.
     #[test]
-    fn an_elongated_clipped_fit_is_cut() {
-        let cfg = DetectionConfig::default();
-        let flags = StarFlags::SATURATED | StarFlags::BLOCK;
-        let elongated = StarFit { fwhm_x: 10.0, fwhm_y: 1.0, flags, ..good_fit() };
-        assert!(elongated.eccentricity() > cfg.max_eccentricity as f64);
-        assert!(!passes_register_cuts(&elongated, &cfg));
-        assert!(stars_from_fits(&[elongated], false, &cfg, 100).is_empty());
-        assert!(stars_from_fits(&[elongated], true, &cfg, 100).is_empty());
-        // and so does a noisy one
-        let noisy = StarFit { residual: 0.5, flags, ..good_fit() };
-        assert!(stars_from_fits(&[noisy], false, &cfg, 100).is_empty());
+    fn a_noisy_clipped_fit_is_cut() {
+        let noisy = StarFit { residual: 0.5, flags: StarFlags::SATURATED | StarFlags::BLOCK, ..good_fit() };
+        for whole in [false, true] {
+            assert!(stars_from_fits(&[noisy], whole, &DetectionConfig::default(), 100).is_empty());
+        }
     }
 
     /// Codex r1 P1-1: registration's cuts and the block floor's count are one predicate. A fit passes the one exactly
-    /// when the other keeps it, at the config's own two numbers.
+    /// when the other keeps it, at the config's own number.
     #[test]
     fn registrations_cuts_are_the_block_floors_predicate() {
         let cfg = DetectionConfig::default();
-        let floor = BlockFloor {
-            stars: 1,
-            max_eccentricity: f64::from(cfg.max_eccentricity),
-            min_fit_snr: f64::from(cfg.min_snr),
-        };
+        let floor = BlockFloor { stars: 1, min_fit_snr: f64::from(cfg.min_snr) };
         for (fx, fy, residual) in [(3.0, 3.0, 0.02), (10.0, 1.0, 0.02), (3.0, 3.0, 0.5), (3.0, 3.0, 0.1), (3.0, 3.0, 0.0), (6.0, 3.0, 0.01)] {
             let fit = StarFit { fwhm_x: fx, fwhm_y: fy, residual, ..good_fit() };
             assert_eq!(passes_register_cuts(&fit, &cfg), floor.keeps(&fit), "{fx} {fy} {residual}");
@@ -362,48 +347,30 @@ mod tests {
     }
 
     /// Athenaeum #37, Codex r2 P2-3: the floor counts at the precision registration reads. A list is stored with its
-    /// widths and residuals as `f32`; a fit the floor counts must be one registration keeps after `read_fits`. A residual
+    /// residuals as `f32`; a fit the floor counts must be one registration keeps after `read_fits`. A residual
     /// of `0.1_f64` with `minSnr` 10 reads back as `0.100000001...` and is cut by registration, so the floor must not
     /// count it; the floor and `passes_register_cuts` agree on every fit, before and after the round trip.
     #[test]
     fn the_floor_and_registrations_cuts_agree_at_the_precision_of_a_stored_list() {
         use crate::stacking::fits_artifact::{read_fits, write_fits};
-        let cfg = DetectionConfig { max_eccentricity: 0.866, ..DetectionConfig::default() };
+        let cfg = DetectionConfig::default();
         assert_eq!(cfg.min_snr, 10.0);
-        let floor = BlockFloor {
-            stars: 1,
-            max_eccentricity: f64::from(cfg.max_eccentricity),
-            min_fit_snr: f64::from(cfg.min_snr),
-        };
+        let floor = BlockFloor { stars: 1, min_fit_snr: f64::from(cfg.min_snr) };
         let fits = [
             StarFit { residual: 0.1, ..good_fit() },
             StarFit { residual: 0.099, ..good_fit() },
             StarFit { residual: 0.125, ..good_fit() },
-            StarFit { fwhm_x: 3.0, fwhm_y: 1.4, ..good_fit() },
-            StarFit { fwhm_x: 3.0, fwhm_y: 1.6, ..good_fit() },
+            StarFit { fwhm_x: 3.0, fwhm_y: 1.0, ..good_fit() },
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("boundary.athf");
         write_fits(&path, true, &fits).unwrap();
         let back = read_fits(&path).unwrap().fits;
         let counted: Vec<bool> = fits.iter().map(|f| floor.keeps(f)).collect();
-        assert_eq!(counted, vec![false, true, false, false, true], "0.1 reads back over 0.1: 1 / residual under 10");
+        assert_eq!(counted, vec![false, true, false, true], "0.1 reads back over 0.1: 1 / residual under 10");
         assert_eq!(counted, back.iter().map(|f| passes_register_cuts(f, &cfg)).collect::<Vec<_>>());
         assert_eq!(counted, back.iter().map(|f| floor.keeps(f)).collect::<Vec<_>>(), "idempotent on a read-back fit");
         // and a stored list's stars are the counted fits: registration reads exactly the ones the floor kept
         assert_eq!(stars_from_fits(&back, true, &cfg, 100).len(), counted.iter().filter(|&&k| k).count());
-    }
-
-    /// The eccentricity cut reads the fit's raw `StarFit::eccentricity()` against `max_eccentricity`; the Rice-debiased
-    /// figure of the shape statistic (which `sigma_d` feeds) never loosens it.
-    #[test]
-    fn registration_cuts_read_the_raw_eccentricity() {
-        let cfg = DetectionConfig::default();
-        let fit = StarFit { fwhm_x: 7.0, fwhm_y: 2.0, sigma_d: Some(0.6), ..good_fit() };
-        assert!(fit.eccentricity() > cfg.max_eccentricity as f64, "the raw figure is over the cut: {}", fit.eccentricity());
-        assert!(!passes_register_cuts(&fit, &cfg), "a large sigma_d, which a debias would read, changes nothing");
-        let round = StarFit { fwhm_x: 3.0, fwhm_y: 2.6, sigma_d: Some(0.6), ..good_fit() };
-        assert!(round.eccentricity() <= cfg.max_eccentricity as f64);
-        assert!(passes_register_cuts(&round, &cfg));
     }
 }
