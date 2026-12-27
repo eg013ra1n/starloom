@@ -260,7 +260,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | `FITS_ARTIFACT_VERSION` | 5 | `stack` | the `.athf` star list file |
 | `LN_GRID_VERSION` | 1 | `stack` | the `.athln` normalization file |
 | `PIPELINE_VERSION` | 1 | `pipeline` | the command's stages; `SLM_PLV` |
-| `MEASURE_VERSION` | 16 | `rustafits` | the star fit itself; `SLM_MV` |
+| `MEASURE_VERSION` | 17 | `rustafits` | the star fit itself; `SLM_MV` |
 
 ## Developing starloom
 

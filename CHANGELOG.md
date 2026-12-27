@@ -5,6 +5,14 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- rustafits' `MEASURE_VERSION` goes from 16 to 17: the HFR and the star count of an undebayered colour frame are
+  corrected. No weight, registration or master reads them, and no output of a stage moves; star lists made before are
+  measured again.
+
 ## [0.4.0] — 2026-12-27
 
 **What you gain.** Frames with few stars register, such as a narrowband frame under a bright moon. Frames with soft or
