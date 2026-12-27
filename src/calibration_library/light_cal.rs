@@ -1,36 +1,32 @@
-//! Band-streaming light-calibration engine (B5, design spec
-//! 2026-07-05-light-calibration-design.md §2). Applies a master dark (or bias)
-//! and a master flat to one LIGHT frame, producing a calibrated 32-bit-float
-//! FITS with negatives preserved (no clamping, no pedestal).
+//! Band-streaming light-calibration engine. Applies a master dark (or bias) and a master flat to one LIGHT frame,
+//! producing a calibrated 32-bit-float FITS with negatives preserved (no clamping, no pedestal).
 //!
-//! Math (spec §2, verbatim):
+//! Math (verbatim):
 //! ```text
-//! L_c = ((L − S) / (F / divisor)) / scale_divisor + pedestal_dn / scale_divisor
+//! L_c = ((L − S) / (F / divisor)) / counts + pedestal_dn / counts
 //! ```
-//! where `S` = master dark if linked, else master bias, else no subtraction;
-//! `F` = master flat when linked (division skipped otherwise); `divisor` =
-//! the flat-normalization constant when normalization is on, else `1.0` — one
-//! number for the whole plane, or one per CFA colour when the light is a mosaic
-//! and per-channel scaling applies ([`resolve_flat_norm_divisor`] owns that
-//! choice, [`FlatNormDivisor`] carries it);
-//! `scale_divisor` is the SOURCE's bit-depth maximum
-//! ([`scale_divisor_for_bitpix`], resolved by the caller — `65535.0` for the
-//! common 16-bit case, `1.0` for an already-physical float source) so the
-//! output lands in about 0 to 1 whatever the light was stored as; and
-//! `pedestal_dn` (advanced param, default 0 = off) is a DN offset added AFTER
-//! the scale divide for consumers that clip negatives.
+//! where `S` = master dark if linked, else master bias, else no subtraction; `F` = master flat when linked (division
+//! skipped otherwise); `divisor` = the flat-normalization constant when normalization is on, else `1.0` — one number
+//! for the whole plane, or one per CFA colour when the light is a mosaic and per-channel scaling applies
+//! ([`resolve_flat_norm_divisor`] owns that choice, [`FlatNormDivisor`] carries it); **Scale**. `L` and `S` enter in
+//! the light's counts, each by its own file's scale record ([`SampleScale`]): 8-bit counts for an 8-bit light, 32-bit
+//! for a full-range 32-bit one, else 16-bit counts (a float light included, whether it stores counts or the unit
+//! range). `counts` is that kind's full scale ([`LightCalOutcome::scale_divisor`]), so the output is in about 0 to 1;
+//! `pedestal_dn` (advanced param, default 0 = off) is an offset in the same counts, added AFTER the divide for
+//! consumers that clip negatives. A flat is divided by its own level, so its unit does not matter; with normalization
+//! off it is applied as stored. When the light and the subtrahend are in the same unit the arithmetic is `(L − S) / F
+//! / counts` on the stored numbers.
 //!
 //! The flat denominator is floored at [`FLAT_DENOM_FLOOR`] so a dead, negative,
 //! or non-finite flat pixel cannot produce Inf/NaN or flip the light's sign;
 //! the hits are counted into [`LightCalOutcome::floored_flat_pixels`] and
 //! warned about, never turned into a frame failure.
 //!
-//! Memory is bounded: the source frames are streamed one row-band at a time
-//! (same budget policy as the master-integration engine), and only the single
-//! output plane is held in RAM — mirroring what a master build already does
-//! for its output. Geometry is validated by [`BandSource::open`], which
-//! rejects mixed dimensions, so a size mismatch surfaces as
-//! [`IntegrationError::BadInput`].
+//! Memory is bounded: the light is read once into the output plane, the flat is
+//! streamed one row-band at a time, and the only other whole plane held is the
+//! dark or bias, whose scale is told from all of it (a preloaded one is not
+//! read again). A master of another size is [`IntegrationError::BadInput`], a
+//! frame whose scale cannot be told [`IntegrationError::Scale`].
 //!
 //! This module owns only the pixel math + file write. The header card list is
 //! built by the caller and handed
@@ -42,9 +38,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::fits_writer::Card;
+use astroimage::scale::near_zero_master_is_counts;
+
+use crate::fits_writer::{Card, CardValue};
 use crate::integration::band_budget::MIN_BUDGET_BYTES;
-use crate::integration::banded::{BandPlanes, BandSource};
+use crate::integration::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use crate::integration::cfa::{cfa_channel_at, central_third_channel_means, CfaGeometry};
 use crate::integration::engine::central_third_mean;
 use crate::integration::IntegrationError;
@@ -77,24 +75,49 @@ impl FlatCardReader for NoFlatCards {
     }
 }
 
-/// [`scale_divisor_for_bitpix`], which owns the per-source decision. Only the
-/// render-gated engine uses it, so it stays here rather than in `models`.
-pub const OUTPUT_SCALE_DIVISOR: f64 = 65535.0;
+/// The header card of a calibrated light that states the camera's ceiling in the file's own unit:
+/// [`LightCalOutcome::ceiling`], written by [`LightCalOutcome::apply_to_cards`] and read by the measurement. A name
+/// of starloom's own, so that no other program's saturation card, in a unit of its own, is read as this.
+pub const CEILING_CARD: &str = "SLM_CEIL";
 
-/// Output scale divisor for a source of the given BITPIX (spec §2: "the source
-/// bit-depth maximum"), so an 8-bit or 32-bit-integer light is not silently
-/// mis-scaled by the 16-bit constant. Float sources (`-32`/`-64`) already carry
-/// physical values and are passed through unscaled (`1.0`). An unknown depth —
-/// `None` from [`crate::integration::banded::probe_bitpix`] for the
-/// decode-and-spill formats, or a BITPIX outside the FITS set — keeps the
-/// historic [`OUTPUT_SCALE_DIVISOR`] rather than guessing.
-pub fn scale_divisor_for_bitpix(bitpix: Option<i32>) -> f64 {
-    match bitpix {
-        Some(8) => 255.0,
-        Some(16) => 65535.0,
-        Some(32) => 4294967295.0,
-        Some(-32) | Some(-64) => 1.0,
-        _ => OUTPUT_SCALE_DIVISOR,
+/// The header card of a calibrated light that states its gain: electrons per 1.0 of this file's own values, written by
+/// [`LightCalOutcome::apply_to_cards`] and read by the measurement before `EGAIN`, which stays the camera's own figure.
+pub const GAIN_CARD: &str = "SLM_GAIN";
+
+
+/// About so many pixels of a dark or bias are sampled for its level (every pixel of a small frame).
+const LEVEL_SAMPLES: usize = 65536;
+
+/// Every `stride`-th sample of a plane, the stride odd so that a mosaic's four colors are all read.
+fn sampled(data: &[f32]) -> Vec<f32> {
+    let stride = (data.len() / LEVEL_SAMPLES) | 1;
+    data.iter().copied().step_by(stride).filter(|v| v.is_finite()).collect()
+}
+
+/// The median of `v` (0 when empty), reordering it.
+fn median_of(v: &mut [f32]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    f64::from(*v.select_nth_unstable_by(mid, f32::total_cmp).1)
+}
+
+/// The sample of a dark or bias that stands for 1.0, `light` being the plane it is subtracted from and `light_full` the
+/// sample that stands for 1.0 there. A float master that states no scale and reads by its pixels as the unit range can
+/// be counts near zero (its bias taken off): `astroimage::scale::near_zero_master_is_counts` decides, or `Err` says why
+/// it cannot.
+fn subtrahend_full(path: &Path, scale: SampleScale, data: &[f32], light: &[f32], light_full: f64) -> Result<f64, String> {
+    if scale.told != Told::PixelsUnit {
+        return Ok(scale.full);
+    }
+    match near_zero_master_is_counts(data, scale.full, light, light_full) {
+        Some(false) => Ok(scale.full),
+        Some(true) => {
+            tracing::info!(path = %path.display(), "float master near zero read as 16-bit counts");
+            Ok(scale.full * 65535.0)
+        }
+        None => Err("it states no scale, and the light has no noise to compare it with".into()),
     }
 }
 
@@ -129,11 +152,11 @@ pub struct LightCalInputs {
     pub bias_path: Option<PathBuf>,
     /// The master flat (DN) that corrects the light's illumination; `None` skips the flat division.
     pub flat_path: Option<PathBuf>,
-    /// Normalize the master flat by its global normalization constant (spec §2 toggle,
-    /// default on). `false` → plain division by the flat as stored.
+    /// Normalize the master flat by its global normalization constant (on by default). `false` → plain division by
+    /// the flat as stored.
     pub flat_norm: bool,
-    /// Which statistic computes the normalization divisor when `flat_norm` is on
-    /// (spec §2). Ignored when `flat_norm` is `false` or no flat is applied.
+    /// Which statistic computes the normalization divisor when `flat_norm` is on. Ignored when `flat_norm` is `false`
+    /// or no flat is applied.
     pub flat_norm_mode: FlatNormMode,
     /// The LIGHT frame's own mosaic phase, when it declares one the catalog can
     /// vouch for. `None` = mono (or an unrecognized `BAYERPAT`), which makes
@@ -146,18 +169,10 @@ pub struct LightCalInputs {
     /// — which resolves the same divisor a second time to stamp the header —
     /// can never disagree about what was applied.
     pub cfa_geometry: Option<CfaGeometry>,
-    /// Advanced per-run parameters (spec §2). The engine acts on
-    /// `trim_fraction` (feeds `TrimmedMeanWhole` normalization) and
-    /// `pedestal_dn` (added after the scale divide); `bias_fallback` is enforced
-    /// by the orchestration layer BEFORE the engine runs, so the engine is
-    /// agnostic to it.
+    /// Advanced per-run parameters. The engine acts on `trim_fraction` (feeds `TrimmedMeanWhole` normalization) and
+    /// `pedestal_dn` (added after the scale divide); `bias_fallback` is enforced by the orchestration layer BEFORE
+    /// the engine runs, so the engine is agnostic to it.
     pub params: LightCalParams,
-    /// Divisor applied AFTER the calibration arithmetic to bring the output to
-    /// about 0 to 1 — the light source's own bit-depth maximum, resolved by the
-    /// caller via [`scale_divisor_for_bitpix`] (the engine never re-reads the
-    /// source header for it) and recorded in the output header by the caller's header builder,
-    /// so the written card and the applied value are the same number.
-    pub scale_divisor: f64,
     /// Where the calibrated file is written (by the write phase; the compute phase never touches it).
     pub output_path: PathBuf,
     /// The complete output header, written through verbatim.
@@ -259,6 +274,47 @@ pub struct LightCalOutcome {
     /// was subtracted, `0` when none was. The denominator of
     /// [`LightCalOutcome::non_positive_pixels`].
     pub pixels: u64,
+    /// The full scale of the light's counts, the divisor that brought the output to about 0 to 1 (the module doc). The
+    /// caller's header builder records it, so the written card and the applied value are the same number.
+    pub scale_divisor: f64,
+    /// What the raw light's `EGAIN` (e- per sensor ADU) is multiplied by to give e- per 1.0 of the output: the divisor,
+    /// over `2^shift` for a camera written shifted into 16 bits (`astroimage::scale::file_gain`). `None` for a flat
+    /// applied without normalization (the output's unit is not the light's).
+    pub gain_factor: Option<f64>,
+    /// The camera's ceiling in the output's unit, when the raw light shows it (`astroimage::scale`'s pile-up at its
+    /// maximum) at or under half the 16-bit scale (a camera of 15 bits or fewer written unscaled): less the dark's
+    /// typical level, over the divisor, plus the pedestal; the flat is not part of it. `None` for any other light,
+    /// and for a flat applied without normalization (its unit is not the light's). No pixel depends on it.
+    pub ceiling: Option<f64>,
+}
+
+impl LightCalOutcome {
+    /// States the calibrated file's scale in its header `cards`, which hold the raw light's own cards: [`GAIN_CARD`] is
+    /// added when the light states a gain (`EGAIN`, which is left as the camera wrote it), and [`CEILING_CARD`] when it
+    /// shows a ceiling. Call it once, on cards copied from the raw light.
+    pub fn apply_to_cards(&self, cards: &mut Vec<Card>) -> Result<(), crate::fits_writer::FitsWriteError> {
+        let egain = cards.iter().find(|c| c.keyword == "EGAIN").and_then(|card| match &card.value {
+            Some(CardValue::Real(v)) => Some(*v),
+            Some(CardValue::Integer(v)) => Some(*v as f64),
+            Some(CardValue::Str(v)) => v.trim().parse().ok(),
+            _ => None,
+        });
+        cards.extend(scale_cards(egain.zip(self.gain_factor).map(|(e, k)| e * k), self.ceiling)?);
+        Ok(())
+    }
+}
+
+/// The cards that state a float file's scale: [`GAIN_CARD`] (e- per 1.0 of the file) for a finite positive `gain`, and
+/// [`CEILING_CARD`] (in the file's unit) for a `ceiling`.
+pub fn scale_cards(gain: Option<f64>, ceiling: Option<f64>) -> Result<Vec<Card>, crate::fits_writer::FitsWriteError> {
+    let mut cards = Vec::new();
+    if let Some(gain) = gain.filter(|g| g.is_finite() && *g > 0.0) {
+        cards.push(Card::new(GAIN_CARD, CardValue::Real(gain))?.with_comment("e- per 1.0 of this file"));
+    }
+    if let Some(ceiling) = ceiling {
+        cards.push(Card::new(CEILING_CARD, CardValue::Real(ceiling))?.with_comment("camera ceiling, file units"));
+    }
+    Ok(cards)
 }
 
 /// One calibrated image plane held in RAM, handed from the compute phase to the
@@ -279,46 +335,40 @@ pub struct CalibratedFrame {
     pub data: Vec<f32>,
 }
 
-/// One master's plane preloaded through `BandSource`, with the geometry it
-/// was decoded at (fix round 1, ruled-in item 4). Carrying `width`/`height`
-/// alongside `data` restores the strictness `BandSource::open` has on a
-/// direct read — a transposed master (same total sample count, wrong shape)
-/// now fails the geometry check below instead of passing a length-only
+/// One master's plane preloaded through `BandSource`, with the geometry it was decoded at (ruled-in item 4). Carrying
+/// `width`/`height` alongside `data` restores the strictness `BandSource::open` has on a direct read — a transposed
+/// master (same total sample count, wrong shape) now fails the geometry check below instead of passing a length-only
 /// comparison.
 pub struct PreloadedPlane {
-    /// The master's decoded plane, in DN, row-major, `width * height` long; shared so every frame of a group reads
+    /// The master's decoded plane, as stored, row-major, `width * height` long; shared so every frame of a group reads
     /// one copy.
     pub data: Arc<Vec<f32>>,
+    /// What those samples are worth, or why that cannot be told (an error only when the plane is subtracted).
+    pub scale: Result<SampleScale, String>,
     /// Width of the decoded plane, in pixels.
     pub width: usize,
     /// Height of the decoded plane, in pixels.
     pub height: usize,
 }
 
-/// Master planes already decoded through `BandSource` — the same decode the
-/// engine would run itself, so the samples are bit-identical (perf tier 1
-/// Task 5). Keyed by the master's path; the engine uses an entry only when
-/// the path matches its own `dark_path`/`bias_path`/`flat_path` AND its
-/// `(width, height)` matches the light's own, and reads the file itself
+/// Master planes already decoded through `BandSource` — the same decode the engine would run itself, so the samples
+/// are bit-identical. Keyed by the master's path; the engine uses an entry only when the path matches its own
+/// `dark_path`/`bias_path`/`flat_path` AND its `(width, height)` matches the light's own, and reads the file itself
 /// otherwise.
 pub struct PreloadedMasters {
     /// The decoded master planes, keyed by the master's file path.
     pub planes: HashMap<PathBuf, PreloadedPlane>,
 }
 
-/// Decode one master file's single plane through the same `BandSource` /
-/// `BandPlanes` path the engine uses for a light's own subtrahend/flat reads
-/// (perf tier 1 Task 5) — so a caller that preloads a group's shared dark and
-/// flat once produces bit-identical samples to the engine reading them itself
-/// per frame. Always the floor budget ([`MIN_BUDGET_BYTES`]): a single master
-/// plane is 1-2 bands regardless, same reasoning as `calibrate_light`.
+/// Decode one master file's single plane through the same `BandSource` / `BandPlanes` path the engine uses for a
+/// light's own subtrahend/flat reads — so a caller that preloads a group's shared dark and flat once produces
+/// bit-identical samples to the engine reading them itself per frame. Always the floor budget ([`MIN_BUDGET_BYTES`]):
+/// a single master plane is 1-2 bands regardless, same reasoning as `calibrate_light`.
 ///
-/// Cancellable (fix round 1, ruled-in item 5): `cancel` reaches both
-/// `BandSource::open_with_cancel` (a probe abandoned mid-file) and
-/// `read_band_with_progress` (a read abandoned mid-band, progress itself a
-/// no-op — nothing in this path drives a progress bar), so a run cancelled
-/// while preloading a large master's planes stops within one file rather
-/// than running every remaining band to completion first.
+/// Cancellable (ruled-in item 5): `cancel` reaches both `BandSource::open_with_cancel` (a probe abandoned mid-file)
+/// and `read_band_with_progress` (a read abandoned mid-band, progress itself a no-op — nothing in this path drives a
+/// progress bar), so a run cancelled while preloading a large master's planes stops within one file rather than
+/// running every remaining band to completion first.
 pub fn preload_master_plane(
     path: &Path,
     scratch_dir: &Path,
@@ -328,15 +378,18 @@ pub fn preload_master_plane(
     let (w, h) = (src.width(), src.height());
     let mut planes = BandPlanes::new(&src);
     let mut out = vec![0f32; w * h];
+    let mut feed = ScaleFeed::open(path)?;
     let band_rows = src.band_rows_for_budget(MIN_BUDGET_BYTES).min(h).max(1);
     let mut y = 0;
     while y < h {
         let rows = band_rows.min(h - y);
         src.read_band_with_progress(y, rows, &mut planes, 1, &|_| {}, cancel)?;
-        planes.decode_frame_into(0, &mut out[y * w..(y + rows) * w]);
+        let band = &mut out[y * w..(y + rows) * w];
+        planes.decode_frame_into(0, band);
+        feed.push(y * w, band);
         y += rows;
     }
-    Ok(PreloadedPlane { data: Arc::new(out), width: w, height: h })
+    Ok(PreloadedPlane { data: Arc::new(out), scale: feed.finish(), width: w, height: h })
 }
 
 /// The formula pass on its own — everything `calibrate_light` does EXCEPT the
@@ -356,14 +409,11 @@ pub fn calibrate_light_compute(
     calibrate_light_compute_with(inputs, None, cancel)
 }
 
-/// [`calibrate_light_compute`] with a group's shared master dark/bias and
-/// flat already decoded (perf tier 1 Task 5): when `preloaded` holds an
-/// entry whose path matches `inputs.dark_path`/`bias_path` or
-/// `inputs.flat_path`, the engine reads that plane from RAM instead of
-/// opening a second `BandSource` over the file — the light itself is always
-/// read through `BandSource`, preload or not. `preloaded: None` (what
-/// [`calibrate_light_compute`] passes) is the original per-frame-reads-
-/// everything behavior, byte-for-byte.
+/// [`calibrate_light_compute`] with a group's shared master dark/bias and flat already decoded: when `preloaded`
+/// holds an entry whose path matches `inputs.dark_path`/`bias_path` or `inputs.flat_path`, the engine reads that
+/// plane from RAM instead of opening a second `BandSource` over the file — the light itself is always read through
+/// `BandSource`, preload or not. `preloaded: None` (what [`calibrate_light_compute`] passes) is the original
+/// per-frame-reads- everything behavior, byte-for-byte.
 pub fn calibrate_light_compute_with(
     inputs: &LightCalInputs,
     preloaded: Option<&PreloadedMasters>,
@@ -469,83 +519,59 @@ fn calibrate_light_compute_inner(
         FlatNormDivisor::PerChannel { geom, k } => Some((geom, k)),
     };
 
-    // Output pedestal (spec §2): DN added AFTER the scale divide. Precomputed in
-    // output units once; the add is skipped entirely when the pedestal is 0.
-    let add_pedestal = inputs.params.pedestal_dn != 0.0;
-    let pedestal_offset = inputs.params.pedestal_dn / inputs.scale_divisor;
-
     // Perf tier 1 Task 5: when a shared preload already holds this frame's
     // subtrahend and/or flat plane (a stacking run decodes a group's master
     // dark/bias and flat once and hands them to every frame), read those
     // samples from RAM instead of opening a second `BandSource` over the
-    // file. Resolved BEFORE `paths` below, so a preloaded path is never
-    // pushed onto the light's own `BandSource` read.
+    // file.
     let pre_sub: Option<&PreloadedPlane> =
         subtrahend.and_then(|p| preloaded.and_then(|m| m.planes.get(p)));
     let pre_flat: Option<&PreloadedPlane> =
         inputs.flat_path.as_ref().and_then(|p| preloaded.and_then(|m| m.planes.get(p)));
 
-    // One BandSource over the light plus whichever of subtrahend/flat is NOT
-    // already preloaded, remembering each frame's index. BandSource::open
-    // validates geometry itself and rejects mixed dimensions as
-    // IntegrationError::BadInput — no separate pre-check needed for the
-    // files it actually opens.
-    let mut paths: Vec<PathBuf> = vec![inputs.light_path.clone()];
-    let sub_idx = subtrahend.and_then(|p| {
-        if pre_sub.is_some() {
-            None
-        } else {
-            paths.push(p.clone());
-            Some(paths.len() - 1)
-        }
-    });
-    let flat_idx = inputs.flat_path.as_ref().and_then(|p| {
-        if pre_flat.is_some() {
-            None
-        } else {
-            paths.push(p.clone());
-            Some(paths.len() - 1)
-        }
-    });
-
-    // No `IoPolicy` at this call site (spec §8 keeps light calibration on the
-    // floor budget) and at most 3 frames (light + subtrahend + flat) — there
-    // is nothing to parallelize here, and inventing a policy for a 1-3 frame
-    // read would widen this cycle into the calibrated-export path.
-    let src = BandSource::open(&paths, &inputs.scratch_dir, 1)?;
+    // One frame per source, 1-2 bands each at the floor budget: there is
+    // nothing to parallelize here (spec §8).
+    let src = BandSource::open(std::slice::from_ref(&inputs.light_path), &inputs.scratch_dir, 1)?;
     let (w, h) = (src.width(), src.height());
-
-    // A preloaded plane must match the light's own geometry — the same
-    // failure class `BandSource::open` raises for a mixed-dimension read,
-    // just checked against RAM instead of a second file open. Comparing
-    // `(width, height)` rather than just the sample count (fix round 1,
-    // ruled-in item 4) catches a transposed master too — same total
-    // samples, wrong shape.
-    for (path, plane) in [(subtrahend, pre_sub), (inputs.flat_path.as_ref(), pre_flat)] {
-        if let (Some(path), Some(plane)) = (path, plane) {
-            if (plane.width, plane.height) != (w, h) {
-                return Err(IntegrationError::BadInput(format!(
-                    "preloaded master geometry mismatch: {} is {}x{}, the light is {w}x{h}",
-                    path.display(),
-                    plane.width,
-                    plane.height
-                )));
-            }
+    // Every master has the light's own `(width, height)`: comparing both, not the sample count, catches a transposed
+    // one too.
+    let same_size = |path: &Path, mw: usize, mh: usize| {
+        if (mw, mh) == (w, h) {
+            Ok(())
+        } else {
+            Err(IntegrationError::BadInput(format!(
+                "dimension mismatch: {} is {mw}x{mh}, expected {w}x{h}",
+                path.display()
+            )))
         }
-    }
+    };
 
+    // The whole subtrahend plane: its scale is told from all of it.
+    let loaded_sub: Option<PreloadedPlane> = match (subtrahend, pre_sub) {
+        (Some(path), None) => Some(preload_master_plane(path, &inputs.scratch_dir, cancel)?),
+        _ => None,
+    };
+    let sub = pre_sub.or(loaded_sub.as_ref());
+    if let (Some(path), Some(plane)) = (subtrahend, sub) {
+        same_size(path, plane.width, plane.height)?;
+    }
+    if let (Some(path), Some(plane)) = (&inputs.flat_path, pre_flat) {
+        same_size(path, plane.width, plane.height)?;
+    }
+    let flat_src = match (&inputs.flat_path, pre_flat) {
+        (Some(path), None) => {
+            let flat = BandSource::open(std::slice::from_ref(path), &inputs.scratch_dir, 1)?;
+            same_size(path, flat.width(), flat.height())?;
+            Some(flat)
+        }
+        _ => None,
+    };
+
+    // The light, read once into the output buffer: its scale is told from it, then it is calibrated in place.
+    let mut out = vec![0f32; w * h];
+    let mut feed = ScaleFeed::open(&inputs.light_path)?;
     let band_rows = src.band_rows_for_budget(band_budget_bytes).min(h);
     let mut planes = BandPlanes::new(&src);
-    let mut out = vec![0f32; w * h];
-
-    // Dead/negative flat pixels that hit FLAT_DENOM_FLOOR. The band loop is
-    // serial, so a plain counter is correct.
-    let mut floored_flat_pixels: u64 = 0;
-    // Pixels at or below zero right after the subtraction. A counter only: it
-    // reads `v`, never writes it, so the output bytes do not depend on it.
-    let subtracted = pre_sub.is_some() || sub_idx.is_some();
-    let mut non_positive_pixels: u64 = 0;
-
     let mut y = 0;
     while y < h {
         if cancel.load(Ordering::Relaxed) {
@@ -553,27 +579,71 @@ fn calibrate_light_compute_inner(
         }
         let rows = band_rows.min(h - y);
         src.read_band(y, rows, &mut planes, 1)?;
+        let band = &mut out[y * w..(y + rows) * w];
+        planes.decode_frame_into(0, band);
+        feed.push(y * w, band);
+        y += rows;
+    }
+
+    let unknown = |path: &Path, reason: String| {
+        tracing::error!(path = %path.display(), reason = %reason, "frame scale cannot be told");
+        IntegrationError::Scale { path: path.to_path_buf(), reason }
+    };
+    let light = feed.finish().map_err(|why| unknown(&inputs.light_path, why))?;
+    let counts = light.counts;
+    // What brings a sample into the light's counts: exactly 1 when it is in them already.
+    let to_counts = |full: f64| if full == counts { 1.0 } else { counts / full };
+    let light_factor = to_counts(light.full);
+    let sub_factor = match (subtrahend, sub) {
+        (Some(path), Some(plane)) => {
+            let scale = plane.scale.clone().map_err(|why| unknown(path, why))?;
+            to_counts(subtrahend_full(path, scale, &plane.data, &out, light.full).map_err(|why| unknown(path, why))?)
+        }
+        _ => 1.0,
+    };
+
+    // Output pedestal (spec §2): counts added AFTER the scale divide. Precomputed in
+    // output units once; the add is skipped entirely when the pedestal is 0.
+    let add_pedestal = inputs.params.pedestal_dn != 0.0;
+    let pedestal_offset = inputs.params.pedestal_dn / counts;
+
+    // Dead/negative flat pixels that hit FLAT_DENOM_FLOOR. The band loop is
+    // serial, so a plain counter is correct.
+    let mut floored_flat_pixels: u64 = 0;
+    // Pixels at or below zero right after the subtraction. A counter only: it
+    // reads `v`, never writes it, so the output bytes do not depend on it.
+    let subtracted = sub.is_some();
+    let mut non_positive_pixels: u64 = 0;
+
+    let flat_rows = flat_src.as_ref().map_or(h, |f| f.band_rows_for_budget(band_budget_bytes).min(h));
+    let mut flat_planes = flat_src.as_ref().map(|f| BandPlanes::new(f));
+
+    let mut y = 0;
+    while y < h {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IntegrationError::Cancelled);
+        }
+        let rows = flat_rows.min(h - y);
+        if let (Some(flat), Some(buf)) = (&flat_src, &mut flat_planes) {
+            flat.read_band(y, rows, buf, 1)?;
+        }
         let out_band = &mut out[y * w..(y + rows) * w];
         for (idx, out_px) in out_band.iter_mut().enumerate() {
             // f64 throughout, cast once at the end — negatives and division are
             // preserved with no clamping or pedestal (spec §2).
-            let mut v = planes.sample(0, idx) as f64;
-            // `full` is the pixel's index into a preloaded plane, which is
-            // sized to the WHOLE frame (`w * h`) rather than one band — `idx`
-            // alone is band-local and would read the wrong row past the
-            // first band.
+            let mut v = f64::from(*out_px) * light_factor;
+            // `full` is the pixel's index into a whole plane; `idx` alone is
+            // band-local and would read the wrong row past the first band.
             let full = y * w + idx;
-            match (pre_sub, sub_idx) {
-                (Some(sub), _) => v -= sub.data[full] as f64,
-                (None, Some(si)) => v -= planes.sample(si, idx) as f64,
-                (None, None) => {}
+            if let Some(sub) = sub {
+                v -= f64::from(sub.data[full]) * sub_factor;
             }
             if subtracted && v <= 0.0 {
                 non_positive_pixels += 1;
             }
-            let flat_sample = match (pre_flat, flat_idx) {
+            let flat_sample = match (pre_flat, &flat_planes) {
                 (Some(f), _) => Some(f.data[full] as f64),
-                (None, Some(fi)) => Some(planes.sample(fi, idx) as f64),
+                (None, Some(buf)) => Some(buf.sample(0, idx) as f64),
                 (None, None) => None,
             };
             if let Some(flat_sample) = flat_sample {
@@ -604,7 +674,7 @@ fn calibrate_light_compute_inner(
                     floored_flat_pixels += 1;
                 }
             }
-            v /= inputs.scale_divisor;
+            v /= counts;
             if add_pedestal {
                 v += pedestal_offset;
             }
@@ -612,6 +682,17 @@ fn calibrate_light_compute_inner(
         }
         y += rows;
     }
+
+    // A flat applied as stored leaves the output in a unit of the flat's, not the light's: no gain and no ceiling.
+    let own_unit = !has_flat || inputs.flat_norm;
+    // The camera's ceiling (Athenaeum issue #47), for a light in 16-bit counts whose clip leaves room above it.
+    let ceiling = light
+        .stated_ceiling()
+        .filter(|_| own_unit)
+        .and_then(|c| {
+            let dark = sub.map_or(0.0, |s| median_of(&mut sampled(&s.data)) * sub_factor);
+            (c * light_factor > dark).then(|| (c * light_factor - dark) / counts + pedestal_offset)
+        });
 
     if floored_flat_pixels > 0 {
         tracing::warn!(
@@ -643,6 +724,9 @@ fn calibrate_light_compute_inner(
             floored_flat_pixels,
             non_positive_pixels,
             pixels: if subtracted { (w * h) as u64 } else { 0 },
+            scale_divisor: counts,
+            gain_factor: own_unit.then(|| light.gain_factor()),
+            ceiling,
         },
     ))
 }
@@ -746,7 +830,7 @@ pub fn resolve_flat_norm_divisor_with(
     }
 }
 
-/// The flat-normalization divisor for `flat_path` under `mode` (spec §2):
+/// The flat-normalization divisor for `flat_path` under `mode`:
 ///
 /// - [`FlatNormMode::CentralThird`] (default): read the global normalization
 ///   constant stamped on the master flat, or — for a flat imported
@@ -851,11 +935,9 @@ fn read_full_flat_plane(
     Ok((w, h, data))
 }
 
-/// The flat's darkest corner over its normalization divisor (spec
-/// 2026-10-04 §5.3, L-18): the median of each `c × c` corner patch,
-/// `c = max(16, round(0.05·min(W, H)))`, the smallest of the four, divided
-/// by `divisor` (the generator's `FlatNormDivisor::global_value`). Reads
-/// only the top and bottom `c` rows, band by band.
+/// The flat's darkest corner over its normalization divisor (L-18): the median of each `c × c` corner patch, `c =
+/// max(16, round(0.05·min(W, H)))`, the smallest of the four, divided by `divisor` (the generator's
+/// `FlatNormDivisor::global_value`). Reads only the top and bottom `c` rows, band by band.
 pub fn flat_corner_ratio(
     flat_path: &Path,
     scratch_dir: &Path,
@@ -1116,3 +1198,7 @@ mod tests {
         assert!(matches!(r, Err(IntegrationError::BadInput(_))), "expected BadInput, got {r:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "light_cal_scale_tests.rs"]
+mod scale_tests;

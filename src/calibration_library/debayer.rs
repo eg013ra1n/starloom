@@ -45,13 +45,10 @@ pub fn compute_calstat(dark: bool, bias: bool, flat: bool) -> String {
 /// where R was, which is the pattern GRBG. Ignoring the offsets would hand the
 /// debayer a mosaic one step out of phase and swap red with blue.
 ///
-/// Both shifts are their own inverse (shifting twice returns the original), so
-/// each is written as a pairing rather than a table of sixteen entries; the
-/// unit test cross-checks all four patterns against
-/// [`crate::integration::cfa::cfa_channel_at`], the codebase's own definition
-/// of where each colour sits.
-/// `pub` since M4d Task 1: the stacking run's Bayer drizzle routes a mosaic
-/// pixel to its colour's plane with the SAME phase-corrected pattern the
+/// Both shifts are their own inverse (shifting twice returns the original), so each is written as a pairing rather
+/// than a table of sixteen entries; the unit test cross-checks all four patterns against
+/// [`crate::integration::cfa::cfa_channel_at`], the codebase's own definition of where each colour sits. Public
+/// because a Bayer drizzle routes a mosaic pixel to its colour's plane with the SAME phase-corrected pattern the
 /// debayer was given, and must read it through this one function.
 pub fn bayer_for(geom: CfaGeometry) -> BayerPattern {
     // A column shift swaps the two columns of the 2x2 tile...
@@ -84,10 +81,8 @@ pub fn bayer_for(geom: CfaGeometry) -> BayerPattern {
     }
 }
 
-/// The VNG debayer of one CFA plane, its `XBAYROFF`/`YBAYROFF` phase folded
-/// in through [`bayer_for`] — the one debayer the generator and the stacking
-/// run's Prepare share (plan 6b-2 C12). Full resolution, three planes,
-/// planar RGB.
+/// The VNG debayer of one CFA plane, its `XBAYROFF`/`YBAYROFF` phase folded in through [`bayer_for`] — the one
+/// debayer the generator and the stacking run's Prepare share. Full resolution, three planes, planar RGB.
 pub fn debayer_plane(
     data: &[f32],
     width: usize,

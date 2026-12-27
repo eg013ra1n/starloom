@@ -1,5 +1,5 @@
-//! The reader of a master flat's stamped normalization constants for files starloom's own pipeline writes (P2-R8): the
-//! mirror of an application's reader of its own cards, line for line, with the `SLM_*` names.
+//! The reader of a master flat's stamped normalization constants for files starloom's own pipeline writes: the mirror
+//! of an application's reader of its own cards, line for line, with the `SLM_*` names.
 //!
 //! A flat made by `starloom master flat` carries the central-third mean of its plane ([`SLM_FNRM`]) and, for a CFA
 //! flat, the three per-channel constants ([`SLM_FNR`], [`SLM_FNG`], [`SLM_FNB`]). The light-calibration math asks
@@ -22,7 +22,7 @@ pub const SLM_FNR: &str = "SLM_FNR";
 pub const SLM_FNG: &str = "SLM_FNG";
 /// The central-third mean of a master flat's blue pixels (a CFA flat only).
 pub const SLM_FNB: &str = "SLM_FNB";
-/// The divisor a calibrated light was scaled by (`scale_divisor_for_bitpix` of the raw light's bit depth).
+/// The divisor a calibrated light was scaled by ([`LightCalOutcome::scale_divisor`](crate::calibration_library::light_cal::LightCalOutcome::scale_divisor)).
 pub const SLM_CSCL: &str = "SLM_CSCL";
 
 /// Whether a file's name says its FITS is compressed (`.fz`, `.gz`): the shape Athenaeum's reader of its own cards does
@@ -50,8 +50,8 @@ fn divisor(map: &HeaderKeyMap, keyword: &str) -> Option<f64> {
     map.get(keyword).and_then(|s| s.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n > 0.0)
 }
 
-/// `SLM_CSCL` of a calibrated light's key map: the divisor its pixels were scaled by, when the card is a number.
-/// A gain is `EGAIN` times this (P2-R7).
+/// `SLM_CSCL` of a calibrated light's key map: the divisor its pixels were scaled by, when the card is a number. A
+/// gain is `EGAIN` times this.
 pub fn slm_cscl(map: &HeaderKeyMap) -> Option<f64> {
     map.get(SLM_CSCL).and_then(|s| s.trim().parse::<f64>().ok())
 }

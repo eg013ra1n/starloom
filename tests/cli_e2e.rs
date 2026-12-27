@@ -198,26 +198,41 @@ fn facts_and_config_show_make_no_work_folder() {
 }
 
 #[test]
-fn psf_flag_sets_the_measurement_model() {
+fn the_psf_flag_is_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let frames = calibrated_frames(&tmp.path().join("cal"), 3);
-    let measure_with = |name: &str, psf: &str| -> Value {
+    // Since the one yardstick every star is fitted at its own profile: `--psf` is no flag of any command, whatever
+    // its value (clap's own usage error, code 2, before the working folder is made).
+    for (name, value) in [("w8", "moffat=8"), ("w4m", "moffat4"), ("w1", "auto")] {
         let work = tmp.path().join(name);
-        let mut args: Vec<std::ffi::OsString> = vec!["measure".into(), "--psf".into(), psf.into()];
+        let mut args: Vec<std::ffi::OsString> = vec!["measure".into(), "--psf".into(), value.into()];
         args.extend(frames.iter().map(|f| f.clone().into_os_string()));
-        ok(&in_work(&work, &args));
-        let report: Value = serde_json::from_str(&std::fs::read_to_string(work.join("measure").join("measure.json")).unwrap()).unwrap();
-        report["config"]["measurement"]["psfModel"].clone()
-    };
-    assert_eq!(measure_with("w8", "moffat=8"), serde_json::json!({"moffat": 8.0}));
-    assert_eq!(measure_with("w4m", "moffat4"), serde_json::json!("moffat4"));
-    assert_eq!(measure_with("w4", "moffat=4"), serde_json::json!({"moffat": 4.0}));
+        let out = in_work(&work, &args);
+        assert_eq!(code(&out), 2, "{}", stderr(&out));
+        assert!(stderr(&out).contains("--psf"), "{}", stderr(&out));
+        assert!(!work.exists(), "a usage error makes no working folder");
+    }
+    let out = in_work(&tmp.path().join("wr"), &["run", "--psf", "auto", "--plan", "x.toml"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("--psf"), "{}", stderr(&out));
+    let help = starloom(&["measure", "--help"]);
+    assert!(!stdout(&help).contains("psf"), "{}", stdout(&help));
+}
 
-    let work = tmp.path().join("w1");
-    let bad = in_work(&work, &["measure".as_ref(), "--psf".as_ref(), "moffat=1".as_ref(), frames[0].as_os_str()]);
-    assert_eq!(code(&bad), 2);
-    assert!(stderr(&bad).contains("[1.5, 100]"), "the bounds are named:\n{}", stderr(&bad));
-    assert!(!work.join("measure").exists(), "nothing was measured");
+/// `--keep-mosaic` is a removed option's no-op: it still runs, and says so, as the removed `--psf` sugar said it was ignored.
+#[test]
+fn keep_mosaic_is_implied_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (lights, darks) = raw_set(tmp.path(), 3);
+    let work = tmp.path().join("work");
+    ok(&in_work(&work, &["master".as_ref(), "dark".as_ref(), darks.as_os_str()]));
+    let dark = work.join("masters").join("dark.fits");
+    let plain = in_work(&work, &["calibrate".as_ref(), lights.as_os_str(), "--dark".as_ref(), dark.as_os_str()]);
+    ok(&plain);
+    assert!(!stderr(&plain).contains("--keep-mosaic"), "{}", stderr(&plain));
+    let out = in_work(&work, &["calibrate".as_ref(), lights.as_os_str(), "--dark".as_ref(), dark.as_os_str(), "--keep-mosaic".as_ref()]);
+    ok(&out);
+    assert!(stderr(&out).contains("--keep-mosaic is implied"), "{}", stderr(&out));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

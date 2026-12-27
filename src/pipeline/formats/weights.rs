@@ -1,7 +1,7 @@
 //! `weights.json`: the weights a command used.
 //!
-//! It is a report, never an input (P2-R21): `register`, `normalize` and `stack` recompute weights and the selection
-//! from `measure.json` under their own config, then write what they used here.
+//! It is a report, never an input: `register`, `normalize` and `stack` recompute weights and the selection from
+//! `measure.json` under their own config, then write what they used here.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub const WEIGHTS_FORMAT: &str = "starloom-weights";
 pub const WEIGHTS_VERSION: u32 = 1;
 
 /// The settings the weights were made with: what a change of weight mode, formula, keyword or selection moves, and
-/// the measurement hash does not hold (P2-R21).
+/// the measurement hash does not hold.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightSettings {
@@ -64,7 +64,7 @@ pub struct WeightsReport {
     pub version: u32,
     /// The settings the weights were made with.
     pub settings: WeightSettings,
-    /// The frame-common star set, per plane: the star positions (group pixels) the PSF-family weight is read over, or
+    /// The anchor star set, per plane: the star positions (group pixels) the PSF-family weight is read over, or
     /// `None` for a plane that was never reweighed.
     pub common_stars: Vec<Option<Vec<(f64, f64)>>>,
     /// One row per frame, in the pipeline's frame order.

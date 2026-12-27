@@ -1,6 +1,5 @@
-//! The rule that picks the LN scale, in pixels, from a local-normalization
-//! config (spec 2026-10-04 §2, rulings L-7…L-10): one function for the plan
-//! and the run.
+//! The rule that picks the LN scale, in pixels, from a local-normalization config: one function for the plan and the
+//! run.
 
 use crate::stacking::integrate::{LnScaleMode, LocalNormalizationConfig};
 
@@ -13,8 +12,7 @@ pub const MIN_GRID_SIZE: u32 = 2;
 /// Largest grid size (LN scales across the shorter side) the auto scale rule divides by; a configured `grid_size`
 /// is clamped down to this.
 pub const MAX_GRID_SIZE: u32 = 8;
-/// The pre-2026-10 default `scale`; a legacy document carrying it reads as
-/// auto (L-9).
+/// The default `scale` of old versions; an old document carrying it reads as auto.
 pub const LEGACY_DEFAULT_LN_SCALE: u32 = 1024;
 
 /// The nearest list value, ties to the smaller (L-8); below the list 256,

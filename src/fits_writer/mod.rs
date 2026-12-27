@@ -16,20 +16,16 @@ pub use xisf_writer::{
     write_xisf_f32, write_xisf_f32_full, write_xisf_f32_to, write_xisf_f32_to_full, xisf_keyword_value,
 };
 
-/// The default `XISF:CreatorApplication` of a file this crate writes (ruling R-M4d-3). A caller that has its own
-/// application name passes it to a `_full` writer instead.
+/// The default `XISF:CreatorApplication` of a file this crate writes. A caller that has its own application name
+/// passes it to a `_full` writer instead.
 pub const STARLOOM_CREATOR: &str = concat!("starloom ", env!("CARGO_PKG_VERSION"));
 
-/// Whether a write must survive power loss before its rename makes it
-/// visible (perf tier 1 Task 6). `Durable` = `sync_all` before the rename —
-/// every master, every export. `Volatile` = flush only: the run's own
-/// calibrated intermediates, which the artifact row keys on a hash and a
-/// stat, so a file a crash loses or truncates is a cache miss — not a claim
-/// that it can never read back as a WRONG answer in principle: on a
-/// filesystem without ordered metadata a rename that landed before its data
-/// was flushed can, in theory, reappear at the recorded size with garbage
-/// inside it. APFS and ext4 (`data=ordered`) — the filesystems this app
-/// ships on — make that unreachable, which is what the "cache miss, not a
+/// Whether a write must survive power loss before its rename makes it visible. `Durable` = `sync_all` before the
+/// rename — every master, every export. `Volatile` = flush only: the run's own calibrated intermediates, which the
+/// artifact row keys on a hash and a stat, so a file a crash loses or truncates is a cache miss — not a claim that it
+/// can never read back as a WRONG answer in principle: on a filesystem without ordered metadata a rename that landed
+/// before its data was flushed can, in theory, reappear at the recorded size with garbage inside it. APFS and ext4
+/// (`data=ordered`) — the filesystems this app ships on — make that unreachable, which is what the "cache miss, not a
 /// wrong answer" claim actually rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
@@ -79,22 +75,25 @@ impl OutputFormat {
 /// stacking master and a calibrated light are unit-scaled (normalized), a
 /// calibration master is raw ADU. rustafits' reader normalizes by these
 /// bounds and multiplies by 65535, so both come back in the ADU domain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum XisfBounds {
     /// Declares the range `0:1`: samples are normalized (DN divided by the unit divisor), as in a stacking master or
     /// a calibrated light.
     Unit,
-    /// Declares the range `0:65535`: samples are raw sensor DN, as in a calibration master.
+    /// Declares the range `0:65535`: samples are raw sensor DN.
     Adu16,
+    /// Declares the range from 0 to the given stored value that stands for 1.0: a master's own full scale.
+    UpTo(f64),
 }
 
 impl XisfBounds {
     /// The XISF `bounds` attribute text for this range: `"0:1"` for [`XisfBounds::Unit`], `"0:65535"` for
-    /// [`XisfBounds::Adu16`].
-    pub fn attr(self) -> &'static str {
+    /// [`XisfBounds::Adu16`], `"0:<full>"` for [`XisfBounds::UpTo`].
+    pub fn attr(self) -> String {
         match self {
-            XisfBounds::Unit => "0:1",
-            XisfBounds::Adu16 => "0:65535",
+            XisfBounds::Unit => "0:1".into(),
+            XisfBounds::Adu16 => "0:65535".into(),
+            XisfBounds::UpTo(full) => format!("0:{full}"),
         }
     }
 }
@@ -126,10 +125,9 @@ pub fn write_image_f32(
     )
 }
 
-/// [`write_image_f32`] with the durability as a parameter (perf tier 1 Task
-/// 6) — the stacking run's regenerable calibrated intermediates pass
-/// [`Durability::Volatile`]; every other caller (masters, exports, sends,
-/// Perseus) passes [`Durability::Durable`].
+/// [`write_image_f32`] with the durability as a parameter — the stacking run's regenerable calibrated intermediates
+/// pass [`Durability::Volatile`]; every other caller (masters, exports, sends, Perseus) passes
+/// [`Durability::Durable`].
 pub fn write_image_f32_with(
     path: &std::path::Path,
     width: usize,

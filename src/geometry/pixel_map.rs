@@ -1,8 +1,6 @@
-//! The complete subject ↔ reference pixel mapping a registered frame
-//! carries: a linear model, its cached inverse, and an optional distortion
-//! layer — a polynomial ([`super::polynomial`]) or, since M4c, a
-//! thin-plate spline ([`super::tps`]). Serialized as the `transform_json`
-//! of `registration_results` (spec §9.1).
+//! The complete subject ↔ reference pixel mapping a registered frame carries: a linear model, its cached inverse, and
+//! an optional distortion layer — a polynomial ([`super::polynomial`]) or a thin-plate spline ([`super::tps`]).
+//! Serialized as the `transform_json` of `registration_results`.
 
 use std::sync::{Arc, RwLock};
 
@@ -20,8 +18,7 @@ pub trait InverseMap: Sync {
     /// Maps the reference-frame pixel `(x, y)` to the subject-frame pixel `(x, y)` it samples, in pixels.
     fn inverse(&self, x: f64, y: f64) -> (f64, f64);
 
-    /// An evaluator for a BURST of queries — one band, one row, one
-    /// window probe (ruling R-T4-6b).
+    /// An evaluator for a BURST of queries — one band, one row, one window probe.
     ///
     /// The default is `self.inverse` per call, which is what every map
     /// without a cache wants. [`PixelMap`] overrides it to capture its
@@ -42,11 +39,9 @@ impl InverseMap for Linear {
     }
 }
 
-/// The exact displacement field behind a [`DistortionModel::Sampled`] layer
-/// (plan 6b-3 D1): a function the layer samples into its bilinear grids,
-/// with no fitted coefficients of its own. The project path's composed
-/// subject → grid map (`stacking::grid_map::ComposedField`) is its one
-/// implementor; `geometry` itself stays free of WCS types.
+/// The exact displacement field behind a [`DistortionModel::Sampled`] layer: a function the layer samples into its
+/// bilinear grids, with no fitted coefficients of its own. The project path's composed subject → grid map
+/// (`stacking::grid_map::ComposedField`) is its one implementor; `geometry` itself stays free of WCS types.
 pub trait DisplacementField: Send + Sync + std::fmt::Debug {
     /// Forward displacement at `(x, y)` in the linear model's OUTPUT space,
     /// exact: `forward(s) = L(s) + forward(L(s))`.
@@ -58,9 +53,8 @@ pub trait DisplacementField: Send + Sync + std::fmt::Debug {
     fn key(&self) -> &str;
 }
 
-/// A bilinear displacement grid over ONE direction of a
-/// [`DistortionModel::Tps`] or [`DistortionModel::Sampled`] map's domain,
-/// sampled every [`TPS_GRID_PX`] pixels (ruling R-M4c-5).
+/// A bilinear displacement grid over ONE direction of a [`DistortionModel::Tps`] or [`DistortionModel::Sampled`]
+/// map's domain, sampled every [`TPS_GRID_PX`] pixels.
 ///
 /// Evaluating the spline itself costs one `ln` per node per pixel — at
 /// the 600-node cap that is 600 logarithms for every one of a 26 Mpx
@@ -69,22 +63,17 @@ pub trait DisplacementField: Send + Sync + std::fmt::Debug {
 /// on a field as smooth as a registration residual is exact to a small
 /// fraction of a milli-pixel.
 ///
-/// A grid is ONLY for pixel work. Anything that evaluates the map a few
-/// hundred times — residual statistics, star re-pairing, a corner
-/// displacement — must go through the exact spline instead
-/// ([`PixelMap::forward_exact`] / [`PixelMap::inverse_exact`]); building
-/// a 540 k-sample grid to answer 600 queries costs three orders of
-/// magnitude more than answering them directly (fix round 1, ruling
-/// R-T4-3).
+/// A grid is ONLY for pixel work. Anything that evaluates the map a few hundred times — residual statistics, star
+/// re-pairing, a corner displacement — must go through the exact spline instead ([`PixelMap::forward_exact`] /
+/// [`PixelMap::inverse_exact`]); building a 540 k-sample grid to answer 600 queries costs three orders of magnitude
+/// more than answering them directly.
 ///
 /// Never serialized: `transform_json` stores the splines (a sampled layer
 /// is re-derived from the star map it was composed from), and the grid is
 /// rebuilt lazily on first use.
 ///
-/// NOT `Clone`, deliberately: the whole point of the cache is that one
-/// grid is shared through an `Arc`, and a `Clone` would let a caller
-/// silently reintroduce the per-map copy ruling R-T4-3b removed (and
-/// would break the alive-grid accounting below).
+/// NOT `Clone`, deliberately: the whole point of the cache is that one grid is shared through an `Arc`, and a `Clone`
+/// would let a caller silently reintroduce a copy per map (and would break the alive-grid accounting below).
 #[derive(Debug)]
 pub struct TpsGrid {
     /// Sample origin (the domain's lower corner) in reference pixels.
@@ -270,11 +259,8 @@ impl Drop for TpsGrid {
 /// burst's own handle keeps its grid alive to the end.
 type GridSlot = RwLock<Option<Arc<TpsGrid>>>;
 
-/// The two lazily-built displacement grids of one spline pair (or one
-/// sampled field), shared by
-/// every clone of the [`PixelMap`] that owns them (fix round 1, ruling
-/// R-T4-3b/c) and releasable through any of them (fix round 2, ruling
-/// R-T4-6).
+/// The two lazily-built displacement grids of one spline pair (or one sampled field), shared by every clone of the
+/// [`PixelMap`] that owns them and releasable through any of them.
 ///
 /// `Clone` on a `OnceLock<TpsGrid>` COPIES the built grid, and a
 /// registered frame's map is cloned into run state five times over
@@ -423,15 +409,12 @@ impl InverseEval<'_> {
     }
 }
 
-/// The distortion layer sitting on top of a [`PixelMap`]'s linear model
-/// (M4c, ruling R-M4c-6): the SIP-style polynomial M1 shipped, or a
-/// thin-plate spline.
+/// The distortion layer sitting on top of a [`PixelMap`]'s linear model: a SIP-style polynomial, or a thin-plate
+/// spline.
 ///
-/// Tagged explicitly on the wire (`{"kind": "polynomial", …}` /
-/// `{"kind": "tps", …}`). A stored `transform_json` written before M4c
-/// carries no tag at all, and every one of those is a polynomial — see
-/// the hand-written [`Deserialize`] below, which is the whole reason this
-/// enum is not a plain derive.
+/// Tagged explicitly on the wire (`{"kind": "polynomial", …}` / `{"kind": "tps", …}`). A stored `transform_json`
+/// written by an old version carries no tag at all, and every one of those is a polynomial — see the hand-written
+/// [`Deserialize`] below, which is the whole reason this enum is not a plain derive.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum DistortionModel {
@@ -448,20 +431,16 @@ pub enum DistortionModel {
         /// [`super::polynomial::DOMAIN_MARGIN`]). Evaluation clamps into
         /// it and the grid covers exactly it.
         domain: [f64; 4],
-        /// Displacement grids, built per direction on first PIXEL use,
-        /// never serialized, never part of equality, and SHARED by every
-        /// clone of this model (ruling R-T4-3b/c). Internal: a caller
-        /// reaches them through [`DistortionModel::forward_displacement`]
-        /// / [`DistortionModel::inverse_displacement`].
+        /// Displacement grids, built per direction on first PIXEL use, never serialized, never part of equality, and
+        /// SHARED by every clone of this model. Internal: a caller reaches them through
+        /// [`DistortionModel::forward_displacement`] / [`DistortionModel::inverse_displacement`].
         #[serde(skip)]
         grids: Arc<TpsGrids>,
     },
-    /// Plan 6b-3 D1: a displacement field sampled on demand — a project
-    /// frame's composed subject → grid map. Its exact path is the field
-    /// itself; its pixel path reads bilinear grids built lazily from the
-    /// field, shared by every clone and released like a spline's. Never
-    /// serialized: a registration record stores the star map the layer was
-    /// composed from, and the layer is re-derived from it.
+    /// A displacement field sampled on demand — a project frame's composed subject → grid map. Its exact path is the
+    /// field itself; its pixel path reads bilinear grids built lazily from the field, shared by every clone and
+    /// released like a spline's. Never serialized: a registration record stores the star map the layer was composed
+    /// from, and the layer is re-derived from it.
     #[serde(skip)]
     Sampled {
         /// The displacement field the layer samples.
@@ -525,9 +504,8 @@ struct TpsWire {
 }
 
 impl<'de> Deserialize<'de> for DistortionModel {
-    /// Reads the `kind` tag, defaulting to `"polynomial"` when it is
-    /// absent: that is every `transform_json` M1–M4b ever wrote, and a
-    /// derived internally-tagged enum would reject all of them.
+    /// Reads the `kind` tag, defaulting to `"polynomial"` when it is absent: old records carry none, all of them
+    /// polynomials, and a derived internally-tagged enum would reject all of them.
     ///
     /// **JSON only.** The tag default needs to look at the input before
     /// choosing a shape, which it does by buffering through
@@ -577,7 +555,7 @@ impl DistortionModel {
         }
     }
 
-    /// A sampled layer with an empty grid cache (plan 6b-3 D1).
+    /// A sampled layer with an empty grid cache.
     pub fn sampled(field: Arc<dyn DisplacementField>, domain: [f64; 4]) -> DistortionModel {
         DistortionModel::Sampled {
             field,
@@ -632,11 +610,9 @@ impl DistortionModel {
         )
     }
 
-    /// The forward displacement grid, built on first use. **Take this
-    /// ONCE per row or per band** and sample through the handle — calling
-    /// it per pixel pays a lock and an atomic refcount per pixel, which is
-    /// exactly what ruling R-T4-6(b) forbids. `None` for the polynomial
-    /// arm, which has no grid.
+    /// The forward displacement grid, built on first use. **Take this ONCE per row or per band** and sample through
+    /// the handle — calling it per pixel pays a lock and an atomic refcount per pixel, which this design avoids.
+    /// `None` for the polynomial arm, which has no grid.
     pub fn forward_grid(&self) -> Option<Arc<TpsGrid>> {
         match self {
             DistortionModel::Polynomial(_) => None,
@@ -683,11 +659,9 @@ impl DistortionModel {
         }
     }
 
-    /// Drops both directions' built grids, for every clone of this model
-    /// (ruling R-T4-6a): they share one cache, so releasing through any
-    /// handle frees it for all of them. A burst that is still running
-    /// holds its own `Arc` and finishes on the grid it started with; the
-    /// next request after that rebuilds.
+    /// Drops both directions' built grids, for every clone of this model: they share one cache, so releasing through
+    /// any handle frees it for all of them. A burst that is still running holds its own `Arc` and finishes on the
+    /// grid it started with; the next request after that rebuilds.
     ///
     /// Returns the bytes freed — 0 when nothing was built, and 0 for the
     /// polynomial arm.
@@ -735,9 +709,8 @@ impl DistortionModel {
         }
     }
 
-    /// [`DistortionModel::forward_displacement`] without touching a grid
-    /// (ruling R-T4-3a): the exact spline, `O(nodes)`. For the polynomial
-    /// arm it is the same call — that arm has no grid.
+    /// [`DistortionModel::forward_displacement`] without touching a grid: the exact spline, `O(nodes)`. For the
+    /// polynomial arm it is the same call — that arm has no grid.
     ///
     /// This is what everything that is NOT resampling pixels must use:
     /// residual statistics, star re-pairing, a QA measurement, a corner
@@ -760,8 +733,8 @@ impl DistortionModel {
         }
     }
 
-    /// [`DistortionModel::inverse_displacement`] without touching a grid
-    /// (ruling R-T4-3a) — see [`DistortionModel::forward_displacement_exact`].
+    /// [`DistortionModel::inverse_displacement`] without touching a grid — see
+    /// [`DistortionModel::forward_displacement_exact`].
     #[inline]
     pub fn inverse_displacement_exact(&self, x: f64, y: f64) -> (f64, f64) {
         match self {
@@ -779,10 +752,8 @@ impl DistortionModel {
         }
     }
 
-    /// Whether each direction's displacement grid has been built yet —
-    /// `(forward, inverse)`. Diagnostic: it is what pins that a
-    /// non-pixel caller never builds one (ruling R-T4-3a) and that a
-    /// clone shares what its parent built (R-T4-3b).
+    /// Whether each direction's displacement grid has been built yet — `(forward, inverse)`. Diagnostic: it is what
+    /// pins that a non-pixel caller never builds one and that a clone shares what its parent built.
     pub fn grids_built(&self) -> (bool, bool) {
         match self {
             DistortionModel::Polynomial(_) => (false, false),
@@ -846,8 +817,7 @@ impl PixelMap {
         })
     }
 
-    /// A forward evaluator that holds this map's displacement-grid handle
-    /// for its whole lifetime (ruling R-T4-6b).
+    /// A forward evaluator that holds this map's displacement-grid handle for its whole lifetime.
     ///
     /// **This is what a pixel loop takes** — once per frame, row or band —
     /// and then calls [`ForwardEval::at`] per pixel: no lock, no atomic,
@@ -870,8 +840,7 @@ impl PixelMap {
         }
     }
 
-    /// Drops this map's built displacement grids (ruling R-T4-6a),
-    /// returning the bytes freed. A no-op for a linear or polynomial map,
+    /// Drops this map's built displacement grids, returning the bytes freed. A no-op for a linear or polynomial map,
     /// which have no grids.
     ///
     /// Every clone of a map shares ONE cache, so this frees the grid for
@@ -891,12 +860,10 @@ impl PixelMap {
         GridRelease(self)
     }
 
-    /// Subject pixel → reference pixel. **The PIXEL path** — for a
-    /// thin-plate spline this reads (and, on the first call, builds) the
-    /// forward displacement grid, taking the cache lock to do it. A loop
-    /// over pixels wants [`PixelMap::forward_eval`]; a caller that
-    /// evaluates the map a few hundred times wants
-    /// [`PixelMap::forward_exact`] (ruling R-T4-3a).
+    /// Subject pixel → reference pixel. **The PIXEL path** — for a thin-plate spline this reads (and, on the first
+    /// call, builds) the forward displacement grid, taking the cache lock to do it. A loop over pixels wants
+    /// [`PixelMap::forward_eval`]; a caller that evaluates the map a few hundred times wants
+    /// [`PixelMap::forward_exact`].
     #[inline]
     pub fn forward(&self, x: f64, y: f64) -> (f64, f64) {
         let (px, py) = self.linear.apply(x, y);
@@ -924,10 +891,8 @@ impl PixelMap {
         self.linear_inv.apply(rx, ry)
     }
 
-    /// [`PixelMap::forward`] evaluated through the exact distortion, never
-    /// a grid (ruling R-T4-3a). Identical arithmetic for a linear map and
-    /// for the polynomial arm; for a spline it is `O(nodes)` instead of a
-    /// grid build.
+    /// [`PixelMap::forward`] evaluated through the exact distortion, never a grid. Identical arithmetic for a linear
+    /// map and for the polynomial arm; for a spline it is `O(nodes)` instead of a grid build.
     #[inline]
     pub fn forward_exact(&self, x: f64, y: f64) -> (f64, f64) {
         let (px, py) = self.linear.apply(x, y);
@@ -940,8 +905,7 @@ impl PixelMap {
         }
     }
 
-    /// [`PixelMap::inverse`] evaluated through the exact distortion, never
-    /// a grid (ruling R-T4-3a).
+    /// [`PixelMap::inverse`] evaluated through the exact distortion, never a grid.
     #[inline]
     pub fn inverse_exact(&self, x: f64, y: f64) -> (f64, f64) {
         let (rx, ry) = match &self.distortion {
@@ -959,9 +923,8 @@ impl PixelMap {
         self.linear.is_flipped()
     }
 
-    /// A map with a [`DistortionModel::Sampled`] layer is never serialized
-    /// (plan 6b-3 D1): its `expect` would fire, and no caller hands one in —
-    /// `to_record` serializes the star map before composition.
+    /// A map with a [`DistortionModel::Sampled`] layer is never serialized: its `expect` would fire, and no caller
+    /// hands one in — `to_record` serializes the star map before composition.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self)
             .expect("PixelMap is serializable unless it carries a sampled layer, which no caller serializes")
@@ -995,8 +958,7 @@ impl InverseMap for PixelMap {
         PixelMap::inverse(self, x, y)
     }
 
-    /// Captures the inverse displacement grid once for the burst (ruling
-    /// R-T4-6b) — the whole reason the trait has this method.
+    /// Captures the inverse displacement grid once for the burst — the whole reason the trait has this method.
     fn inverse_burst(&self) -> Box<dyn Fn(f64, f64) -> (f64, f64) + Send + Sync + '_> {
         let eval = self.inverse_eval();
         Box::new(move |x, y| eval.at(x, y))

@@ -32,7 +32,7 @@ use starloom::calibration_library::cosmetic::{
     apply_hot_pixel_correction, hot_pixel_map_from_dark, HotPixelMapOutcome,
 };
 use starloom::calibration_library::light_cal::{
-    calibrate_light_compute_with_cards, LightCalInputs, NoFlatCards, OUTPUT_SCALE_DIVISOR,
+    calibrate_light_compute_with_cards, LightCalInputs, NoFlatCards,
 };
 use starloom::calibration_library::params::{FlatNormMode, LightCalParams};
 use starloom::calibration_library::LIGHT_CAL_VERSION;
@@ -58,11 +58,9 @@ use starloom::stacking::ln::grid::{LnFrameGrids, LnGrid, LN_GRID_VERSION};
 use starloom::stacking::ln::reference::LnReference;
 use starloom::stacking::ln::{normalize_frame, LnReferenceForDetection, LnScaleSeeds, LN_MODEL_VERSION};
 use starloom::stacking::measure::{
-    measure_frame_full, measure_frame_pass1_gain, MeasureOptions, MeasureTimings, SeedOverride,
-    MEASURE_STAGE_VERSION,
+    measure_frame_full, MeasureOptions, MeasureTimings, MEASURE_STAGE_VERSION,
 };
-use starloom::stacking::pass1_artifact::{write_pass1, PASS1_ARTIFACT_VERSION};
-use starloom::stacking::psf_signal::{PsfModel, StarFit};
+use starloom::stacking::psf_signal::StarFit;
 use starloom::stacking::register::align::{SeedPolicy, ALIGN_VERSION};
 use starloom::stacking::register::frame::{reference_stars, register_frame};
 use starloom::stacking::register::{scale_gate_for, RegistrationConfig};
@@ -90,17 +88,26 @@ struct Computed {
 
 /// The recorded rows, upstream first. A row is recorded by hand (see the module doc).
 const GOLDENS: &[Golden] = &[
-    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion), rows recorded at rustafits 1.9.0 (a8e6b79); `Cargo.lock` now locks rustafits 1.10.0 (`MEASURE_VERSION` 8 unchanged) and the rows hold unchanged.
-    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x15dfd60956642ce3 },
-    Golden { stage: "pass1_artifact", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x312dae5cab562ff8 },
-    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
+    // `LN_MODEL_VERSION` 7 and `INTEGRATE_VERSION` 3 (Athenaeum #72): the aarch64-macos ln_model, integrate, snr_gain and
+    // pipeline rows moved by their versions alone, the checksums stand. The x86_64 rows of those stages wait for CI.
+    // aarch64-macos, macOS 27.2.1 (sw_vers -productVersion): the stages the one yardstick changed (measure, register, ln_model, integrate, snr_gain, pipeline) re-recorded at rustafits a41b70b (`MEASURE_VERSION` 9, branch feat/one-yardstick); re-recorded again at rustafits 17e1753 (`MEASURE_VERSION` 10, issue #24, the growth curve's sky): the measure, register and integrate checksums did not move, ln_model, snr_gain and pipeline did; the other rows hold from rustafits 1.9.0 (a8e6b79). Re-recorded at rustafits a3def30 (`MEASURE_VERSION` 11, issue #35, the per-star clipped-star test, and starloom's flux sums that read no flagged fit): no checksum moved (no fixture holds a clipped star), only the version the row is keyed on. The x86_64 rows of those stages are the MEASURE_VERSION 11 ones from Athenaeum pipeline 559; the x86_64 rows of the other stages, the pipeline rows included, are still the 0.3.0 ones. The aarch64-macos rows carrying `MEASURE_STAGE_VERSION` are re-keyed at 3 (issue #35: the flux sums take no fit flagged saturated; no checksum moved, no fixture holds a clipped star), and so are the x86_64 rows of measure, register, ln_model, integrate and snr_gain (pipeline 559). The aarch64-macos rows of register, warp and pipeline are re-keyed at `ALIGN_VERSION` 3 (issue #37: registration's star list reads the fits flagged clipped beside the block and applies no absolute amplitude cut; no checksum moved, no fixture holds a clipped star or a binding list, run by hand 2026-12-19); so are the x86_64-linux and x86_64-windows rows of register and warp (Athenaeum pipeline 563, below). The aarch64-macos rows carrying `MEASURE_STAGE_VERSION` are re-keyed at 4 (issue #37, round F1: a binding limit's list changes under the block's floor, and the clipped stars fitted apart carry `BLOCK`; no checksum moved, no fixture holds a binding list or a clipped star, run by hand 2026-12-19); so are the x86_64 rows of measure, register, ln_model, integrate and snr_gain (pipeline 563, below: no checksum moved). The x86_64 pipeline rows stay the 0.3.0 ones: Athenaeum's CI builds no `pipeline` feature. The aarch64-macos rows carrying `MEASURE_STAGE_VERSION` are re-keyed at 5 (Athenaeum issue #29: the channel carries the gross facts, the judged seeds, the streak share and cover and the ring census, which stacking's Measure now asks for), copied from this test's output 2026-12-20: the measure checksum moved (the payload gains the five fields), register, ln_model, integrate, snr_gain and pipeline did not (no figure reads the facts). The x86_64 rows skipped 5 (recorded at 6, below); the aarch64-macos rows carrying `MEASURE_STAGE_VERSION` are re-keyed again at 6 (Athenaeum issue #29 part 2: the channel carries the frame's elongation in pixels, rustafits' `FrameAggregates::elongation_px`), copied from this test's output 2026-12-20: the measure checksum moved (0x8fd3ce1f0cd5b581 to 0x95b6867b9c43fba7: the payload gains `elongationPx`), register, ln_model, integrate, snr_gain and pipeline did not (no figure moves; the pipeline checksum hashes plane data only, its row is re-keyed). The x86_64 rows of measure, register, ln_model, integrate and snr_gain are re-recorded at 6 from Athenaeum pipeline 565 (below): only the measure checksum moved, to the aarch64-macos value (the measure payload is the same on the three platforms); the x86_64 pipeline rows stay the 0.3.0 ones. The aarch64-macos rows carrying `MEASURE_STAGE_VERSION` are re-keyed at 7 and `MEASURE_VERSION` 12 (Athenaeum issue #42: a calibrated plane's fits read the noise by position, rustafits 282113e), copied from this test's output 2026-12-21: the measure checksum did not move (0x95b6867b9c43fba7), register (0x9e7bb9b8e0bf1ed0 to 0xa32339048eeaa03a), ln_model (0x883c4ae308fcf727 to 0xa473dca3f4a17959) and pipeline (0xf3d9713da0327887 to 0x293bdaaf74f2af6f) moved with the calibrated fixture's fits, integrate and snr_gain did not. The x86_64 rows of measure, register, ln_model, integrate and snr_gain are re-recorded at 7 and 12 from Athenaeum pipeline 569 (below): register and ln_model moved, measure, integrate and snr_gain did not (the x86_64 pipeline rows stay the 0.3.0 ones). The aarch64-macos rows carrying `MEASURE_STAGE_VERSION` or `LIGHT_CAL_VERSION` are re-keyed at 9, `MEASURE_VERSION` 14 and `LIGHT_CAL_VERSION` 2 (Athenaeum issue #70: each frame's own scale, the camera's ceiling), copied from this test's output 2026-12-23. The x86_64 rows of those stages are owed to CI. The aarch64-macos rows carrying `MEASURE_VERSION` are re-keyed at 15 (Athenaeum issue #57: the star SNR reads the plane's noise correlation again), copied from this test's output 2026-12-24: no checksum moved, the measure, register, ln_model, integrate, snr_gain and pipeline ones included (no checksummed figure of these fixtures reads that SNR). The x86_64 rows are owed to CI.
+    // aarch64-macos at `MEASURE_STAGE_VERSION` 11 and `ALIGN_VERSION` 4 (Athenaeum issue #86: no cut on a star's shape, in registration and in the block's floor), copied from this test's output on the dev Mac 2026-12-26: the pipeline checksum moved (each of its lights holds three blended pairs of eccentricity 0.80 to 0.87, which registration now reads), no other did (no other fixture holds such a fit, and none a binding list).
+    Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x95b6867b9c43fba7 },
+    Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xa32339048eeaa03a },
+    Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
+    // aarch64-macos and `*`, re-recorded at `MEASURE_STAGE_VERSION` 10, `MEASURE_VERSION` 16 and `FITS_ARTIFACT_VERSION` 5 (Athenaeum issues #82 and #83: disc sums at fixed radii), copied from this test's output on the dev Mac 2026-12-26: the `.athf` bytes, snr_gain and pipeline moved (the frame weights read one disc), no other checksum did. The x86_64 rows are owed (Athenaeum #16).
+    // aarch64-macos, re-recorded at `LN_MODEL_VERSION` 10 (Athenaeum issue #80: clipped stars are left out by the lists' marks), copied from this test's output on the dev Mac 2026-12-25, never computed by hand; equal to the x86_64-linux value.
+    Golden { stage: "ln_model", platform: "aarch64-macos", versions: &[("LN_MODEL_VERSION", 11), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
+    // aarch64-macos: ln_model, integrate, snr_gain and pipeline at `LN_MODEL_VERSION` 11, `INTEGRATE_VERSION` 5 and `SNR_GAIN_VERSION` 5 (Athenaeum issue #129), copied from this test's output on the dev Mac 2026-12-26; no checksum moved.
     // Float-free, enforced on every platform.
     Golden { stage: "ln_grid_format", platform: "*", versions: &[("LN_GRID_VERSION", 1)], checksum: 0x0c6a45d93ef3d17b },
-    Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 3)], checksum: 0xb83708e283d73471 },
-    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xcad258e262200dce },
+    Golden { stage: "fits_artifact_format", platform: "*", versions: &[("FITS_ARTIFACT_VERSION", 5)], checksum: 0xebea589c4d36af33 },
+    // aarch64-macos integrate, snr_gain and pipeline at `INTEGRATE_VERSION` 4 (Athenaeum #78: Auto is ESD from 20 frames),
+    // copied from this test's output: by their version alone, no fixture group reaches 20 frames. x86_64 waits for CI.
+    Golden { stage: "integrate", platform: "aarch64-macos", versions: &[("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
+    // aarch64-macos snr_gain and pipeline at `SNR_GAIN_VERSION` 4 (Athenaeum issue #82), copied from this test's output
+    // on the dev Mac 2026-12-26: the gain's checksum stands (its fixture hands the positions in). x86_64 waits for CI.
+    Golden { stage: "snr_gain", platform: "aarch64-macos", versions: &[("SNR_GAIN_VERSION", 5), ("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x54ddb1bb8a53aa48 },
     Golden { stage: "drizzle", platform: "aarch64-macos", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
@@ -108,53 +115,65 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_esd", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
     Golden { stage: "master_linear_fit_ties", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "aarch64-macos", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
-    Golden { stage: "light_cal", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
-    Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
+    Golden { stage: "light_cal", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x1c7a4c66d0374d8c },
+    Golden { stage: "cosmetic", platform: "aarch64-macos", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x7f7b15225c17ae02 },
     // The whole chain (`pipeline::run`, with the drizzle): PIPELINE_VERSION first, then every stage and format version it runs. The checksum hashes plane data only.
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    // aarch64-macos, re-recorded at `LN_MODEL_VERSION` 10 (Athenaeum issue #80: clipped stars are left out by the lists' marks), copied from this test's output on the dev Mac 2026-12-25, never computed by hand; the checksum stands.
+    // Re-recorded at `SNR_GAIN_VERSION` 4 (Athenaeum issue #82): the checksum moved with the frame weights, which have no
+    // version of their own (they are computed again in every run).
+    Golden { stage: "pipeline", platform: "aarch64-macos", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 11), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 5), ("SNR_GAIN_VERSION", 5), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x225538b264656add },
     // x86_64-linux, GitHub runner ubuntu-26.04, image 20261116.88.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
-    // (PR #2), never computed by hand.
-    Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xfafe9a98e9d255cb },
-    Golden { stage: "pass1_artifact", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x69c33d9f0e6fb503 },
-    Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
-    Golden { stage: "integrate", platform: "x86_64-linux", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "x86_64-linux", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x342c2a8eccd59bdb },
+    // (PR #2), never computed by hand; the rows of measure, register, ln_model, integrate and snr_gain are replaced just below.
+    // x86_64-linux, our Linux CI runner (Ubuntu 24.04 container, glibc 2.39): warp copied from the output of Athenaeum pipeline 563 (job 2424, test/issue-37 at 5bf3a44c, rustafits feat/one-yardstick 6c19f2b, `ALIGN_VERSION` 3); measure, register, ln_model, integrate and snr_gain copied from the output of Athenaeum pipeline 565 (job 2428, test/issue-29 at 9936ef0f, rustafits feat/one-yardstick e9286e6 through Athenaeum's [patch], `MEASURE_STAGE_VERSION` 6, Athenaeum issue #29), never computed by hand; against pipeline 563's rows only the measure checksum moved (0x59dc8a4f83b5df70 to 0x95b6867b9c43fba7, the aarch64-macos value: the channel carries the gross facts and `elongationPx`), the other four are re-keyed only. Measure, register, ln_model, integrate and snr_gain re-recorded at `MEASURE_STAGE_VERSION` 7 and `MEASURE_VERSION` 12 from the output of Athenaeum pipeline 569 (job 2437, test/issue-42-rows at 0e80c2fb, this test run with --nocapture, rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch], Athenaeum issue #42), never computed by hand: register moved (0x5743a468b04c246d to 0x5d30ecf5818bfbdd) and ln_model (0x883c4ae308fcf727 to 0xa473dca3f4a17959, the aarch64-macos value) with the calibrated fixture's fits, measure, integrate and snr_gain are re-keyed only.
+    // x86_64-linux: measure, register, integrate, snr_gain, light_cal and cosmetic took the version numbers of issues #42 to #72 on 2026-12-25 (Athenaeum issue #80, this test's output on our Linux runner); their checksums did not move.
+    // x86_64-linux: the six rows that carry `MEASURE_VERSION` are re-keyed at 16 (Athenaeum issue #83: a mosaic star carries an aperture sum; no fixture is a mosaic), and integrate, snr_gain and pipeline at `INTEGRATE_VERSION` 4 (issue #78, owed until now), from this test's output on our Linux runner 2026-12-26; no checksum moved.
+    // The same six again at `MEASURE_STAGE_VERSION` 10, `SNR_GAIN_VERSION` 4 and `FITS_ARTIFACT_VERSION` 5 (Athenaeum issue #82: seven disc sums a star), copied from this test's output on our Linux runner 2026-12-26; only pipeline's checksum moved, to the macOS one.
+    // x86_64-linux at `MEASURE_STAGE_VERSION` 11 and `ALIGN_VERSION` 4 (Athenaeum issue #86: no cut on a star's shape), copied from this test's output on our Linux runner 2026-12-26 (Athenaeum `39d47ce8`, starloom 8938828, rustafits 52a5b0c), never computed by hand.
+    Golden { stage: "measure", platform: "x86_64-linux", versions: &[("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x95b6867b9c43fba7 },
+    Golden { stage: "register", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5d30ecf5818bfbdd },
+    Golden { stage: "warp", platform: "x86_64-linux", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
+    // x86_64-linux, re-recorded at `LN_MODEL_VERSION` 10 (Athenaeum issue #80: clipped stars are left out by the lists' marks), copied from this test's output on our Linux runner (Ubuntu 26.04) 2026-12-25, never computed by hand.
+    // x86_64-linux: ln_model, integrate, snr_gain and pipeline at `LN_MODEL_VERSION` 11, `INTEGRATE_VERSION` 5 and `SNR_GAIN_VERSION` 5 (Athenaeum issue #129: a canvas is read on its covered pixels), copied from this test's output on our Linux runner 2026-12-26; no checksum moved (every fixture fills its canvas). The aarch64-macos and x86_64-windows rows are owed.
+    Golden { stage: "ln_model", platform: "x86_64-linux", versions: &[("LN_MODEL_VERSION", 11), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
+    Golden { stage: "integrate", platform: "x86_64-linux", versions: &[("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "x86_64-linux", versions: &[("SNR_GAIN_VERSION", 5), ("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x8642bb50ff9e394a },
     Golden { stage: "drizzle", platform: "x86_64-linux", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
-    Golden { stage: "light_cal", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
-    Golden { stage: "cosmetic", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
+    Golden { stage: "light_cal", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x1c7a4c66d0374d8c },
+    Golden { stage: "cosmetic", platform: "x86_64-linux", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x7f7b15225c17ae02 },
     // x86_64-linux: the four rejection-kernel stages, copied from the CI output of run 46185787088 (PR #3), never computed by hand.
     Golden { stage: "master_linear_fit", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0xb31a98695445be92 },
     Golden { stage: "master_esd", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-linux", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    // x86_64-linux, re-recorded at `LN_MODEL_VERSION` 10 (Athenaeum issue #80: clipped stars are left out by the lists' marks), copied from this test's output on our Linux runner (Ubuntu 26.04) 2026-12-25, never computed by hand.
+    Golden { stage: "pipeline", platform: "x86_64-linux", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 11), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 5), ("SNR_GAIN_VERSION", 5), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x225538b264656add },
     // x86_64-windows, GitHub runner windows-2025-vs2026, image 20261116.315.1, rustafits 1.10.0 (the revision `Cargo.lock` locks): copied from the CI output of run 45576945801
-    // (PR #2), never computed by hand.
-    Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xc8c964648a697a64 },
-    Golden { stage: "pass1_artifact", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 1), ("PASS1_ARTIFACT_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0x13055e5853f6c832 },
-    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xb6d64ba321698e0a },
-    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 1)], checksum: 0x57b84de494726d1c },
-    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 5), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe7cffc278266b609 },
-    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xbeeaee875bbeb3be },
-    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 2), ("INTEGRATE_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8)], checksum: 0xe87910dd854b28d2 },
+    // (PR #2), never computed by hand; the rows of measure, register, ln_model, integrate and snr_gain are replaced just below.
+    // x86_64-windows, our Windows CI runner (Windows 11, MSVC): warp copied from the output of Athenaeum pipeline 563 (job 2425, test/issue-37 at 5bf3a44c, rustafits feat/one-yardstick 6c19f2b, `ALIGN_VERSION` 3); measure, register, ln_model, integrate and snr_gain copied from the output of Athenaeum pipeline 565 (job 2429, test/issue-29 at 9936ef0f, rustafits feat/one-yardstick e9286e6 through Athenaeum's [patch], `MEASURE_STAGE_VERSION` 6, Athenaeum issue #29), never computed by hand; against pipeline 563's rows only the measure checksum moved (0x59dc8a4f83b5df70 to 0x95b6867b9c43fba7, the aarch64-macos value: the channel carries the gross facts and `elongationPx`), the other four are re-keyed only. Measure, register, ln_model, integrate and snr_gain re-recorded at `MEASURE_STAGE_VERSION` 7 and `MEASURE_VERSION` 12 from the output of Athenaeum pipeline 569 (job 2438, test/issue-42-rows at 0e80c2fb, this test run with --nocapture, rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch], Athenaeum issue #42), never computed by hand: register moved (0x1c7046b06a8c46ae to 0x4ce6e21be31faf8b) and ln_model (0x883c4ae308fcf727 to 0xa473dca3f4a17959, the aarch64-macos value) with the calibrated fixture's fits, measure, integrate and snr_gain are re-keyed only.
+    // x86_64-windows, our Windows CI runner: the nine rows of the round's versions (measure, register, warp, ln_model, integrate, snr_gain, light_cal, cosmetic, pipeline), copied from the output of Athenaeum pipeline 579 (job 2462, `afd4fe6f`, starloom a3a2150, rustafits 1a583ce, Athenaeum issue #16), never computed by hand; ln_model's and pipeline's checksums moved (issues #61, #77, #80, #82, #86), the others stand.
+    Golden { stage: "measure", platform: "x86_64-windows", versions: &[("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x95b6867b9c43fba7 },
+    Golden { stage: "register", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x4ce6e21be31faf8b },
+    Golden { stage: "warp", platform: "x86_64-windows", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
+    // x86_64-windows: ln_model, integrate and snr_gain at `LN_MODEL_VERSION` 11, `INTEGRATE_VERSION` 5 and `SNR_GAIN_VERSION` 5 (Athenaeum issue #129), copied from the output of Athenaeum pipeline 594 (job 2489, our Windows CI runner), never computed by hand; no checksum moved. The pipeline row comes from this repository's own CI (run 52027862786).
+    Golden { stage: "ln_model", platform: "x86_64-windows", versions: &[("LN_MODEL_VERSION", 11), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x5595f1a50ac91e10 },
+    Golden { stage: "integrate", platform: "x86_64-windows", versions: &[("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0xbeeaee875bbeb3be },
+    Golden { stage: "snr_gain", platform: "x86_64-windows", versions: &[("SNR_GAIN_VERSION", 5), ("INTEGRATE_VERSION", 5), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16)], checksum: 0x8642bb50ff9e394a },
     Golden { stage: "drizzle", platform: "x86_64-windows", versions: &[("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xbedfc3aff9989e37 },
     Golden { stage: "master_bias", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x9bda271ac4ddb582 },
     Golden { stage: "master_flat", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x606511c5b2815ad7 },
-    Golden { stage: "light_cal", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x1c7a4c66d0374d8c },
-    Golden { stage: "cosmetic", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 1)], checksum: 0x7f7b15225c17ae02 },
+    Golden { stage: "light_cal", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x1c7a4c66d0374d8c },
+    Golden { stage: "cosmetic", platform: "x86_64-windows", versions: &[("LIGHT_CAL_VERSION", 2)], checksum: 0x7f7b15225c17ae02 },
     // x86_64-windows: the four rejection-kernel stages, copied from the CI output of run 46185787088 (PR #3), never computed by hand.
     Golden { stage: "master_linear_fit", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xb31a98695445be92 },
     Golden { stage: "master_esd", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 1), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 1), ("MEASURE_VERSION", 8), ("PASS1_ARTIFACT_VERSION", 1), ("ALIGN_VERSION", 1), ("LN_MODEL_VERSION", 5), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 3), ("INTEGRATE_VERSION", 2), ("SNR_GAIN_VERSION", 2), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0xd7addc5b67dd139e },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 11), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 5), ("SNR_GAIN_VERSION", 5), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x225538b264656add },
 ];
 
 /// The live value of a named version constant.
@@ -162,7 +181,6 @@ fn live_version(name: &str) -> u32 {
     match name {
         "MEASURE_STAGE_VERSION" => MEASURE_STAGE_VERSION,
         "MEASURE_VERSION" => MEASURE_VERSION,
-        "PASS1_ARTIFACT_VERSION" => u32::from(PASS1_ARTIFACT_VERSION),
         "ALIGN_VERSION" => ALIGN_VERSION,
         "LN_MODEL_VERSION" => LN_MODEL_VERSION,
         "LN_GRID_VERSION" => u32::from(LN_GRID_VERSION),
@@ -377,13 +395,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let cancel = AtomicBool::new(false);
     let mut rows = Vec::new();
 
-    // measure + pass1_artifact: one 768x512 one-plane frame.
+    // measure: one 768x512 one-plane frame.
     let (field, w, h) = starloom::test_support::fixture_field(7, 1.0, 0.002);
     let measured = write_mono(d, "measure.fits", w, h, &field);
-    let opts = MeasureOptions::default();
+    let opts = MeasureOptions::for_test(9_000);
     let (mut m, _) = pool
         .install(|| {
-            measure_frame_full(&measured, &opts, Some(pool), &cancel, SeedOverride::Fast, Some(1.0))
+            measure_frame_full(&measured, None, &opts, Some(pool), &cancel, Some(1.0))
         })
         .unwrap();
     m.duration_ms = 0;
@@ -397,19 +415,6 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         checksum: digest(&[&serde_json::to_vec(&m).unwrap()]),
     });
 
-    let mut pass1 = pool
-        .install(|| measure_frame_pass1_gain(&measured, &opts, Some(pool), &cancel, Some(1.0)))
-        .unwrap();
-    pass1.fix_stamp_and_zero_timings();
-    let athm = d.join("pass1.athm");
-    write_pass1(&athm, &pass1).unwrap();
-    rows.push(Computed {
-        stage: "pass1_artifact",
-        versions: &["MEASURE_STAGE_VERSION", "PASS1_ARTIFACT_VERSION", "MEASURE_VERSION"],
-        portable: false,
-        checksum: digest(&[&std::fs::read(&athm).unwrap()]),
-    });
-
     // register: 40 stars, the subject shifted by (3.25, -2.5).
     let stars = random_stars(11, 40, 16.0, 224.0);
     let shifted: Vec<(f64, f64, f64)> = stars.iter().map(|&(x, y, a)| (x + 3.25, y - 2.5, a)).collect();
@@ -418,13 +423,18 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let ref_path = write_mono(d, "reference.fits", 256, 256, &reference_plane);
     let sub_path = write_mono(d, "subject.fits", 256, 256, &subject_plane);
     let cfg = RegistrationConfig::default();
+    // Registration reads each frame's stored star list (spec 5.3), the list Measure writes: both frames are measured.
+    let reg_opts = MeasureOptions::for_test(9_000);
+    let (ref_m, ref_fits) = measure_frame_full(&ref_path, None, &reg_opts, Some(pool), &cancel, None).unwrap();
+    let (sub_m, sub_fits) = measure_frame_full(&sub_path, None, &reg_opts, Some(pool), &cancel, None).unwrap();
     let reg = pool.install(|| {
-        let reference = reference_stars(&ref_path, &cfg, Some(pool), None).unwrap();
+        let reference = reference_stars(&ref_path, &cfg, &ref_fits, ref_m.channels[0].whole).unwrap();
         register_frame(
             &reference,
             &sub_path,
+            &sub_fits,
+            sub_m.channels[0].whole,
             &cfg,
-            Some(pool),
             &cancel,
             None,
             SeedPolicy::QuadFirst,
@@ -495,14 +505,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         scale: 128,
         ..Default::default()
     };
-    let ln_measure = MeasureOptions {
-        psf_model: PsfModel::Moffat4,
-        max_stars: 200,
-        ..Default::default()
-    };
+    let ln_measure = MeasureOptions::for_test(200);
     let ln_sidecar = d.join("ln_member.athln");
     pool.install(|| {
-        let for_detection = LnReferenceForDetection::build(&ln_reference, PsfModel::Moffat4, 200, Some(pool), None);
+        // The member's own star list: the one measure path on the member's plane (the frame's `.p0` list).
+        let (_, member_fits) = measure_frame_full(&ln_path, None, &ln_measure, Some(pool), &cancel, None)
+            .expect("the LN fixture member measures");
+        let for_detection = LnReferenceForDetection::build(&ln_reference, &ln_measure, Some(pool), &[]);
         let ref_models: Vec<BackgroundModel> = ln_reference
             .planes
             .iter()
@@ -534,14 +543,13 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
             &for_detection,
             &ref_models,
             &frame,
-            LnScaleSeeds::ForcedDetection,
+            LnScaleSeeds::Measured(std::slice::from_ref(&member_fits)),
             &ln_cfg,
             ln_cfg.scale,
             &ln_measure,
             cfg.interpolation,
             cfg.clamping_threshold,
             &ln_sidecar,
-            None,
             Some(pool),
             &cancel,
         )
@@ -599,15 +607,19 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
                 sky_ring: f64::NAN,
                 sky_ring_sigma: f64::NAN,
                 sky_ring_n: 0,
-                ap_sum: if i == 3 { f64::NAN } else { 4096.5 + 512.0 * f },
+                ap: std::array::from_fn(|k| if i == 3 && k > 2 { f64::NAN } else { 4096.5 + 512.0 * f + 16.0 * k as f64 }),
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags: StarFlags(u8::try_from(i).expect("a small index")),
+                fwhm_eff: None,
+                pre_snr: None,
+                sigma_d: None,
+                weight: 1.0,
             }
         })
         .collect();
     let athf_path = d.join("literal.athf");
-    write_fits(&athf_path, &fits).expect("the fits artifact writes");
+    write_fits(&athf_path, true, &fits).expect("the fits artifact writes");
     rows.push(Computed {
         stage: "fits_artifact_format",
         versions: &["FITS_ARTIFACT_VERSION"],
@@ -635,7 +647,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
             map: PixelMap::linear(Linear::identity()).unwrap(),
             measurement: pool
                 .install(|| {
-                    measure_frame_full(p, &opts, Some(pool), &cancel, SeedOverride::Fast, None)
+                    measure_frame_full(p, None, &opts, Some(pool), &cancel, None)
                 })
                 .unwrap()
                 .0,
@@ -649,6 +661,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
     let integration = IntegrationConfig::default();
     let normalization = NormalizationConfig::default();
     let input = GroupInput {
+        psf_family: false,
         frames: &int_frames,
         reference: 0,
         width: 128,
@@ -745,7 +758,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         write_weight_map: true,
         write_coverage: false,
         stats_on_covered: false,
-        stats_rect: None,
+        stats_area: None,
         measure: &opts,
         ram_total_bytes: Some(8 << 30),
         force_exact_overlap_for_measurement: false,
@@ -1052,7 +1065,6 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
         flat_norm_mode: FlatNormMode::CentralThird,
         cfa_geometry: None,
         params: LightCalParams::default(),
-        scale_divisor: OUTPUT_SCALE_DIVISOR,
         output_path: d.join("cal_out.fits"),
         cards: vec![],
         scratch_dir: d.to_path_buf(),
@@ -1143,8 +1155,7 @@ fn write_u16_fits(path: &Path, w: usize, h: usize, values: &[u16]) -> PathBuf {
 /// drizzle on at scale 2 and the shipped local-normalization setting (local normalization for the rejection only): the
 /// checksum covers the plane data of the master and of the drizzled master, and no header card (the cards are pinned by
 /// the pipeline's own tests, and `SWCREATE`, `SLM_VER` and `SLM_CFG` carry the build). It moves with any stage version
-/// and with the formats the chain writes and reads back (`LN_GRID_VERSION`, `FITS_ARTIFACT_VERSION`,
-/// `PASS1_ARTIFACT_VERSION`), and with `PIPELINE_VERSION` when the glue between the stages changes those bytes (the
+/// and with the formats the chain writes and reads back (`LN_GRID_VERSION`, `FITS_ARTIFACT_VERSION`), and with `PIPELINE_VERSION` when the glue between the stages changes those bytes (the
 /// order frames are taken in, the gates on local normalization and the rejection bitmaps).
 #[cfg(feature = "pipeline")]
 fn pipeline_row(pool: &Arc<rayon::ThreadPool>, d: &Path) -> Computed {
@@ -1196,7 +1207,6 @@ const PIPELINE_VERSIONS: &[&str] = &[
     "ENGINE_VERSION",
     "MEASURE_STAGE_VERSION",
     "MEASURE_VERSION",
-    "PASS1_ARTIFACT_VERSION",
     "ALIGN_VERSION",
     "LN_MODEL_VERSION",
     "LN_GRID_VERSION",

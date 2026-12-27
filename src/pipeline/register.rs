@@ -1,11 +1,12 @@
 //! The `register` stage: every frame onto one reference, then the reweigh.
 //!
 //! This mirrors Athenaeum's Register stage (`register_group_pass`, then `reweigh_groups`) for one group, without the
-//! catalog, the two-pass reference pick, the plate-solve seed and the project grid (P2-R3). The reference is a file
-//! the user names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]).
-//! Each included frame's stars are detected (a single-plane frame reuses Measure's `.athf` fits instead of detecting
-//! again, as Athenaeum's mono path does) and aligned onto the reference's; the reference itself, when it is one of the
-//! frames, gets the identity.
+//! catalog, the two-pass reference pick, the plate-solve seed and the project grid. The reference is a file the user
+//! names (a frame of the stack, or any calibrated FITS) or the best-weighted frame ([`ReferenceChoice`]). Each
+//! included frame's stars are read from its star list, Measure's `.p0.athf` (a mono frame and an OSC frame alike; no
+//! detection runs here) and aligned onto the reference's; the reference itself, when it is one of the frames, gets
+//! the identity. A reference outside the stack has no list there: it is measured on the fly with the stack's Measure
+//! options and the mosaic rule, its list used as any frame's and written nowhere.
 //!
 //! Products, under `<work>/register/`:
 //! - `transforms.json`: one row per frame, with its map ([`TransformsReport`]);
@@ -15,12 +16,12 @@
 //!
 //! A named reference that the selection left out is kept in the stack with a warning (a manual pin, as in Athenaeum's
 //! stage 4) and stays under the weight floor; an auto pick is neither. A registered file carries starloom's own cards
-//! (`SLM_VER`, `SLM_CFG`, `SLM_PLV`, `SLM_REF`) and none of its source's `ATH_*` or checksum cards (P2-R6, SL-8).
+//! (`SLM_VER`, `SLM_CFG`, `SLM_PLV`, `SLM_REF`) and none of its source's `ATH_*` or checksum cards.
 //!
 //! A frame that fails to register is excluded when `selection.exclude_on_registration_failure` is set (its row says
 //! why) and refuses the run otherwise, as Athenaeum's run does. A frame that Measure's selection left out is not
-//! registered; its row says so, and a later command that includes it under another config asks for this command again
-//! (P2-R24). Everything that decodes a pixel or detects a star runs on the context's pool (SL-9).
+//! registered; its row says so, and a later command that includes it under another config asks for this command
+//! again. Everything that decodes a pixel runs on the context's pool.
 
 use std::path::{Path, PathBuf};
 
@@ -38,12 +39,11 @@ use crate::pipeline::formats::{
 use crate::pipeline::measure::fan_out;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::weights::{keep_named_reference, subset_measure, weigh};
-use crate::pipeline::measure::athf_in;
+use crate::pipeline::measure::{athf_in, measure_outside_the_stack};
 use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage, SLM_CFG, SLM_PLV, SLM_VER};
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
-use crate::stacking::fits_artifact::read_fits;
-use crate::stacking::psf_signal::StarFit;
+use crate::stacking::fits_artifact::{read_fits, FitsArtifact};
 use crate::stacking::register::align::{model_name, Alignment, SeedPolicy, MIN_INLIERS};
 use crate::stacking::register::detect::stars_from_fits;
 use crate::stacking::register::frame::{
@@ -51,13 +51,14 @@ use crate::stacking::register::frame::{
 };
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
-use crate::stacking::weights::{best_by_weight, FrameWeight};
+use crate::stacking::measure::FrameMeasurement;
+use crate::stacking::weights::{best_by_weight, defers_weight_gate, pick_eligible, star_count_ranks, FrameWeight, NoReference};
 
 /// The stage's folder under the working folder.
 pub const REGISTER_DIR: &str = "register";
 /// The folder of the registered frames, under [`REGISTER_DIR`].
 pub const REGISTERED_DIR: &str = "registered";
-/// The card naming the reference a registered frame was resampled onto (P2-R6).
+/// The card naming the reference a registered frame was resampled onto.
 pub const SLM_REF: &str = "SLM_REF";
 
 /// Planes of one reference-geometry channel resident while a worker registers a mono frame (Athenaeum's
@@ -119,42 +120,79 @@ pub fn registered_path(work_dir: &Path, frame: &Path) -> PathBuf {
 // The reference
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A copy of Athenaeum's `MeasuredFrame::in_reference_pick`: included, and not under the Measure-time floor that the PSF
-/// family defers.
-fn in_reference_pick(f: &MeasureFrame) -> bool {
-    f.included && !f.measure_floored
-}
-
-/// The best-weighted frame a reference pick may see (`best_included_idx`): a frame whose weight never computed ranks
-/// last rather than dropping out.
-fn pick_auto(finished: &MeasureReport) -> Result<usize> {
-    let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
-    let weights: Vec<FrameWeight> = finished.frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
-    let included: Vec<bool> = finished.frames.iter().map(in_reference_pick).collect();
-    let star_counts: Vec<usize> = finished.frames.iter().map(|f| f.measurement.as_ref().map_or(0, |m| m.min_stars())).collect();
-    best_by_weight(&weights, &included, &star_counts)
-        .ok_or_else(|| anyhow!("no frame can be the reference: none is included and clear of the weight floor; name one with --reference FILE"))
-}
-
-/// A single-plane frame's own Measure fits, for detection to reuse (`resolve_register_fits`): `None` when the file is
-/// missing or unreadable, or when the cuts leave too few stars to align on (detection then runs, as in Athenaeum).
-fn frame_fits(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> Option<Vec<StarFit>> {
-    let path = athf_in(fits_root, frame_stem(file), 0);
-    let fits = match read_fits(&path) {
-        Ok(fits) => fits,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "register: no readable fits artifact; detecting");
-            return None;
+/// Whether a frame's own star list can register frames: at least [`MIN_INLIERS`] stars after registration's own cuts
+/// (`stars_from_fits`, as `detect_frame_stars` takes them), for any frame, measured or not (Athenaeum issue #38, Codex r2:
+/// a reference whose list is too short refuses every other frame). A missing or unreadable list is logged by
+/// [`frame_list`] and is no usable list.
+fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
+    match frame_list(fits_root, file, None) {
+        Ok(list) => {
+            let usable = stars_from_fits(&list.fits, list.whole, &cfg.registration.detection, cfg.registration.max_stars).len();
+            if usable < MIN_INLIERS {
+                tracing::warn!(path = %file.display(), count = usable, "register: too few usable stars after cuts; the frame is no reference candidate");
+            }
+            usable >= MIN_INLIERS
         }
-    };
-    // The same cut and truncation detection's own fits branch will run, judged here rather than discovered after
-    // RANSAC.
-    let usable = stars_from_fits(&fits, &cfg.registration.detection, cfg.registration.max_stars).len();
-    if usable < MIN_INLIERS {
-        tracing::warn!(path = %file.display(), count = usable, "register: fits artifact has too few usable stars after cuts; detecting");
-        return None;
+        Err(_) => false,
     }
-    Some(fits)
+}
+
+/// The frames the automatic reference may be (Athenaeum issue #38, Codex r3 and the Fable judge), the CLI's side of core's
+/// `reference_candidates`: included, clear of the Measure-time floor and with a usable star list (`usable`, [`usable_list`],
+/// asked for every frame that is included and clear of the floor, measured or not), then the measured preference LAST
+/// ([`pick_eligible`], PSF family only): a frame that did not measure is a candidate only when no admissible frame is
+/// measured. Never stored, so a frame that drops out of the admissible set (an unusable list) cannot leave the others
+/// ranked behind a preference it set.
+fn reference_candidates(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Vec<bool> {
+    let admissible: Vec<bool> = frames.iter().enumerate().map(|(i, f)| f.included && !f.measure_floored && usable(i)).collect();
+    // A frame with no measurement is not included, so it is not admissible; `pick_eligible` reads measured rows only.
+    let rows: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].measurement.is_some()).collect();
+    let measurements: Vec<&FrameMeasurement> = rows.iter().filter_map(|&i| frames[i].measurement.as_ref()).collect();
+    let admissible_rows: Vec<bool> = rows.iter().map(|&i| admissible[i]).collect();
+    let eligible = pick_eligible(&measurements, &admissible_rows, psf_family);
+    let mut out = vec![false; frames.len()];
+    for (k, &i) in rows.iter().enumerate() {
+        out[i] = eligible[k];
+    }
+    out
+}
+
+/// The best-weighted frame a reference pick may see ([`reference_candidates`]): a frame whose weight never computed ranks
+/// last rather than dropping out. When no frame is a candidate the refusal names the first step that emptied the mask
+/// ([`NoReference`], the wording core's run uses).
+fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {
+    let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
+    let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
+    // The usable list is asked once per frame that is included and clear of the floor.
+    let usable_memo: Vec<std::cell::OnceCell<bool>> = frames.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let usable_once = |i: usize| *usable_memo[i].get_or_init(|| usable(i));
+    let candidates = reference_candidates(frames, psf_family, &usable_once);
+    // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
+    let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
+    if let Some(idx) = best_by_weight(&weights, &candidates, &star_counts) {
+        return Ok(idx);
+    }
+    let step = NoReference::first_empty_step(frames.iter().enumerate().map(|(i, f)| (f.included, f.measure_floored, usable_memo[i].get().copied().unwrap_or(false))));
+    bail!("no frame can be the reference: {}; name one with --reference FILE", step.reason())
+}
+
+/// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
+/// every plane). A missing or unreadable list is an error, logged here and returned: registration runs no detection
+/// of its own, so a frame without its list cannot be registered (spec 5.3). `left_out` is Measure's own reason when it
+/// left the frame out of the stack: the error says so instead of "run measure first", which would be false (measure ran).
+fn frame_list(fits_root: &Path, file: &Path, left_out: Option<&str>) -> Result<FitsArtifact> {
+    let path = athf_in(fits_root, frame_stem(file), 0);
+    read_fits(&path).map_err(|e| {
+        tracing::error!(path = %path.display(), frame = %file.display(), error = %e, "register: the frame's star list cannot be read");
+        match left_out {
+            Some(why) => anyhow!(
+                "no star list for {} at {} ({e}): measure left the frame out ({why}); name another reference",
+                file.display(),
+                path.display()
+            ),
+            None => anyhow!("no readable star list for {} at {} ({e}); run measure first", file.display(), path.display()),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -188,7 +226,7 @@ fn is_structural(key: &str) -> bool {
     matches!(
         key,
         "SIMPLE" | "BITPIX" | "EXTEND" | "BZERO" | "BSCALE" | "BLANK" | "PCOUNT" | "GCOUNT" | "XTENSION" | "END" | "COMMENT" | "HISTORY"
-            | "CONTINUE" | "DATAMIN" | "DATAMAX" | "ZIMAGE"
+            | "CONTINUE" | "DATAMIN" | "DATAMAX" | "ZIMAGE" | crate::calibration_library::light_cal::CEILING_CARD
     ) || key.starts_with("NAXIS")
 }
 
@@ -336,10 +374,11 @@ fn unmapped_row(file: &Path, error: String) -> TransformFrame {
 /// Registers `frames` (calibrated plain-FITS frames `measure` has rows for) onto `reference`, reweighs, and writes
 /// `<work>/register/` ([module docs](self)).
 ///
-/// `measure` holds the stored measurements as `measure.json` has them; the weights, the selection and the Measure-time
-/// floor are computed again from it under `cfg` ([`finish`], P2-R21), and only the frames that selection includes are
-/// registered (plus the reference when it is one of the frames). A frame with no row in `measure` refuses the run,
-/// naming it and `starloom measure` (P2-R24). `write_registered` also writes every registered frame's resampled copy.
+/// `measure` holds the stored measurements as `measure.json` has them; the weights, the selection and the
+/// Measure-time floor are computed again from it under `cfg` ([`finish`]), and only the frames that selection
+/// includes are registered (plus the reference when it is one of the frames). A frame with no row in `measure`
+/// refuses the run, naming it and `starloom measure`. `write_registered` also writes every registered frame's
+/// resampled copy.
 ///
 /// The products are built in `<work>/register.part/` and renamed into place together with the manifest entry
 /// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. A group with fewer than
@@ -388,21 +427,35 @@ fn run(
             (idx.map_or_else(|| path.clone(), |i| files[i].clone()), true, idx)
         }
         ReferenceChoice::Auto => {
-            let idx = pick_auto(&finished)?;
+            let fits_root = finished.fits_root(ctx.work_dir);
+            let idx = pick_auto(&finished.frames, defers_weight_gate(cfg.measurement.weight_mode), &|i| usable_list(&fits_root, &files[i], cfg))?;
             (files[idx].clone(), false, Some(idx))
         }
     };
+    // Why Measure left a pinned reference out, before the pin keeps it: a missing list is then told with that reason.
+    let left_out: Option<String> = ref_idx
+        .filter(|_| pinned)
+        .map(|i| &finished.frames[i])
+        .filter(|f| !f.included)
+        .map(|f| f.reason.clone().unwrap_or_else(|| "excluded".to_string()));
     // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
     keep_named_reference(ctx, &mut finished, ref_idx.filter(|_| pinned).map(|i| files[i].as_path()))?;
-    // Measure's fits seed a frame's stars only when every frame of the group is one plane (Athenaeum reuses them when
-    // the group's stage-one planes are 1); a reference outside the stack gets fresh detection and supplies stars and
-    // grid only (P2-R3).
-    let reuse_fits = finished.frames.iter().filter_map(|f| f.measurement.as_ref()).all(|m| m.channels.len() == 1);
-    let ref_planes = ref_idx.and_then(|i| finished.frames[i].measurement.as_ref()).map(|m| m.channels.len());
+    // Every frame's stars come from its stored star list (spec 5.3), the reference's too when it is a frame of the stack.
+    // A reference outside the stack has no list in the working folder and supplies stars and grid only (P2-R3): it is
+    // measured on the fly with the stack's Measure options and the mosaic rule, used as any frame's list, and written
+    // nowhere.
     let fits_root = finished.fits_root(ctx.work_dir);
-    let ref_fits = if reuse_fits && ref_planes == Some(1) { frame_fits(&fits_root, &ref_file, cfg) } else { None };
-    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, Some(&ctx.pool), ref_fits.as_deref())
-        .map_err(|e| anyhow!("reference star detection failed for {}: {e}", ref_file.display()))?;
+    let (ref_fits, ref_whole) = match ref_idx {
+        Some(_) => {
+            let list = frame_list(&fits_root, &ref_file, left_out.as_deref())?;
+            (list.fits, list.whole)
+        }
+        None => measure_outside_the_stack(ctx, cfg, &ref_file)?,
+    };
+    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_fits, ref_whole).map_err(|e| {
+        tracing::warn!(path = %ref_file.display(), error = %e, "register: the reference's header could not be read");
+        anyhow!("reference stars failed for {}: {e}", ref_file.display())
+    })?;
     let (ref_w, ref_h) = (ref_stars.width, ref_stars.height);
     let ref_facts: Option<FrameFacts> = match ref_idx {
         Some(i) => sources.get(&files[i]).cloned(),
@@ -461,7 +514,6 @@ fn run(
                 &sources,
                 f,
                 Some(i) == ref_idx,
-                reuse_fits,
                 write_registered_files.then(|| RegisteredOut {
                     dir: part_dir.join(REGISTERED_DIR),
                     wcs: &reference_wcs,
@@ -558,7 +610,7 @@ fn run(
     Ok(RegisterReport { transforms, weights, registered })
 }
 
-/// Registers one frame: its stars (Measure's fits for a single-plane frame, else detection), the alignment onto the
+/// Registers one frame: its stars (its stored star list), the alignment onto the
 /// reference, and its registered copy when asked. The reference itself gets the identity.
 #[allow(clippy::too_many_arguments)]
 fn register_one(
@@ -570,7 +622,6 @@ fn register_one(
     sources: &FrameMap<FrameFacts>,
     frame: &MeasureFrame,
     is_reference: bool,
-    reuse_fits: bool,
     registered_out: Option<RegisteredOut<'_>>,
 ) -> Outcome {
     let registration = if is_reference {
@@ -582,9 +633,8 @@ fn register_one(
             // The gate and the order of Athenaeum's `registration_gate_and_hint`, with no plate-solve hint.
             let gate = scale_gate_for(frame_scale, ref_scale);
             let policy = if ratio_wants_seed(scale_ratio_for(frame_scale, ref_scale)) { SeedPolicy::WcsFirst } else { SeedPolicy::QuadFirst };
-            let planes = frame.measurement.as_ref().map_or(0, |m| m.channels.len());
-            let fits = if reuse_fits && planes == 1 { frame_fits(fits_root, &frame.file, cfg) } else { None };
-            let detected = detect_frame_stars(&frame.file, &cfg.registration, Some(&ctx.pool), fits.as_deref())
+            let list = frame_list(fits_root, &frame.file, None).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
+            let detected = detect_frame_stars(&frame.file, &cfg.registration, &list.fits, list.whole)
                 .map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
             if ctx.check_cancelled().is_err() {
                 return Err("registration cancelled".to_string());
@@ -620,5 +670,112 @@ fn remove_part(dir: &Path) {
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(path = %dir.display(), error = %e, "cannot remove a half-written stage folder");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+
+    fn row(id: usize, stars: f64) -> MeasureFrame {
+        MeasureFrame {
+            file: PathBuf::from(format!("f{id}.fits")),
+            measurement: Some(FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement { stars_fitted: stars, ..Default::default() }],
+                duration_ms: 0,
+            }),
+            weight: Some(FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None }),
+            included: true,
+            reason: None,
+            measure_floored: false,
+            folded_from: Vec::new(),
+        }
+    }
+
+    /// Spec 5.2: the automatic reference's tie-break reads the unrounded star count. Equal weight, counts 100.2 and 100.4
+    /// both show 100 (a ranking on the rounded count ties and keeps the later frame); the 100.4 frame wins in both orders.
+    #[test]
+    fn the_automatic_reference_reads_the_unrounded_star_count() {
+        for (counts, expected) in [([100.4, 100.2, 50.0], 0), ([100.2, 100.4, 50.0], 1)] {
+            let frames: Vec<MeasureFrame> = counts.iter().enumerate().map(|(i, &c)| row(i, c)).collect();
+            assert_eq!(
+                frames[0].measurement.as_ref().unwrap().min_stars(),
+                frames[1].measurement.as_ref().unwrap().min_stars(),
+                "premise: both round alike"
+            );
+            assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), expected, "counts {counts:?}");
+        }
+    }
+
+    /// Athenaeum issue #38, Codex r2: the automatic reference must have a usable star list. Three frames with eight usable
+    /// stars each and a higher-weight frame with seven: the top-weight frame is skipped and the ranking takes the next, so
+    /// the reference can register the others; when no included frame has a usable list the pick refuses with that reason.
+    #[test]
+    fn the_automatic_reference_has_a_usable_star_list() {
+        let mut frames: Vec<MeasureFrame> = (0..4).map(|i| row(i, 50.0)).collect();
+        for (i, w) in [(0, 1.0), (1, 0.9), (2, 0.8), (3, 0.7)] {
+            frames[i].weight = Some(FrameWeight { channels: vec![w], normalized: vec![w], mean: w, normalized_mean: w, missing: None });
+        }
+        let usable_counts = [7usize, 8, 8, 8];
+        let usable = |i: usize| usable_counts[i] >= MIN_INLIERS;
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0, "premise: the seven-star frame wins on weight");
+        assert_eq!(pick_auto(&frames, true, &usable).unwrap(), 1, "the next frame with a usable list");
+        let err = pick_auto(&frames, true, &|_| false).unwrap_err().to_string();
+        assert!(err.contains("no included frame has a usable star list (at least 8 stars after registration's cuts)"), "{err}");
+    }
+
+    /// A frame that measured: a FWHM on its one plane.
+    fn measured_row(id: usize, stars: f64) -> MeasureFrame {
+        let mut f = row(id, stars);
+        f.measurement.as_mut().unwrap().channels[0].fwhm_px = Some(3.0);
+        f
+    }
+
+    /// Athenaeum issue #38, Codex r3 (the Fable judge): the measured preference is evaluated at the pick, over the frames
+    /// that are included, clear of the floor and usable. One measured frame with seven usable stars beside three
+    /// not-measured frames with eight each, all above the floor: the measured frame is no candidate, so the preference
+    /// never fires and a not-measured frame is the reference. With a usable measured frame the preference holds. Outside
+    /// the PSF family there is no preference at all.
+    #[test]
+    fn a_not_measured_reference_is_picked_when_the_only_measured_frame_has_no_usable_list() {
+        let mut frames = vec![measured_row(0, 50.0), row(1, 50.0), row(2, 50.0), row(3, 50.0)];
+        for (i, w) in [(0, 1.0), (1, 0.9), (2, 0.8), (3, 0.7)] {
+            frames[i].weight = Some(FrameWeight { channels: vec![w], normalized: vec![w], mean: w, normalized_mean: w, missing: None });
+        }
+        let counts = [7usize, 8, 8, 8];
+        let usable = |i: usize| counts[i] >= MIN_INLIERS;
+        assert_eq!(pick_auto(&frames, true, &usable).unwrap(), 1, "the best not-measured frame with a usable list");
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0, "a usable measured frame is preferred");
+        // the preference is not stored: a not-measured frame outweighing the measured one still loses to it
+        frames[1].weight = Some(FrameWeight { channels: vec![2.0], normalized: vec![2.0], mean: 2.0, normalized_mean: 2.0, missing: None });
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 0);
+        assert_eq!(pick_auto(&frames, false, &|_| true).unwrap(), 1, "outside the PSF family every frame is a candidate");
+        // a measured frame under the floor is no candidate and must not block the others
+        frames[0].measure_floored = true;
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 1);
+    }
+
+    /// Issue #38, Codex r3: one reason per step that empties the mask, in the mask's order.
+    #[test]
+    fn an_empty_reference_mask_names_the_first_step_that_emptied_it() {
+        let mut frames: Vec<MeasureFrame> = (0..3).map(|i| measured_row(i, 50.0)).collect();
+        for f in &mut frames {
+            f.included = false;
+        }
+        let reason = |frames: &[MeasureFrame], usable: bool| pick_auto(frames, true, &move |_| usable).unwrap_err().to_string();
+        let nothing = reason(&frames, true);
+        assert!(nothing.contains("no frame is included to pick a reference from") && nothing.contains("--reference FILE"), "{nothing}");
+        for f in &mut frames {
+            f.included = true;
+            f.measure_floored = true;
+        }
+        assert!(reason(&frames, true).contains("no included frame is above the weight floor"));
+        for f in &mut frames {
+            f.measure_floored = false;
+        }
+        assert!(reason(&frames, false).contains("no included frame has a usable star list (at least 8 stars after registration's cuts)"));
     }
 }

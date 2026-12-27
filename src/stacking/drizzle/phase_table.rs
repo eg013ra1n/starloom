@@ -1,5 +1,4 @@
-//! The per-phase drop-overlap table (Tier C item C2, spec
-//! `2026-09-20-stacking-compute-tierC-design.md` §3, ruling C-3).
+//! The per-phase drop-overlap table.
 //!
 //! What it replaces: `super::deposit_band` used to map each source
 //! pixel's four drop corners through the frame's `ForwardEval`
@@ -19,57 +18,39 @@
 //! then costs one floor + one table lookup + up to ~9–16 multiply-adds,
 //! with no division at all.
 //!
-//! **Level preservation (ruling R-M3-2) holds by construction.** Every
-//! phase's own area row is a partition of the SAME quad — the clips of one
-//! convex polygon against the disjoint unit cells its bounding box covers
-//! — so each row sums to the quad's area exactly as the per-pixel clips
-//! did. `I / W` is therefore still the input level for a uniform field,
-//! at every scale and `dropShrink`. Pinned by
-//! `every_phase_row_sums_to_the_drops_own_area`.
+//! **Level preservation holds by construction.** Every phase's own area row is a partition of the SAME quad — the
+//! clips of one convex polygon against the disjoint unit cells its bounding box covers — so each row sums to the
+//! quad's area exactly as the per-pixel clips did. `I / W` is therefore still the input level for a uniform field, at
+//! every scale and `dropShrink`. Pinned by `every_phase_row_sums_to_the_drops_own_area`.
 //!
-//! **What moves numerically.** A pixel's phase is rounded to the centre of
-//! its `1 / PHASES` bin, so its area is split among the neighbouring
-//! output pixels as if the drop sat at most `1 / (2 · PHASES)` = 1/128 of
-//! an output pixel away from where it really is. The total deposited mass
-//! is unchanged (above); only its distribution among neighbours shifts.
-//! Spec §3.2 measured the resulting per-frame weight change at ≤ 1.6 %
-//! (nearest) / < 0.1 % (bilinear) and the master-level change at 0.1 % /
-//! 0.007 % over 208 frames; the fixture pins
-//! `the_phase_table_tracks_the_exact_clip_on_a_rotated_frame` and
-//! `..._on_a_tps_frame` hold the per-pixel deviation to ≤ 2 % of the local
-//! value with the plane level within 1e-3 and coverage identical.
+//! **What moves numerically.** A pixel's phase is rounded to the centre of its `1 / PHASES` bin, so its area is split
+//! among the neighbouring output pixels as if the drop sat at most `1 / (2 · PHASES)` = 1/128 of an output pixel away
+//! from where it really is. The total deposited mass is unchanged (above); only its distribution among neighbours
+//! shifts. The resulting per-frame weight change was measured at ≤ 1.6 % (nearest) / < 0.1 % (bilinear) and the
+//! master-level change at 0.1 % / 0.007 % over 208 frames; the fixture pins
+//! `the_phase_table_tracks_the_exact_clip_on_a_rotated_frame` and `..._on_a_tps_frame` hold the per-pixel deviation
+//! to ≤ 2 % of the local value with the plane level within 1e-3 and coverage identical.
 //!
-//! **Under distortion** the parallelogram varies slowly across the frame,
-//! so the table is rebuilt per [`TILE`]-pixel source tile from the map's
-//! LOCAL Jacobian at that tile's centre ([`super::geom::map_drop_at`]).
-//! Ruling C-3 fixes the shape: one table per frame for
-//! `distortion.is_none()`, one per 256-px tile otherwise, the phase bin's
-//! own CENTRE as its representative. [`PHASES`] is 64 (ruling C-21 —
-//! see that constant's own doc for the measurement that set it).
+//! **Under distortion** the parallelogram varies slowly across the frame, so the table is rebuilt per [`TILE`]-pixel
+//! source tile from the map's LOCAL Jacobian at that tile's centre ([`super::geom::map_drop_at`]). One table per
+//! frame for `distortion.is_none()`, one per 256-px tile otherwise, the phase bin's own CENTRE as its representative.
+//! [`PHASES`] is 64 (see that constant's own doc for the measurement that set it).
 //!
-//! **What the table never decides.** It supplies the GEOMETRY of one
-//! drop's overlap and nothing else: which source pixels are read, whether
-//! a pixel is rejected (`.rej`), which colour plane a mosaic pixel routes
-//! to ([`super::geom::cfa_plane_of`], M4d ruling R-M4d-2), the local
-//! normalization grid, the frame weight and the output pair are all
-//! exactly the exact path's and are applied by the SAME shared code —
-//! `super::deposit_band` resolves `(cells, areas)` from one arm or the
-//! other and then runs ONE accumulation loop.
+//! **What the table never decides.** It supplies the GEOMETRY of one drop's overlap and nothing else: which source
+//! pixels are read, whether a pixel is rejected (`.rej`), which colour plane a mosaic pixel routes to
+//! ([`super::geom::cfa_plane_of`]), the local normalization grid, the frame weight and the output pair are all
+//! exactly the exact path's and are applied by the SAME shared code — `super::deposit_band` resolves `(cells, areas)`
+//! from one arm or the other and then runs ONE accumulation loop.
 
 use super::geom::{self, Quad};
 
-/// The phase grid's resolution per axis: a mapped drop centre's fractional
-/// position is rounded to the centre of one of `PHASES` bins on each axis
-/// (ruling C-3's representative), i.e. to within `1 / (2 · PHASES)` of an
-/// output pixel.
+/// The phase grid's resolution per axis: a mapped drop centre's fractional position is rounded to the centre of one
+/// of `PHASES` bins on each axis, i.e. to within `1 / (2 · PHASES)` of an output pixel.
 ///
-/// **64, not ruling C-3's original 32 — ruling C-21.** The deviation a
-/// tabulated deposit carries against the exact clip is the phase residual
-/// times the local RELATIVE gradient, so it peaks on star wings (a
-/// Gaussian's relative gradient is `r / σ²` per pixel) and scales as
-/// `1 / PHASES`. Measured end to end through
-/// `the_phase_table_tracks_the_exact_clip_on_a_rotated_frame` and its TPS
-/// sibling, max over every covered pixel:
+/// **Why 64 and not 32.** The deviation a tabulated deposit carries against the exact clip is the phase residual
+/// times the local RELATIVE gradient, so it peaks on star wings (a Gaussian's relative gradient is `r / σ²` per
+/// pixel) and scales as `1 / PHASES`. Measured end to end through
+/// `the_phase_table_tracks_the_exact_clip_on_a_rotated_frame` and its TPS sibling, max over every covered pixel:
 ///
 /// | `PHASES` | rotated 1° | tps |
 /// | -------- | ---------- | --- |
@@ -77,27 +58,18 @@ use super::geom::{self, Quad};
 /// | 32 | 2.17 % | 2.55 % |
 /// | **64** | **1.09 %** | **1.63 %** |
 ///
-/// Not a fixture-size artefact: at the M3 fixtures' own 64x48 the rotated
-/// case still read 2.13 % at `PHASES = 32`. The Tier C plan's per-pixel
-/// gate is 2 %, which 32 does not reach and 64 does — ruling C-21: the
-/// tolerance is the gate and does not move to fit the constant; the
-/// constant moves to fit the tolerance.
+/// Not a fixture-size artefact: at the small fixtures' 64x48 the rotated case still read 2.13 % at `PHASES = 32`. The
+/// tolerance is 2 % per pixel, which 32 does not reach and 64 does.
 ///
-/// The cost is a 4x table (≈ 212 KB, so the lookup reads L2 rather than
-/// L1) and a 4x build. On the DEFAULT per-frame arm that build happens
-/// once per (frame, plane) — ≈ 1 ms against ≈ 1.6 s of deposit for ten
-/// 26 Mpx frames — and on the per-[`TILE`] arm it is paid per tile, which
-/// ruling C-21 accepts for a path that is not the default and has no
-/// real-data case (no registration in the acceptance catalog carries a
-/// distortion layer).
+/// The cost is a 4x table (≈ 212 KB, so the lookup reads L2 rather than L1) and a 4x build. On the DEFAULT per-frame
+/// arm that build happens once per (frame, plane) — ≈ 1 ms against ≈ 1.6 s of deposit for ten 26 Mpx frames — and on
+/// the per-[`TILE`] arm it is paid per tile, a path that is not the default.
 pub const PHASES: usize = 64;
 
-/// The source-tile edge, in SOURCE pixels, a distortion map's table is
-/// rebuilt over (ruling C-3). A tile's table is built from the map's local
-/// Jacobian at the tile CENTRE, so the worst in-tile error is the map's
-/// own Jacobian variation over half a tile — which for every registration
-/// distortion this pipeline fits (M4c's own hold-out rms was 0.1–0.2 px
-/// over a whole 26 Mpx frame) is far below the phase quantization above.
+/// The source-tile edge, in SOURCE pixels, a distortion map's table is rebuilt over. A tile's table is built from the
+/// map's local Jacobian at the tile CENTRE, so the worst in-tile error is the map's own Jacobian variation over half
+/// a tile — which for every registration distortion this pipeline fits (the measured hold-out rms was 0.1–0.2 px over
+/// a whole 26 Mpx frame) is far below the phase quantization above.
 pub const TILE: usize = 256;
 
 /// The largest cell offset, in output pixels from the floor of the mapped
@@ -248,15 +220,12 @@ impl PhaseTable {
         (&self.cells[lo..hi], &self.areas[lo..hi])
     }
 
-    /// The tabulated drop's own area in output pixels² — the value every
-    /// phase row sums to (ruling R-M3-2).
+    /// The tabulated drop's own area in output pixels² — the value every phase row sums to.
     pub fn drop_area(&self) -> f64 {
         self.drop_area
     }
 
-    /// Bytes this table's three vectors hold — reported by the probe so
-    /// the per-frame / per-tile footprint the spec quotes (≈ 37–55 KB)
-    /// stays an observed number rather than an estimate.
+    /// Bytes this table's three vectors hold — for a report of the memory use.
     pub fn heap_bytes(&self) -> usize {
         self.starts.len() * std::mem::size_of::<u32>()
             + self.cells.len() * std::mem::size_of::<(i8, i8)>()

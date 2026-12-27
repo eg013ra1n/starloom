@@ -3,14 +3,12 @@
 //!
 //! Part of the base layer (no feature needed): `integration::storage_class` re-exports it for the engine's callers.
 //!
-//! **Two classes, not three.** The obvious third — rotational vs solid state —
-//! is deliberately absent. The profiled 7200 rpm SATA drive got *faster* with
-//! 10-way concurrency (research §3.1), so there is no measured case for giving
-//! a spinning disk fewer readers than an SSD, and answering "is this rotating"
-//! on macOS needs IOKit for a verdict nothing would act on. What genuinely
-//! inverts the policy is a NETWORK mount: it is latency-bound rather than
-//! seek-bound, so it wants MORE outstanding requests than the machine has
-//! cores — which is why read concurrency cannot ride the CPU thread pool.
+//! **Two classes, not three.** The obvious third — rotational vs solid state — is deliberately absent. The profiled
+//! 7200 rpm SATA drive got *faster* with 10-way concurrency, so there is no measured case for giving a spinning disk
+//! fewer readers than an SSD, and answering "is this rotating" on macOS needs IOKit for a verdict nothing would act
+//! on. What genuinely inverts the policy is a NETWORK mount: it is latency-bound rather than seek-bound, so it wants
+//! MORE outstanding requests than the machine has cores — which is why read concurrency cannot ride the CPU thread
+//! pool.
 //!
 //! Detection is a deterministic OS property on every platform, never a timing
 //! probe: a probe is non-deterministic, spends its first bands on a knowingly

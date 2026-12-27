@@ -1,8 +1,6 @@
-//! Deterministic RANSAC over the linear models (spec §3.2) with the four
-//! model-quality indexes of the math reference §5.2 — inlier ratio,
-//! overlap (convex-hull area covered by the inliers), regularity (grid
-//! occupancy of the inliers) and RMS — and the σ-weighted iterative
-//! refit that follows a successful sample.
+//! Deterministic RANSAC over the linear models with the four model-quality indexes of the math reference §5.2 —
+//! inlier ratio, overlap (convex-hull area covered by the inliers), regularity (grid occupancy of the inliers) and
+//! RMS — and the σ-weighted iterative refit that follows a successful sample.
 
 use super::linear::{fit_linear, residuals, rms, Linear, LinearKind, Pair};
 

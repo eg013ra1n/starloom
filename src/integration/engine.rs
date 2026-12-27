@@ -1,24 +1,24 @@
-//! Recipe orchestration (spec §4, §9): banded streaming + per-pixel combine.
-//! Memory: N × band, sized per build by `integration::band_budget` from the
-//! machine and the compute-queue ceiling (see that module) rather than a
-//! compile-time constant. Parallelism: rayon over the pixels of the current
-//! band via the shared image pool.
+//! Recipe orchestration: banded streaming + per-pixel combine. Memory: N × band, sized per build by
+//! `integration::band_budget` from the machine and the compute-queue ceiling (see that module) rather than a
+//! compile-time constant. Parallelism: rayon over the pixels of the current band via the shared image pool.
 
-use super::banded::{BandPlanes, BandSource};
+use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
 use super::combine::{self, combine_pixel, IntegrationRecipe};
 use super::io_policy::IoPolicy;
 use super::registered_source::RegisteredSource;
 use super::source::{FrameSource, RejectionBitSink, RejectionBitSource};
 use super::stats::NormalizationPair;
 use super::IntegrationError;
+use crate::calibration_library::light_cal::preload_master_plane;
+use astroimage::scale::near_zero_master_is_counts;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The version of the engine's per-pixel combine (banded streaming, rejection and the flat's normalization), used by
-/// calibration masters and master lights alike. A signal version: it enters no hash, and no cache keys this stage. Bump
-/// it when a change moves the output numbers; the `stage_goldens` test fails until it does, and Athenaeum's tripwire
-/// pins it so the bump is accepted on purpose (spec SL-19).
+/// calibration masters and master lights alike. A signal version: it enters no hash, and no cache keys this stage.
+/// Bump it when a change moves the output numbers; the `stage_goldens` test fails until it does, and Athenaeum's
+/// tripwire pins it so the bump is accepted on purpose.
 pub const ENGINE_VERSION: u32 = 2;
 
 /// One integrated plane and the accounting of the run that made it. Samples are in the units of the input frames (DN
@@ -44,14 +44,11 @@ pub struct IntegrationOutput {
     /// Output pixels whose ENTIRE stack was non-finite — nothing left to
     /// combine, so 0.0 was written.
     pub all_bad_pixels: usize,
-    /// Wall time spent inside `BandSource::read_band` across every band,
-    /// including a flat's pass-1 reads. Separated from `combine_duration`
-    /// because the two phases have completely different bottlenecks and only
-    /// the engine can tell them apart. Since perf tier 1 Task 1, `band_loop`
-    /// prefetches band N+1's read while band N combines, so this and
-    /// `combine_duration` overlap in wall-clock time — `read_duration +
-    /// combine_duration` may exceed the run's own elapsed time. Pass 1's
-    /// central-third read (flats only) stays sequential and is unaffected.
+    /// Wall time spent inside `BandSource::read_band` across every band, including a flat's pass-1 reads. Separated
+    /// from `combine_duration` because the two phases have completely different bottlenecks and only the engine can
+    /// tell them apart. `band_loop` prefetches band N+1's read while band N combines, so this and `combine_duration`
+    /// overlap in wall-clock time — `read_duration + combine_duration` may exceed the run's own elapsed time. Pass
+    /// 1's central-third read (flats only) stays sequential and is unaffected.
     pub read_duration: std::time::Duration,
     /// Wall time spent in the parallel per-pixel combine across every band.
     /// See `read_duration`'s doc for the overlap this now has with it.
@@ -71,24 +68,16 @@ pub struct IntegrationOutput {
     /// padding are never read, and a flat's pass 1 reads only its central
     /// third.
     pub bytes_read: u64,
-    /// Perf tier A Task 0 (audit §3.3, item I11): CPU time (thread-seconds,
-    /// summed — not wall time) spent inside per-pixel combine work, one
-    /// `Instant` delta per rayon leaf of `integrate_stack`'s row-processing
-    /// `for_each_init` (each leaf's own `RowState::Drop`, see
-    /// `engine.rs`'s `LeafCpuTimer`), added into a shared atomic. On a
-    /// fully parallel run this approaches `combine_duration × pool
-    /// threads`; it can never exceed that bound. `Duration::ZERO` for
-    /// `run_banded`'s plain average/median combine path, which has no
-    /// per-leaf timer of its own — that path is the simple, un-rejected
-    /// master-build combine `combine_duration` already accounts for well
-    /// enough on its own.
+    /// CPU time (thread-seconds, summed — not wall time) spent inside per-pixel combine work, one `Instant` delta per
+    /// rayon leaf of `integrate_stack`'s row-processing `for_each_init` (each leaf's own `RowState::Drop`, see
+    /// `engine.rs`'s `LeafCpuTimer`), added into a shared atomic. On a fully parallel run this approaches
+    /// `combine_duration × pool threads`; it can never exceed that bound. `Duration::ZERO` for `run_banded`'s plain
+    /// average/median combine path, which has no per-leaf timer of its own — that path is the simple, un-rejected
+    /// master-build combine `combine_duration` already accounts for well enough on its own.
     pub combine_cpu_duration: std::time::Duration,
-    /// `reject_linear_fit`'s outer convergence-loop pass count, summed over
-    /// every pixel stack this call combined (perf tier A Task 0, audit
-    /// §3.3). Zero unless `Rejection::LinearFitClip` was the active
-    /// algorithm for at least one pixel. Divide by `width * height` for the
-    /// per-plane mean the "plane integrated" log line reports
-    /// (`rejection_iters_mean`).
+    /// `reject_linear_fit`'s outer convergence-loop pass count, summed over every pixel stack this call combined.
+    /// Zero unless `Rejection::LinearFitClip` was the active algorithm for at least one pixel. Divide by `width *
+    /// height` for the per-plane mean the "plane integrated" log line reports (`rejection_iters_mean`).
     pub rejection_iters_total: u64,
     /// The pencil steps of the least-absolute-deviation line the linear-fit
     /// rejection clips against (each a line through one sample, its best
@@ -114,30 +103,22 @@ pub struct EngineProgress<'a> {
     /// the two progress numbers on the SAME event, not a bug. A bias-like
     /// build (one pass) never sees this — its two numbers always agree.
     ///
-    /// Fires MORE than once per band (fix round 2, I2): in addition to the
-    /// existing call at band END, `BandSource::read_band_with_progress`
-    /// calls this once per FRAME as its read completes, with `band_index_1based`/
-    /// `bands_total` held at the band currently in flight and
-    /// `bytes_read_so_far` climbing within it — Task 6 cut `bands_total` to
-    /// as few as 2, so waiting for a whole band to end can mean minutes of
-    /// silence otherwise. For a FLAT this callback also fires DURING pass 1
-    /// (`integrate_flat_inner`'s own read loop, before pass 2 has started at
-    /// all) with `band_index_1based` pinned at `0` — "no pass-2 band
-    /// reached yet" — against the same two-pass `bytes_total` used
-    /// everywhere else, so pass 1 is no longer a silent 25% of the run: a
-    /// caller only needs `bytes_read_so_far`/`bytes_total` to see it move.
+    /// Fires MORE than once per band: in addition to the existing call at band END,
+    /// `BandSource::read_band_with_progress` calls this once per FRAME as its read completes, with
+    /// `band_index_1based`/ `bands_total` held at the band currently in flight and `bytes_read_so_far` climbing
+    /// within it — `bands_total` can be as few as 2, so waiting for a whole band to end can mean minutes of silence
+    /// otherwise. For a FLAT this callback also fires DURING pass 1 (`integrate_flat_inner`'s own read loop, before
+    /// pass 2 has started at all) with `band_index_1based` pinned at `0` — "no pass-2 band reached yet" — against the
+    /// same two-pass `bytes_total` used everywhere else, so pass 1 is no longer a silent 25% of the run: a caller
+    /// only needs `bytes_read_so_far`/`bytes_total` to see it move.
     pub on_band: &'a (dyn Fn(usize, usize, u64, u64) + Sync),
 
-    /// Combine-phase tick (fix wave item 2, whole-branch review). `on_band`
-    /// above has nothing left to say once a band's bytes are all in — its
-    /// last call for a band already sits at that band's ceiling — but the
-    /// parallel per-pixel combine that follows can then run for seconds
-    /// (single digits on the profiling machine at 100 frames; scales as
-    /// frames x pixels / cores) with no read events left to hang a percent
-    /// off. Task 6 can resolve a build to exactly ONE band (routine at
-    /// >=32 GB visible RAM), which turns that silence into the WHOLE
-    /// combine: a progress indicator frozen at 100% reads as "finished and
-    /// stuck", worse than one frozen partway.
+    /// Combine-phase tick. `on_band` above has nothing left to say once a band's bytes are all in — its last call for
+    /// a band already sits at that band's ceiling — but the parallel per-pixel combine that follows can then run for
+    /// seconds (single digits on the profiling machine at 100 frames; scales as frames x pixels / cores) with no read
+    /// events left to hang a percent off. The band budget can resolve a build to exactly ONE band (routine at >=32 GB
+    /// visible RAM), which turns that silence into the WHOLE combine: a progress indicator frozen at 100% reads as
+    /// "finished and stuck", worse than one frozen partway.
     ///
     /// Fired from `band_loop`'s per-row tick, on both the master and the
     /// stacking path, via an `AtomicUsize` row counter, periodically (a row
@@ -169,16 +150,20 @@ pub struct EngineProgress<'a> {
 
 /// What is subtracted from each flat frame before it is normalized and combined.
 pub enum FlatPrecal {
-    /// A master bias or dark frame of the flats' size (`data` is `width * height` samples, row-major).
+    /// A master bias or dark frame of the flats' size (`data` is `width * height` samples, row-major). It is brought into
+    /// the flats' unit by its own `scale`.
     MasterFrame {
         /// The master's samples, row-major, `width * height` of them.
         data: Vec<f32>,
         /// Master width, in pixels; must equal the flats' width.
         width: usize,
         /// Master height, in pixels; must equal the flats' height.
-        height: usize
+        height: usize,
+        /// What the master's samples are worth ([`preload_master_plane`]).
+        scale: SampleScale,
     },
-    /// One constant, in the flats' own unit, subtracted from every pixel.
+    /// One constant in the counts of the first flat's own kind (ADU; a float in the unit range counts 65535 to 1.0),
+    /// subtracted from every pixel.
     SyntheticBias(f32),
     /// Nothing is subtracted.
     None,
@@ -530,13 +515,49 @@ fn band_loop<S: FrameSource + ?Sized>(
     })
 }
 
-/// Shared banded-combine core (the unweighted master path). `scale[i]`/`precal`
-/// transform frame i's samples before combining: v' = (v - precal(i, pixel)) * scale[i].
+/// What the samples of the file at `path` are worth; its pixels are read only when its header does not say. Frames of
+/// one master are combined in the unit of the first one by it.
+pub fn frame_scale(path: &Path, scratch_dir: &Path, cancel: &AtomicBool) -> Result<SampleScale, IntegrationError> {
+    let feed = ScaleFeed::open(path)?;
+    let scale = if feed.unit_needs_samples() {
+        preload_master_plane(path, scratch_dir, cancel)?.scale
+    } else {
+        feed.finish()
+    };
+    scale.map_err(|reason| {
+        tracing::error!(path = %path.display(), reason = %reason, "frame scale cannot be told");
+        IntegrationError::Scale { path: path.to_path_buf(), reason }
+    })
+}
+
+/// The factor that brings each frame's samples into the unit of the first frame, and that frame's scale. A frame already
+/// in it has a factor of exactly 1.
+fn unit_factors(
+    paths: &[PathBuf],
+    scratch_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f32>, Option<SampleScale>), IntegrationError> {
+    let mut scales: Vec<SampleScale> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IntegrationError::Cancelled);
+        }
+        scales.push(frame_scale(path, scratch_dir, cancel)?);
+    }
+    let first = scales.first().copied();
+    let unit = first.map_or(1.0, |s| s.full);
+    Ok((scales.iter().map(|s| (unit / s.full) as f32).collect(), first))
+}
+
+/// Shared banded-combine core (the unweighted master path). `units[i]`/`precal`/`scales[i]` transform frame i's samples
+/// before combining: v' = (v * units[i] - precal(pixel) * precal_unit) * scales[i].
 #[allow(clippy::too_many_arguments)]
 fn run_banded<S: FrameSource + ?Sized>(
     src: &S,
+    units: &[f32],
     scales: &[f32],
     precal: Option<&FlatPrecal>,
+    precal_unit: f32,
     recipe: IntegrationRecipe,
     pool: &rayon::ThreadPool,
     cancel: &AtomicBool,
@@ -571,14 +592,14 @@ fn run_banded<S: FrameSource + ?Sized>(
                     column.clear();
                     let idx = row_in_band * width + x;
                     for i in 0..n {
-                        let mut v = planes.sample(i, idx);
+                        let mut v = planes.sample(i, idx) * units[i];
                         if let Some(p) = precal {
                             match p {
                                 FlatPrecal::MasterFrame { data, width, .. } => {
                                     let gy = y0 + row_in_band;
-                                    v -= data[gy * *width + x];
+                                    v -= data[gy * *width + x] * precal_unit;
                                 }
-                                FlatPrecal::SyntheticBias(b) => v -= *b,
+                                FlatPrecal::SyntheticBias(b) => v -= *b * precal_unit,
                                 FlatPrecal::None => {}
                             }
                         }
@@ -675,17 +696,15 @@ fn integrate_bias_like_inner(
 ) -> Result<IntegrationOutput, IntegrationError> {
     let src = BandSource::open_with_cancel(paths, scratch_dir, io.read_concurrency, cancel)?;
     let scales = vec![1.0f32; src.frame_count()];
-    run_banded(&src, &scales, None, recipe, pool, cancel, &progress, io)
+    let (units, _) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    run_banded(&src, &units, &scales, None, 1.0, recipe, pool, cancel, &progress, io)
 }
 
-/// One frame's local-normalization row evaluator (M2, spec §5.2): given the
-/// absolute output row `y` (band-relative rows must be offset by the band's
-/// own `y0` before calling this — see `integrate_stack`'s band loop), fills
-/// `a_row`/`b_row` (both the plane's `width` long) with the per-pixel
-/// `(a, b)` local pair so the caller applies `v′ = a·v + b` in place of that
-/// frame's global normalization pair. `FnMut`, not `Fn`: an instance is
-/// never shared between workers (see `LocalNormRowFactory` below), so it is
-/// free to own real mutable scratch with no locking.
+/// One frame's local-normalization row evaluator: given the absolute output row `y` (band-relative rows must be
+/// offset by the band's own `y0` before calling this — see `integrate_stack`'s band loop), fills `a_row`/`b_row`
+/// (both the plane's `width` long) with the per-pixel `(a, b)` local pair so the caller applies `v′ = a·v + b` in
+/// place of that frame's global normalization pair. `FnMut`, not `Fn`: an instance is never shared between workers
+/// (see `LocalNormRowFactory` below), so it is free to own real mutable scratch with no locking.
 ///
 /// Defined here, as an opaque closure, rather than taking
 /// `crate::stacking::ln::grid::LnGrid` directly: `integration/` is gated on
@@ -694,15 +713,12 @@ fn integrate_bias_like_inner(
 /// compilation to a feature it does not otherwise need.
 pub type LocalNormRow<'a> = dyn FnMut(usize, &mut [f32], &mut [f32]) + 'a;
 
-/// Factory for one frame's [`LocalNormRow`] (M2, fix round 1, item 3):
-/// called once per rayon WORKER (via `for_each_init` in `integrate_stack`'s
-/// band loop, never per row or per pixel) to produce a fresh, independent
-/// evaluator that worker owns exclusively for the rest of the band. The
-/// caller (`stacking::integrate::integrate_planes`, via `local_norm_row`)
-/// builds one of these per frame per plane by closing over that frame's
-/// `LnGrid`; every call to the factory allocates ITS OWN `LnScratch`, so
-/// concurrent workers never contend on one frame's scratch buffer the way a
-/// single shared `Fn` + `Mutex<LnScratch>` would.
+/// Factory for one frame's [`LocalNormRow`]: called once per rayon WORKER (via `for_each_init` in `integrate_stack`'s
+/// band loop, never per row or per pixel) to produce a fresh, independent evaluator that worker owns exclusively for
+/// the rest of the band. The caller (`stacking::integrate::integrate_planes`, via `local_norm_row`) builds one of
+/// these per frame per plane by closing over that frame's `LnGrid`; every call to the factory allocates ITS OWN
+/// `LnScratch`, so concurrent workers never contend on one frame's scratch buffer the way a single shared `Fn` +
+/// `Mutex<LnScratch>` would.
 pub type LocalNormRowFactory<'a> = dyn Fn() -> Box<LocalNormRow<'a>> + Sync + 'a;
 
 /// Perf tier A Task 0 (audit §3.3, item I11): one rayon LEAF's own CPU-time
@@ -828,17 +844,12 @@ pub struct StackParams<'a, 'f> {
     pub range_high: Option<f32>,
     /// Accumulate per-pixel low/high rejection counts.
     pub rejection_maps: bool,
-    /// Per-frame local-normalization row evaluator FACTORY (M2, spec §5.2).
-    /// `None` (the whole option) means no frame has a grid — every Plan 4
-    /// caller passes this, and the band loop skips the local-normalization
-    /// work entirely, byte-identical to before this field existed. A
-    /// frame's own entry is `None` when that frame has no sidecar (including
-    /// the plan 6b-3 D7 low-overlap fallback to global normalization); it then
-    /// keeps using its global `rejection`/`output` pair (see
-    /// `local_for_rejection`/`local_for_output` below for which pair(s) a
-    /// grid actually replaces). A `Some` entry is a FACTORY, not the
-    /// evaluator itself (fix round 1, item 3) — `integrate_stack` calls it
-    /// once per worker thread, never per row/pixel.
+    /// Per-frame local-normalization row evaluator FACTORY. `None` (the whole option) means no frame has a grid — the
+    /// band loop then skips the local-normalization work entirely, byte-identical to before this field existed. A
+    /// frame's own entry is `None` when that frame has no sidecar (including the low-overlap fallback to global
+    /// normalization); it then keeps using its global `rejection`/`output` pair (see
+    /// `local_for_rejection`/`local_for_output` below for which pair(s) a grid actually replaces). A `Some` entry is
+    /// a FACTORY, not the evaluator itself — `integrate_stack` calls it once per worker thread, never per row/pixel.
     ///
     /// `'f` is deliberately its OWN lifetime parameter, distinct from `'a`:
     /// the factories genuinely live as long as the caller's underlying LN
@@ -857,36 +868,24 @@ pub struct StackParams<'a, 'f> {
     /// Apply a frame's local pair to the output sample, in place of
     /// `output[i]`, for a frame that has one.
     pub local_for_output: bool,
-    /// M3 Task 2 (spec §6.2, ruling R-M3-8): receives one band's per-frame
-    /// rejection bitmap after each band's per-pixel combine — `None` (every
-    /// caller before this field existed, and every caller that doesn't want
-    /// drizzle's survivor mask) skips the whole band-sized bit buffer and
-    /// its allocation entirely; see `integrate_stack`'s band loop for how
-    /// the `Some`/`None` cases are split so the `None` path pays no cost
-    /// for a feature it isn't using.
+    /// Receives one band's per-frame rejection bitmap after each band's per-pixel combine — `None` (every caller
+    /// before this field existed, and every caller that doesn't want drizzle's survivor mask) skips the whole
+    /// band-sized bit buffer and its allocation entirely; see `integrate_stack`'s band loop for how the `Some`/`None`
+    /// cases are split so the `None` path pays no cost for a feature it isn't using.
     pub rejection_bits: Option<&'a (dyn RejectionBitSink + 'a)>,
-    /// M4c Task 3 (spec §6.2's large-scale paragraph, ruling R-M4c-4):
-    /// samples this source marks are dropped BEFORE any rejection algorithm
-    /// runs — the algorithm then decides among what is left, and the forced
-    /// samples are counted as rejected in the low/high maps, in
-    /// `rejected_per_frame` and (when a sink is present) in the bitmaps,
-    /// exactly the way a RANGE rejection is. They are NOT counted in
-    /// `base.rejected_fraction`, which stays algorithm-only (see
-    /// `StackOutput`'s own doc). `None` — every caller before this field
-    /// existed, and every first-pass caller — leaves the per-pixel loop
-    /// byte-identical: the forced test is a `bool && …` over a local the
-    /// compiler proves false.
+    /// Large-scale rejection: samples this source marks are dropped BEFORE any rejection algorithm runs — the
+    /// algorithm then decides among what is left, and the forced samples are counted as rejected in the low/high
+    /// maps, in `rejected_per_frame` and (when a sink is present) in the bitmaps, exactly the way a RANGE rejection
+    /// is. They are NOT counted in `base.rejected_fraction`, which stays algorithm-only (see `StackOutput`'s own
+    /// doc). `None` — every caller before this field existed, and every first-pass caller — leaves the per-pixel loop
+    /// byte-identical: the forced test is a `bool && …` over a local the compiler proves false.
     pub forced_rejection: Option<&'a (dyn RejectionBitSource + 'a)>,
-    /// Plan 6b-3 D4: count, per output pixel, the frames whose RAW sample is
-    /// finite — geometric coverage, before range and algorithm rejection —
-    /// into [`StackOutput::coverage`]. A post-pass over each band's
-    /// already-read planes after its combine: the per-pixel combine loop
-    /// never sees it, so `false` executes exactly what it did before.
+    /// Count, per output pixel, the frames whose RAW sample is finite — geometric coverage, before range and
+    /// algorithm rejection — into [`StackOutput::coverage`]. A post-pass over each band's already-read planes after
+    /// its combine: the per-pixel combine loop never sees it, so `false` executes exactly what it did before.
     pub coverage: bool,
-    /// Plan 6b-3 D4: a pixel no frame covers is NaN instead of 0.0 (a
-    /// project's LN reference on its grid, spec §5.6). Implies the count. A
-    /// pixel whose finite samples were all range-rejected is covered and
-    /// stays 0.0.
+    /// A pixel no frame covers is NaN instead of 0.0 (a project's LN reference on its grid). Implies the count. A
+    /// pixel whose finite samples were all range-rejected is covered and stays 0.0.
     pub empty_as_nan: bool,
 }
 
@@ -919,11 +918,9 @@ pub struct StackOutput {
     pub coverage: Option<Vec<f32>>,
 }
 
-/// Weighted, normalized banded integration with survivor accounting (spec
-/// §6.1–6.2). Per sample: finiteness (missing coverage is skipped, not
-/// rejected), range rejection on the raw value, then the rejection copy
-/// `raw·rs + ro` decides survival and the output copy `raw·os + oo` is what
-/// the survivors' weighted mean (or median) is taken over.
+/// Weighted, normalized banded integration with survivor accounting. Per sample: finiteness (missing coverage is
+/// skipped, not rejected), range rejection on the raw value, then the rejection copy `raw·rs + ro` decides survival
+/// and the output copy `raw·os + oo` is what the survivors' weighted mean (or median) is taken over.
 #[allow(clippy::too_many_arguments)]
 pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
     src: &S,
@@ -1726,11 +1723,9 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
     })
 }
 
-/// Integrates lazily resampled registered frames (spec §6.1): every band is
-/// resampled from the calibrated files through their transforms on the
-/// way in, so no registered file is ever written. Thin wrapper over
-/// `integrate_stack`: identity normalization pairs, unit weights, no range
-/// rejection, no rejection maps.
+/// Integrates lazily resampled registered frames: every band is resampled from the calibrated files through their
+/// transforms on the way in, so no registered file is ever written. Thin wrapper over `integrate_stack`: identity
+/// normalization pairs, unit weights, no range rejection, no rejection maps.
 #[allow(clippy::too_many_arguments)]
 pub fn integrate_registered(
     src: &RegisteredSource,
@@ -1797,6 +1792,29 @@ fn integrate_flat_inner(
             )));
         }
     }
+
+    // Every frame in the unit of the first one, the pre-calibration master too.
+    let (units, first) = pool.install(|| unit_factors(paths, scratch_dir, cancel))?;
+    let unit = first.map_or(1.0, |s| s.full);
+    let precal_unit = match precal {
+        FlatPrecal::MasterFrame { data, scale, .. } => {
+            // A float master near zero that states no scale: the first flat is the frame it is subtracted from.
+            let counts = scale.told == Told::PixelsUnit && {
+                let flat = pool.install(|| preload_master_plane(&paths[0], scratch_dir, cancel))?;
+                let flat_full = flat.scale.as_ref().map_or(unit, |s| s.full);
+                pool.install(|| near_zero_master_is_counts(data, scale.full, &flat.data, flat_full)).ok_or_else(|| {
+                    let reason = "its dark or bias states no scale, and the flat has no noise to compare it with".to_string();
+                    tracing::error!(path = %paths[0].display(), reason = %reason, "frame scale cannot be told");
+                    IntegrationError::Scale { path: paths[0].clone(), reason }
+                })?
+            };
+            let full = if counts { scale.full * 65535.0 } else { scale.full };
+            (unit / full) as f32
+        }
+        // stated in counts, subtracted in the first flat's samples
+        FlatPrecal::SyntheticBias(_) => first.map_or(1.0, |s| (s.full / s.counts) as f32),
+        FlatPrecal::None => 1.0,
+    };
 
     // Pass 1: per-frame central-third mean AFTER precal subtraction.
     let (cy0, cy1) = (h / 3, ((2 * h) / 3).max(h / 3 + 1).min(h));
@@ -1871,10 +1889,10 @@ fn integrate_flat_inner(
             for r in 0..rows {
                 let gy = y + r;
                 for x in cx0..cx1 {
-                    let mut v = planes.sample(i, r * w + x) as f64;
+                    let mut v = f64::from(planes.sample(i, r * w + x) * units[i]);
                     match precal {
-                        FlatPrecal::MasterFrame { data, width, .. } => v -= data[gy * *width + x] as f64,
-                        FlatPrecal::SyntheticBias(b) => v -= *b as f64,
+                        FlatPrecal::MasterFrame { data, width, .. } => v -= f64::from(data[gy * *width + x] * precal_unit),
+                        FlatPrecal::SyntheticBias(b) => v -= f64::from(*b * precal_unit),
                         FlatPrecal::None => {}
                     }
                     // Same undefined-pixel policy as the combine pass: a single
@@ -1927,7 +1945,8 @@ fn integrate_flat_inner(
         (progress.on_combine)(cur, total, pass1_bytes_read + bytes_done, pass1_total_bytes + bytes_total);
     };
     let wrapped_progress = EngineProgress { on_band: &wrapped_on_band, on_combine: &wrapped_on_combine };
-    let mut out = run_banded(&src, &scales, Some(precal), recipe, pool, cancel, &wrapped_progress, io)?;
+    let mut out =
+        run_banded(&src, &units, &scales, Some(precal), precal_unit, recipe, pool, cancel, &wrapped_progress, io)?;
     out.flat_norm = Some(central_third_mean(&out.data, w, h));
     out.read_duration += pass1_read;
     out.bytes_read += pass1_bytes_read;
@@ -1939,7 +1958,7 @@ mod tests {
     use super::*;
     use crate::fits_writer::write_fits_f32;
     use crate::integration::band_budget::MIN_BUDGET_BYTES;
-    use crate::integration::banded::PlaneKind;
+    use astroimage::stored::SampleKind;
     use crate::integration::combine::{IntegrationRecipe, Rejection};
     use crate::integration::storage_class::StorageClass;
     use std::sync::atomic::AtomicBool;
@@ -1948,6 +1967,10 @@ mod tests {
         rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()
     }
     fn nop() -> impl Fn(usize, usize, u64, u64) { |_, _, _, _| {} }
+    /// The scale of a float plane in 16-bit counts.
+    fn counts_scale() -> SampleScale {
+        SampleScale { full: 65535.0, reader_full: 65535.0, file_full: Some(65535.0), counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None }
+    }
 
     /// Every engine test cares about the memory budget only; concurrency and
     /// storage class are Task 6's concern, so this fixes them to an arbitrary
@@ -2089,7 +2112,7 @@ mod tests {
             write(dir.path(), "f2.fits", w, h, |_, _| 1500.0),
             write(dir.path(), "f3.fits", w, h, |_, _| 1500.0),
         ];
-        let precal = FlatPrecal::MasterFrame { data: vec![500.0; w * h], width: w, height: h };
+        let precal = FlatPrecal::MasterFrame { data: vec![500.0; w * h], width: w, height: h, scale: counts_scale() };
         let on_band = nop();
         let out = integrate_flat(
             &paths, &precal, IntegrationRecipe::median(Rejection::None),
@@ -2099,6 +2122,79 @@ mod tests {
         ).unwrap();
         assert!(out.data.iter().all(|&v| (v - 1000.0).abs() < 0.01),
             "1500 - 500 precal = 1000 everywhere");
+    }
+
+    /// A plane of 16-bit counts written as an unsigned FITS.
+    fn write_u16(dir: &Path, name: &str, w: usize, h: usize, f: impl Fn(usize, usize) -> u16) -> PathBuf {
+        let mut header: Vec<u8> = [
+            format!("{:<8}= {:>20}", "SIMPLE", "T"),
+            format!("{:<8}= {:>20}", "BITPIX", 16),
+            format!("{:<8}= {:>20}", "NAXIS", 2),
+            format!("{:<8}= {:>20}", "NAXIS1", w),
+            format!("{:<8}= {:>20}", "NAXIS2", h),
+            format!("{:<8}= {:>20}", "BZERO", 32768),
+            "END".to_string(),
+        ]
+        .iter()
+        .flat_map(|c| format!("{c:<80}").into_bytes())
+        .collect();
+        header.resize(2880, b' ');
+        for y in 0..h {
+            for x in 0..w {
+                header.extend(((i32::from(f(x, y)) - 32768) as i16).to_be_bytes());
+            }
+        }
+        header.resize(header.len().div_ceil(2880) * 2880, 0);
+        let p = dir.join(name);
+        std::fs::write(&p, header).unwrap();
+        p
+    }
+
+    /// Athenaeum issue #70: frames of different formats within one master, and the pre-calibration master of a flat, are
+    /// combined in the first frame's unit.
+    #[test]
+    fn frames_of_different_formats_combine_in_the_first_ones_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (24, 24);
+        let level = |x: usize| 3000 + 10 * x as u16;
+        let paths = vec![
+            write_u16(dir.path(), "a.fits", w, h, |x, _| level(x)),
+            write(dir.path(), "b.fits", w, h, |x, _| f32::from(level(x)) / 65535.0),
+            write(dir.path(), "c.fits", w, h, |x, _| f32::from(level(x))),
+        ];
+        let close = |data: &[f32], want: &dyn Fn(usize) -> f32| {
+            data.iter().enumerate().for_each(|(i, &v)| assert!((v - want(i % w)).abs() < 0.01, "pixel {i}: {v}"));
+        };
+        let out = integrate_bias_like(
+            &paths, IntegrationRecipe::average(Rejection::None), &pool(), dir.path(), &AtomicBool::new(false),
+            EngineProgress { on_band: &nop(), on_combine: &nop() }, io(MIN_BUDGET_BYTES),
+        )
+        .unwrap();
+        close(&out.data, &|x| f32::from(level(x)));
+
+        // a unit-range bias under 16-bit flats is subtracted in counts
+        let bias = write(dir.path(), "bias.fits", w, h, |_, _| 500.0 / 65535.0);
+        // and so is a bias-subtracted dark flat near zero in counts, which its values alone read as the unit range
+        let near_zero = write(dir.path(), "zero.fits", w, h, |x, y| ((x + y) % 3) as f32 - 1.0);
+        let flats = vec![
+            write_u16(dir.path(), "f1.fits", w, h, |x, _| level(x)),
+            write_u16(dir.path(), "f2.fits", w, h, |x, _| level(x)),
+        ];
+        for (master, subtracted) in [(&bias, 500.0f32), (&near_zero, 0.0)] {
+            let plane = preload_master_plane(master, dir.path(), &AtomicBool::new(false)).unwrap();
+            let precal = FlatPrecal::MasterFrame {
+                data: plane.data.to_vec(), width: w, height: h, scale: plane.scale.unwrap(),
+            };
+            let out = integrate_flat(
+                &flats, &precal, IntegrationRecipe::median(Rejection::None), &pool(), dir.path(),
+                &AtomicBool::new(false), EngineProgress { on_band: &nop(), on_combine: &nop() }, io(MIN_BUDGET_BYTES),
+            )
+            .unwrap();
+            for (i, &v) in out.data.iter().enumerate() {
+                let want = f32::from(level(i % w)) - subtracted;
+                assert!((v - want).abs() < 1.5, "{subtracted}: pixel {i}: {v} != {want}");
+            }
+        }
     }
 
     #[test]
@@ -2175,7 +2271,7 @@ mod tests {
         ];
         let mut master = vec![0f32; w * h];
         for y in 0..h { for x in 0..w { master[y * w + x] = y as f32; } }
-        let precal = FlatPrecal::MasterFrame { data: master, width: w, height: h };
+        let precal = FlatPrecal::MasterFrame { data: master, width: w, height: h, scale: counts_scale() };
         let on_band = nop();
         let out = integrate_flat_inner(
             &paths, &precal, IntegrationRecipe::median(Rejection::None),
@@ -2486,7 +2582,7 @@ mod tests {
             fn width(&self) -> usize { self.width }
             fn height(&self) -> usize { self.height }
             fn frame_count(&self) -> usize { 1 }
-            fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le] }
+            fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le] }
             fn bytes_per_row(&self) -> usize { self.width * 4 }
             fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
                 (budget_bytes / (self.width * 4).max(1)).max(1)
@@ -4277,7 +4373,7 @@ mod tests {
         fn width(&self) -> usize { self.width }
         fn height(&self) -> usize { self.height }
         fn frame_count(&self) -> usize { self.n }
-        fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le; self.n] }
+        fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le; self.n] }
         fn bytes_per_row(&self) -> usize { self.width * 4 * self.n }
         fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
             (budget_bytes / (self.width * 4 * self.n).max(1)).max(1)
@@ -4463,7 +4559,7 @@ mod tests {
             fn width(&self) -> usize { self.width }
             fn height(&self) -> usize { self.height }
             fn frame_count(&self) -> usize { 1 }
-            fn plane_kinds(&self) -> Vec<PlaneKind> { vec![PlaneKind::F32Le] }
+            fn plane_kinds(&self) -> Vec<SampleKind> { vec![SampleKind::F32Le] }
             fn bytes_per_row(&self) -> usize { self.width * 4 }
             fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
                 (budget_bytes / (self.width * 4).max(1)).max(1)

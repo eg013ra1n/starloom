@@ -1,5 +1,5 @@
 //! The generalized-ESD critical values (Rosner 1983) and the Student's t quantile they are read from, and the
-//! error-function family the rejection routines in [`super::combine`] need — all dependency-free (ruling R-M4c-2).
+//! error-function family the rejection routines in [`super::combine`] need — all dependency-free.
 //!
 //! Why a second copy of `erfc`/`erfinv` exists: `stacking::robust` already
 //! carries the same formulas, but `stacking` is gated behind
@@ -35,9 +35,9 @@
 //! around the normal deviate of A&S 26.2.23. Measured on 616 reference values (`m` = 3..20 000, `α` = 0.5..1e−6,
 //! `tests/fixtures/esd-lambda-oracle.tsv`): about 3 steps, every `λ` within 4 ulp.
 //!
-//! A 26 Mpx plane hands the rejection routine tens of millions of pixel stacks that all share the same frame count, so
-//! the `λ` vector is memoised per `(n, alpha)` in a thread-local (R-M4c-2) — `with_esd_lambdas` is the only way the hot
-//! path reads it.
+//! A 26 Mpx plane hands the rejection routine tens of millions of pixel stacks that all share the same frame count,
+//! so the `λ` vector is memoised per `(n, alpha)` in a thread-local — `with_esd_lambdas` is the only way the hot path
+//! reads it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

@@ -30,7 +30,7 @@ pub use manifest::{
     MANIFEST_FILE, MANIFEST_FORMAT, MANIFEST_VERSION, TMP_DIR,
 };
 pub use measure_report::{
-    GroupC, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS, MEASURE_REPORT_FILE, MEASURE_REPORT_FORMAT,
+    FoldedPlane, GroupC, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS, MEASURE_REPORT_FILE, MEASURE_REPORT_FORMAT,
     MEASURE_REPORT_VERSION,
 };
 pub use normalize::{
@@ -142,6 +142,13 @@ impl<'de> MapAccess<'de> for Fields<'de> {
 /// Reads a tagged, versioned JSON file. It refuses a file that is not `tag` or whose version is not `version`
 /// ("made by another starloom: <tag> version N, this build reads M"). A `null` float reads as NaN (module docs).
 pub(crate) fn read_versioned<T: DeserializeOwned>(path: &Path, tag: &str, version: u32) -> Result<T> {
+    read_versioned_from(path, tag, version, version)
+}
+
+/// As [`read_versioned`], for a format whose versions `oldest` to `newest` all decode (a version that only dropped a
+/// key: the old file simply has it, and serde ignores it).
+pub(crate) fn read_versioned_from<T: DeserializeOwned>(path: &Path, tag: &str, oldest: u32, newest: u32) -> Result<T> {
+    let version = newest;
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let refused = |what: String, e: serde_json::Error| anyhow::Error::from(Refusal::new(format!("{} {what}: {e}", path.display())));
     let head: Head = serde_json::from_str(&text).map_err(|e| refused("is not a starloom file".to_string(), e))?;
@@ -149,7 +156,7 @@ pub(crate) fn read_versioned<T: DeserializeOwned>(path: &Path, tag: &str, versio
         refuse!("{} is not a {tag} file (format {:?})", path.display(), head.format.as_deref().unwrap_or("none"));
     }
     match head.version {
-        Some(v) if v == u64::from(version) => {}
+        Some(v) if (u64::from(oldest)..=u64::from(newest)).contains(&v) => {}
         found => refuse!(
             "{}: made by another starloom: {tag} version {}, this build reads {version}",
             path.display(),
@@ -211,9 +218,9 @@ mod tests {
     fn measurement() -> FrameMeasurement {
         let channel = ChannelMeasurement {
             stars_detected: 120,
-            stars_fitted: 100,
-            fwhm_px: 2.0 / 3.0,
-            eccentricity: 0.123_456_789_012_345_6,
+            stars_fitted: 100.0,
+            fwhm_px: Some(2.0 / 3.0),
+            eccentricity: Some(0.123_456_789_012_345_6),
             aperture_correction: Some(1.07),
             ..ChannelMeasurement::default()
         };
@@ -222,7 +229,6 @@ mod tests {
 
     fn measure_report(dir: &Path) -> MeasureReport {
         let mut report = MeasureReport::new(cfg(), recorded_versions());
-        report.group_beta = Some(0.1 + 0.2);
         report.group_c = vec![GroupC { plane: 0, planes: 5, count: 1, median: Some(1.0 / 3.0), min: Some(0.9), max: None }];
         report.frames = vec![MeasureFrame {
             file: dir.join("a.fit"),
@@ -231,6 +237,7 @@ mod tests {
             included: true,
             reason: None,
             measure_floored: false,
+            folded_from: Vec::new(),
         }];
         report
     }
@@ -347,13 +354,14 @@ mod tests {
         assert_eq!(report.fits_root(work), work.join("measure"));
         back.source_dir = None;
         assert_eq!(back, report);
-        assert_eq!(back.group_beta.unwrap().to_bits(), report.group_beta.unwrap().to_bits());
         assert_eq!(
-            back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.to_bits(),
-            report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.to_bits()
+            back.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits),
+            report.frames[0].measurement.as_ref().unwrap().channels[0].eccentricity.map(f64::to_bits)
         );
-        set_version(&path, 2);
-        assert_refuses_version(MeasureReport::read(&path).unwrap_err(), MEASURE_REPORT_FORMAT);
+        // version 3 held the fold's record at report level: refused, measured again (a folded v3 file would fold twice)
+        set_version(&path, 3);
+        let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
+        assert!(text.contains(&format!("made by another starloom: {MEASURE_REPORT_FORMAT} version 3, this build reads {MEASURE_REPORT_VERSION}")), "{text}");
 
         // The transforms: the PixelMap of `to_json` comes back bit-equal.
         let report = transforms_report(work);
@@ -367,7 +375,7 @@ mod tests {
         set_version(&path, 2);
         assert_refuses_version(TransformsReport::read(&path).unwrap_err(), TRANSFORMS_FORMAT);
 
-        // The weights, with the common star set.
+        // The weights, with the anchor star set.
         let report = weights_report(work);
         let path = work.join(WEIGHTS_FILE);
         report.write(&path).unwrap();
@@ -413,7 +421,6 @@ mod tests {
         plane.scale = f64::INFINITY;
         plane.psf_snr = f64::NEG_INFINITY;
         plane.aperture_correction = Some(f64::NAN);
-        report.group_beta = Some(f64::NAN);
         report.frames[0].weight.as_mut().unwrap().channels = vec![f64::NAN];
         let path = dir.path().join(MEASURE_REPORT_FILE);
         report.write(&path).unwrap();
@@ -430,11 +437,10 @@ mod tests {
         );
         assert!(b.location.is_nan() && !b.scale.is_finite() && !b.psf_snr.is_finite());
         assert_eq!(b.aperture_correction, None, "an option written as null is None");
-        assert_eq!(back.group_beta, None);
         assert!(back.frames[0].weight.as_ref().unwrap().channels[0].is_nan());
         // Every finite number is untouched.
-        assert_eq!(b.fwhm_px.to_bits(), f.fwhm_px.to_bits());
-        assert_eq!(b.eccentricity.to_bits(), f.eccentricity.to_bits());
+        assert_eq!(b.fwhm_px.map(f64::to_bits), f.fwhm_px.map(f64::to_bits));
+        assert_eq!(b.eccentricity.map(f64::to_bits), f.eccentricity.map(f64::to_bits));
         assert_eq!(back.frames[0].file, report.frames[0].file);
         assert_eq!(back.config, report.config);
         // A file written by serde_json itself reads the same way.

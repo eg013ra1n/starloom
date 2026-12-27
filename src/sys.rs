@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-/// One `Key:   123 kB` line of `/proc/meminfo` or `/proc/self/status`, in bytes. `key` includes the colon
+/// One `Key: 123 kB` line of `/proc/meminfo` or `/proc/self/status`, in bytes. `key` includes the colon
 /// (`"MemTotal:"`); `None` when the key is absent or its value is not a number.
 pub fn parse_kb_field(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {

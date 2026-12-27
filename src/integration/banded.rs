@@ -1,354 +1,258 @@
-//! Banded FITS reader + decode-and-spill fallback (spec §4).
+//! Banded FITS reader + decode-and-spill fallback.
 //!
 //! Plain uncompressed single-HDU FITS files (the common camera-output case)
-//! get direct seek-reads of row bands straight off disk — BZERO/BSCALE
-//! applied, big-endian decode, no stretch. Anything else (XISF, RGB FITS,
-//! nonstandard headers) is decoded once via `astroimage::ImageConverter::read_raw`
-//! and spilled to a raw little-endian f32 scratch file that is then band-read
-//! the same way. Callers never hold more than N × one band in RAM.
+//! get direct positional reads of row bands straight off disk. Anything else
+//! (XISF, compressed or extension-HDU FITS, nonstandard headers) is decoded
+//! once and spilled to a raw little-endian f32 scratch file that is then
+//! band-read the same way. Callers never hold more than N × one band in RAM.
+//!
+//! The pixels are read by `astroimage::stored`: a sample is the file's own
+//! stored value (after `BZERO` / `BSCALE` for FITS; an XISF float's lower bound
+//! taken off), whichever way it was read.
 
 use super::IntegrationError;
+use astroimage::scale::{Accumulator, Encoding, Facts, Rule, Scale};
+use astroimage::stored::{read_stored, Layout, Reader, SampleKind};
+use astroimage::BayerPattern;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use std::os::windows::fs::FileExt;
 
-const BLOCK: u64 = 2880;
+/// The header card of a float file that states the stored number standing for 1.0 (65535 for a plane in 16-bit
+/// counts, 1 for a plane in the unit range). Masters built by starloom carry it, so their scale is never judged from
+/// their pixels.
+pub const UNIT_CARD: &str = "SLM_FULL";
+
+/// The [`UNIT_CARD`] of a plane whose stored number `full` stands for 1.0.
+pub fn unit_card(full: f64) -> Result<crate::fits_writer::Card, crate::fits_writer::FitsWriteError> {
+    Ok(crate::fits_writer::Card::new(UNIT_CARD, crate::fits_writer::CardValue::Real(full))?
+        .with_comment("stored value that stands for 1.0"))
+}
+
+/// How a frame's scale was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// By the file itself: its integer container, its XISF `bounds` or its [`UNIT_CARD`].
+    Stated,
+    /// A float plane that states nothing, read by its pixels as 16-bit counts.
+    PixelsCounts,
+    /// A float plane that states nothing, read by its pixels as the unit range. A plane near zero in counts looks the
+    /// same to this rule; a caller that subtracts one checks its spread.
+    PixelsUnit,
+}
+
+/// What the samples a [`BandSource`] hands out for one frame are worth: the file's scale record (`astroimage::scale`)
+/// in the file's stored values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleScale {
+    /// The sample that stands for 1.0: `value01 = sample / full`.
+    ///
+    /// The two part only for a float that states nothing and stands on a higher rung of the float rule (a sky over 65535:
+    /// 131071; a unit frame with its sky over 1: 2): `full` stays the family's unit (1 or 65535), so that a light and its
+    /// masters subtract in one unit, and [`SampleScale::reader_full`] is the rung a single file is read at.
+    pub full: f64,
+    /// The sample that stands for 1.0 when the file is read alone, as the measurement reads it: `full`, except on a
+    /// higher rung.
+    pub reader_full: f64,
+    /// For a float file, the file's own stored value that stands for 1.0 (what its [`GAIN_CARD`] is per); `None` for an
+    /// integer one.
+    ///
+    /// [`GAIN_CARD`]: crate::calibration_library::light_cal::GAIN_CARD
+    pub file_full: Option<f64>,
+    /// The same 1.0 in the counts of the frame's own kind: 255, 65535 or 4294967295 for an integer file, 65535 for a
+    /// float one. A light calibrated from this frame is divided by it.
+    pub counts: f64,
+    /// How `full` was told.
+    pub told: Told,
+    /// The bits a 16-bit frame's values sit above the camera's (`astroimage::scale::file_gain`).
+    pub shift: u8,
+    /// The sample at which the frame clips, when it shows it.
+    pub ceiling: Option<f64>,
+}
+
+/// The largest raw sample a ceiling is stated for: half of the 16-bit scale, the largest clip a camera of 15 bits or
+/// fewer written unscaled can have. A frame clipped higher fills the scale and is judged as it always was.
+const CEILING_MAX_RAW: f64 = 32767.0;
+
+impl SampleScale {
+    /// What a camera's `EGAIN` (e- per sensor ADU) is multiplied by to give e- per 1.0 of the frame in its own counts
+    /// (`astroimage::scale::file_gain`).
+    pub fn gain_factor(&self) -> f64 {
+        astroimage::scale::file_gain(1.0, self.shift) * self.counts
+    }
+
+    /// The ceiling a calibrated or converted copy states, as a sample: a frame in 16-bit counts whose clip leaves
+    /// room above it.
+    pub fn stated_ceiling(&self) -> Option<f64> {
+        self.ceiling.filter(|&c| self.counts == 65535.0 && c * (self.counts / self.full) <= CEILING_MAX_RAW)
+    }
+}
+
+/// The header of `path`, refused by name when it is a 32-bit integer XISF, which is not supported, before a pixel is
+/// read.
+pub fn supported_header(path: &Path) -> Result<astroimage::ImageHeader, IntegrationError> {
+    let header = astroimage::ImageConverter::read_header(path).map_err(|e| {
+        tracing::error!(path = %path.display(), error = %format!("{e:#}"), "frame header read failed");
+        IntegrationError::Decode(format!("{}: {e:#}", path.display()))
+    })?;
+    if header.format == astroimage::FileFormat::Xisf && header.sample_type == "u32" {
+        let reason = "it is a 32-bit integer XISF, which is not supported".to_string();
+        tracing::error!(path = %path.display(), reason = %reason, "frame scale cannot be told");
+        return Err(IntegrationError::Scale { path: path.to_path_buf(), reason });
+    }
+    Ok(header)
+}
+
+/// Builds one frame's [`SampleScale`] from the samples as they are read, so no file is read a second time for it.
+///
+/// Make one with [`ScaleFeed::open`] (any file) or [`ScaleFeed::fits`] (header facts alone, as for a ZIP entry), feed
+/// it every band with [`ScaleFeed::push`] (when [`ScaleFeed::needs_samples`]) and take [`ScaleFeed::finish`].
+pub struct ScaleFeed {
+    acc: Option<Accumulator>,
+    /// The record a header settled without samples (an XISF float with `bounds`).
+    settled: Option<Scale>,
+    card: Option<f64>,
+    /// The file holds float samples.
+    float: bool,
+    /// The unit is told from the samples (a float without `bounds`, a 32-bit integer), not from the header.
+    unit_from_samples: bool,
+}
+
+impl ScaleFeed {
+    fn new(facts: Facts, card: Option<f64>) -> ScaleFeed {
+        ScaleFeed {
+            float: matches!(facts.encoding, Encoding::Float { .. }),
+            unit_from_samples: matches!(facts.encoding, Encoding::Integer { bits: 32 } | Encoding::Float { bounds: None }),
+            acc: Accumulator::needs_samples(&facts).then(|| Accumulator::new(facts)),
+            settled: (!Accumulator::needs_samples(&facts)).then(|| Accumulator::new(facts).finish()),
+            card: card.filter(|c| c.is_finite() && *c > 0.0),
+        }
+    }
+
+    /// The feed of a plain FITS plane that can be read in rows, from header facts alone: its [`Layout`], its
+    /// mosaic pattern as `astroimage` reports it, whether it was combined from other frames
+    /// (`Facts::header_says_combined`) and its [`UNIT_CARD`].
+    pub fn fits(layout: &Layout, pattern: BayerPattern, combined: bool, card: Option<f64>) -> ScaleFeed {
+        let bitpix = layout.kind.bitpix();
+        let encoding = match bitpix {
+            8 | 16 | 32 => Encoding::Integer { bits: bitpix as u8 },
+            _ => Encoding::Float { bounds: None },
+        };
+        let facts =
+            Facts { encoding, width: layout.width, height: layout.height, channels: layout.planes, pattern, combined };
+        ScaleFeed::new(facts, if bitpix < 0 { card } else { None })
+    }
+
+    /// The feed of the file at `path`, FITS or XISF, for the samples a [`BandSource`] over it hands out. Reads headers
+    /// only, except for an XISF float that states no `bounds` (not a conforming file), whose pixels are read here.
+    pub fn open(path: &Path) -> Result<ScaleFeed, IntegrationError> {
+        let fail = |e: anyhow::Error| {
+            tracing::error!(path = %path.display(), error = %format!("{e:#}"), "frame scale read failed");
+            IntegrationError::Decode(format!("{}: {e:#}", path.display()))
+        };
+        let header = supported_header(path)?;
+        let card = astroimage::header::read_header_key_map(path).map_err(fail)?.number(UNIT_CARD);
+        if let Some(reader) = Reader::open(path) {
+            let combined = Facts::header_says_combined(|key| header.get(key));
+            return Ok(ScaleFeed::fits(reader.layout(), header.bayer_pattern, combined, card));
+        }
+        let xisf = header.format == astroimage::FileFormat::Xisf;
+        let float = matches!(header.sample_type, "f32" | "f64");
+        if xisf && float {
+            let file = astroimage::scale::of_path(path).map_err(fail)?;
+            let mut feed = ScaleFeed::new(file.facts, card);
+            feed.acc = None;
+            feed.settled = Some(file.scale);
+            return Ok(feed);
+        }
+        let facts = Facts::from_header(&header, None).map_err(fail)?;
+        Ok(ScaleFeed::new(facts, if float { card } else { None }))
+    }
+
+    /// Whether [`ScaleFeed::finish`] needs the frame's samples.
+    pub fn needs_samples(&self) -> bool {
+        self.acc.is_some()
+    }
+
+    /// Whether the unit of the record ([`SampleScale::full`]) needs the frame's samples; a header settles it otherwise.
+    pub fn unit_needs_samples(&self) -> bool {
+        self.acc.is_some() && self.unit_from_samples
+    }
+
+    /// Takes one block of the frame's samples; `first` is the index of its first sample in the plane.
+    pub fn push(&mut self, first: usize, block: &[f32]) {
+        if let Some(acc) = &mut self.acc {
+            acc.push_f32(first, block);
+        }
+    }
+
+    /// The record. `Err` says in plain words why the frame's scale cannot be told.
+    pub fn finish(&self) -> Result<SampleScale, String> {
+        let scale = match (&self.acc, self.settled) {
+            (Some(acc), _) => acc.finish(),
+            (None, Some(scale)) => scale,
+            (None, None) => return Err("the file states no scale".into()),
+        };
+        let unit = scale.unit.map_err(|why| why.to_string())?;
+        // (the file's stored value that stands for 1.0, the same on the float rule's own rung, the counts of its kind,
+        // how it was told)
+        let (stored_full, stored_rung, counts, told) = match unit.rule {
+            Rule::Integer { bits } => {
+                let full = ((1u64 << bits) - 1) as f64;
+                (full, full, full, Told::Stated)
+            }
+            Rule::Counts32 => (65535.0, 65535.0, 65535.0, Told::Stated),
+            Rule::FloatUnitRange { full_scale } => (1.0, full_scale, 65535.0, Told::PixelsUnit),
+            Rule::FloatCounts { full_scale } => (65535.0, full_scale, 65535.0, Told::PixelsCounts),
+            Rule::Bounds { lo, hi } => (hi - lo, hi - lo, 65535.0, Told::Stated),
+        };
+        // the file's own value that stands for 1.0: its card, else its scale
+        let file_full = self.float.then(|| self.card.unwrap_or(stored_rung));
+        let (mut full, mut reader_full, mut told) = (stored_full, stored_rung, told);
+        if let Some(card) = self.card {
+            (full, told) = (card, Told::Stated);
+            reader_full = full;
+        }
+        Ok(SampleScale {
+            full,
+            reader_full,
+            file_full,
+            counts,
+            told,
+            shift: scale.shift,
+            ceiling: scale.ceiling.map(f64::from),
+        })
+    }
+}
 
 /// For callers with no cancellation source (single-frame precal / light-cal /
 /// cosmetic reads, tests): the flag `open` and `read_band` pass on their
 /// callers' behalf. Never raised.
 static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// How one frame's raw band bytes decode to physical samples. Carried per
-/// frame because a set may legally mix bit depths, and because the
-/// decode-and-spill fallback produces little-endian f32 while FITS is big.
-#[derive(Clone, Copy, Debug)]
-pub enum PlaneKind {
-    /// Unsigned 8-bit integers; the physical value is `stored * bscale + bzero`.
-    U8 {
-        /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f32,
-        /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f32
-    },
-    /// Signed 16-bit big-endian integers; the physical value is `stored * bscale + bzero`.
-    I16Be {
-        /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f32,
-        /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f32
-    },
-    /// Signed 32-bit big-endian integers; the physical value is `stored * bscale + bzero`.
-    I32Be {
-        /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f32,
-        /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f32
-    },
-    /// 32-bit big-endian floats; the physical value is `stored * bscale + bzero`.
-    F32Be {
-        /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f32,
-        /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f32
-    },
-    /// 64-bit big-endian floats; the physical value is `stored * bscale + bzero`, computed in f64 and returned as f32.
-    F64Be {
-        /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f64,
-        /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f64
-    },
-    /// Decode-and-spill scratch: little-endian f32, already physical.
-    F32Le,
-}
-
-impl PlaneKind {
-    #[inline]
-    pub(crate) fn bytes_per_sample(self) -> usize {
-        match self {
-            PlaneKind::U8 { .. } => 1,
-            PlaneKind::I16Be { .. } => 2,
-            PlaneKind::I32Be { .. } | PlaneKind::F32Be { .. } | PlaneKind::F32Le => 4,
-            PlaneKind::F64Be { .. } => 8,
-        }
-    }
-
-    /// Whether a band of this kind is decoded ONCE into an f32 lane at fill
-    /// time instead of once per sample on every read (Tier A Task 7, W3).
-    /// `F32Be`/`F32Le` are the two kinds a real stacking run reads over and
-    /// over per band — a materialized registered frame or a plain float32
-    /// calibrated/precal FITS (`F32Be`), and a `RegisteredSource` warp or
-    /// the decode-and-spill scratch (`F32Le`) — where every rejection pass
-    /// used to re-run `decode`/`decode_run`'s byte-swap-and-scale on the
-    /// same bytes. The narrower/scaled integer kinds and `F64Be` stay on
-    /// the raw-byte-buffer path unchanged: they are read far less often in
-    /// practice (raw camera subs, not the per-band-per-pass float hot loop)
-    /// and `decode_run`'s widening cast is already "nearly free" there (see
-    /// [`BandPlanes`]'s own doc comment).
-    #[inline]
-    fn is_lane(self) -> bool {
-        matches!(self, PlaneKind::F32Be { .. } | PlaneKind::F32Le)
-    }
-
-    #[inline]
-    fn decode(self, b: &[u8], idx: usize) -> f32 {
-        match self {
-            PlaneKind::U8 { bzero, bscale } => b[idx] as f32 * bscale + bzero,
-            PlaneKind::I16Be { bzero, bscale } => {
-                let o = idx * 2;
-                i16::from_be_bytes([b[o], b[o + 1]]) as f32 * bscale + bzero
-            }
-            PlaneKind::I32Be { bzero, bscale } => {
-                let o = idx * 4;
-                i32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as f32 * bscale + bzero
-            }
-            PlaneKind::F32Be { bzero, bscale } => {
-                let o = idx * 4;
-                f32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) * bscale + bzero
-            }
-            PlaneKind::F64Be { bzero, bscale } => {
-                let o = idx * 8;
-                let v = f64::from_be_bytes([
-                    b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
-                ]);
-                (v * bscale + bzero) as f32
-            }
-            PlaneKind::F32Le => {
-                let o = idx * 4;
-                f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-            }
-        }
-    }
-
-    /// Bulk decode of `dst.len()` consecutive samples starting at `start` —
-    /// a tight typed loop per arm so the optimizer can vectorize it.
-    pub(crate) fn decode_run(self, b: &[u8], start: usize, dst: &mut [f32]) {
-        let bpp = self.bytes_per_sample();
-        let src = &b[start * bpp..(start + dst.len()) * bpp];
-        match self {
-            PlaneKind::U8 { bzero, bscale } => {
-                for (s, d) in src.iter().zip(dst.iter_mut()) { *d = *s as f32 * bscale + bzero; }
-            }
-            PlaneKind::I16Be { bzero, bscale } => {
-                for (c, d) in src.chunks_exact(2).zip(dst.iter_mut()) {
-                    *d = i16::from_be_bytes([c[0], c[1]]) as f32 * bscale + bzero;
-                }
-            }
-            PlaneKind::I32Be { bzero, bscale } => {
-                for (c, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
-                    *d = i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 * bscale + bzero;
-                }
-            }
-            PlaneKind::F32Be { bzero, bscale } => {
-                for (c, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
-                    *d = f32::from_be_bytes([c[0], c[1], c[2], c[3]]) * bscale + bzero;
-                }
-            }
-            PlaneKind::F64Be { bzero, bscale } => {
-                for (c, d) in src.chunks_exact(8).zip(dst.iter_mut()) {
-                    let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-                    *d = (v * bscale + bzero) as f32;
-                }
-            }
-            PlaneKind::F32Le => {
-                for (c, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
-                    *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                }
-            }
-        }
-    }
-}
-
-/// Build the decode kind for a probed FITS primary HDU. `bitpix` is always
-/// one of `8 | 16 | 32 | -32 | -64` here — `probe_fits` validates that before
-/// ever constructing a `FrameReader::Fits`, so no other value can reach this.
-pub(crate) fn plane_kind_for_bitpix(bitpix: i32, bzero: f64, bscale: f64) -> PlaneKind {
-    match bitpix {
-        8 => PlaneKind::U8 { bzero: bzero as f32, bscale: bscale as f32 },
-        16 => PlaneKind::I16Be { bzero: bzero as f32, bscale: bscale as f32 },
-        32 => PlaneKind::I32Be { bzero: bzero as f32, bscale: bscale as f32 },
-        -32 => PlaneKind::F32Be { bzero: bzero as f32, bscale: bscale as f32 },
-        -64 => PlaneKind::F64Be { bzero, bscale },
-        other => unreachable!("probe_fits only returns bitpix in {{8,16,32,-32,-64}}, got {other}"),
-    }
-}
-
-enum FrameReader {
-    /// Direct seek-read of an uncompressed single-HDU FITS.
-    Fits { file: File, data_offset: u64, kind: PlaneKind },
-    /// Raw little-endian f32 scratch spill (one full frame, row-major).
-    Scratch { file: File, kind: PlaneKind },
-}
-
-/// Positional exact read — `pread`-style on unix, a `seek_read` loop on
-/// Windows. No cursor is involved on unix; on Windows every call carries its
-/// own offset, so concurrent calls on one handle stay safe as long as no
-/// cursor-based read is ever mixed in (see `FrameReader::read_exact_at`).
-pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        // `read_exact_at` retries internally on `ErrorKind::Interrupted`
-        // (same policy as `Read::read_exact`) — a signal-interrupted
-        // syscall resumes rather than surfacing a spurious error. The
-        // Windows arm below has no equivalent retry loop for that kind;
-        // see its comment for why that's not a gap.
-        file.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        // `seek_read` may return a short read; loop until the buffer is
-        // full or the file ends. There is no `read_exact_at` on Windows.
-        //
-        // No `ErrorKind::Interrupted` retry here, unlike the unix arm
-        // above — deliberately: `Interrupted` models a POSIX signal
-        // arriving mid-syscall, and `ReadFile` (what `seek_read` wraps)
-        // has no equivalent concept to interrupt it with, so this arm
-        // can never actually observe that error kind.
-        //
-        // `seek_read` also moves the file's cursor, unlike a true `pread`
-        // — safe here ONLY because nothing that reads through a
-        // `FrameReader`'s handle goes through a cursor any more (fix
-        // round 1, M5): every such read is positional. That invariant
-        // covers the one cursor-based read a `FrameReader`'s handle ever
-        // sees: `probe_fits` reads the header with a plain `read_exact`
-        // BEFORE the handle becomes a `FrameReader` (review 2026-09-06 F6
-        // reuses that handle instead of reopening the path). From then on
-        // every read is positional, so where the cursor came to rest is
-        // irrelevant. Concurrent calls on one handle are still safe
-        // because each `seek_read` carries its own offset. Do NOT
-        // reintroduce a seek-based (`Seek`/`SeekFrom`) read on a
-        // `FrameReader`'s file anywhere in this module — it would
-        // silently race this cursor against concurrent `read_exact_at`
-        // calls on the same `File`, on Windows only, invisibly to every
-        // CI job (the Windows build only runs on a tag, never a branch
-        // push).
-        let mut done = 0usize;
-        while done < buf.len() {
-            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "short read while filling a band",
-                ));
-            }
-            done += n;
-        }
-        Ok(())
-    }
-}
-
-impl FrameReader {
-    #[inline]
-    fn kind(&self) -> PlaneKind {
-        match self {
-            FrameReader::Fits { kind, .. } | FrameReader::Scratch { kind, .. } => *kind,
-        }
-    }
-
-    /// Fill `buf` from `offset`. Positional — no seek, no cursor — so several
-    /// bands (and several frames of one band) can be read from a shared
-    /// `&BandSource` at once.
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        let (file, base) = match self {
-            FrameReader::Fits { file, data_offset, .. } => (file, *data_offset),
-            FrameReader::Scratch { file, .. } => (file, 0),
-        };
-        pread_exact(file, buf, base + offset)
-    }
+/// Whether a band of this kind is decoded ONCE into an f32 lane at fill
+/// time instead of once per sample on every read (Tier A Task 7, W3).
+/// `F32Be`/`F32Le` are the two kinds a real stacking run reads over and
+/// over per band — a materialized registered frame or a plain float32
+/// calibrated/precal FITS (`F32Be`), and a `RegisteredSource` warp or
+/// the decode-and-spill scratch (`F32Le`) — where every rejection pass
+/// used to re-run `decode`/`decode_run`'s byte-swap-and-scale on the
+/// same bytes. The narrower/scaled integer kinds and `F64Be` stay on
+/// the raw-byte-buffer path unchanged: they are read far less often in
+/// practice (raw camera subs, not the per-band-per-pass float hot loop)
+/// and `decode_run`'s widening cast is already "nearly free" there (see
+/// [`BandPlanes`]'s own doc comment).
+#[inline]
+fn is_lane(kind: SampleKind) -> bool {
+    matches!(kind, SampleKind::F32Be { .. } | SampleKind::F32Le)
 }
 
 /// A set of frame files read together, one row band at a time, so a stack never holds more than one band of every
 /// frame in RAM. All frames must have the same width and height.
 pub struct BandSource {
-    readers: Vec<FrameReader>,
+    readers: Vec<Reader>,
     width: usize,
     height: usize,
-}
-
-/// What a FITS primary header says about the image behind it: where the pixel data starts and how the stored numbers
-/// map to values. Read by [`probe_fits`] and [`fits_info_from_reader`] from the handful of numeric cards a direct
-/// reader needs.
-pub struct FitsInfo {
-    /// Bytes from the start of the file to the first data byte (a whole number of 2880-byte header blocks).
-    pub data_offset: u64,
-    /// Bits per stored sample (8, 16, 32, -32 or -64; negative means floating point).
-    pub bitpix: i32,
-    /// Number of axes (2 for a mono plane, 3 for a colour or single-plane 3-D image; the probe accepts 3 only with a
-    /// third axis of length 1 or 3).
-    pub naxis: i32,
-    /// Image width in pixels.
-    pub w: usize,
-    /// Image height in pixels.
-    pub h: usize,
-    /// Number of planes; 1 when the header has no third axis.
-    pub naxis3: usize,
-    /// Offset added to a stored sample to get its physical value (the sample's own unit, DN for raw data).
-    pub bzero: f64,
-    /// Factor a stored sample is multiplied by before the offset; 1.0 when the header has none.
-    pub bscale: f64,
-}
-
-/// Reads the FITS primary header of the file at `path`: scans header blocks for END and harvests the handful of numeric
-/// cards the direct reader needs. Returns the open handle alongside the info so the
-/// caller can build its reader on it instead of opening the path a second
-/// time (review 2026-09-06 F6: one open per frame is exactly the per-file
-/// latency the parallel probe exists to amortize on a network mount). The
-/// header read leaves the cursor past the header; every read a `FrameReader`
-/// makes is positional, so that never matters. Returns None for anything that
-/// should take the decode-and-spill fallback (never errors on odd files).
-pub fn probe_fits(path: &Path) -> Option<(File, FitsInfo)> {
-    let mut f = File::open(path).ok()?;
-    let info = fits_info_from_reader(&mut f)?;
-    Some((f, info))
-}
-
-/// Reads a FITS primary header from any reader positioned at its first byte (a file, or the header bytes read out of a
-/// zip entry): [`probe_fits`]' header scan with the same cards, the same shape rules and the same `None`.
-pub fn fits_info_from_reader(f: &mut impl Read) -> Option<FitsInfo> {
-    let mut info = FitsInfo { data_offset: 0, bitpix: 0, naxis: 0, w: 0, h: 0, naxis3: 1, bzero: 0.0, bscale: 1.0 };
-    let mut block = [0u8; BLOCK as usize];
-    let mut blocks = 0u64;
-    'outer: loop {
-        f.read_exact(&mut block).ok()?;
-        blocks += 1;
-        for card in block.chunks(80) {
-            let key = std::str::from_utf8(&card[..8]).ok()?.trim_end();
-            if key == "END" { break 'outer; }
-            let val = || -> Option<f64> {
-                let s = std::str::from_utf8(&card[10..]).ok()?;
-                let s = s.split('/').next()?.trim();
-                s.parse::<f64>().ok()
-            };
-            match key {
-                "BITPIX" => info.bitpix = val()? as i32,
-                "NAXIS" => info.naxis = val()? as i32,
-                "NAXIS1" => info.w = val()? as usize,
-                "NAXIS2" => info.h = val()? as usize,
-                "NAXIS3" => info.naxis3 = val()? as usize,
-                "BZERO" => info.bzero = val()?,
-                "BSCALE" => info.bscale = val()?,
-                _ => {}
-            }
-        }
-        if blocks > 64 { return None; } // headers beyond 64 blocks: fall back
-    }
-    info.data_offset = blocks * BLOCK;
-    let ok_bitpix = matches!(info.bitpix, 8 | 16 | 32 | -32 | -64);
-    // A plain 2-D image, or a 3-D one with one or three planes (a
-    // debayered calibrated light). Anything else takes the spill path.
-    let ok_shape = (info.naxis == 2 && info.naxis3 == 1)
-        || (info.naxis == 3 && (info.naxis3 == 1 || info.naxis3 == 3));
-    if ok_shape && ok_bitpix && info.w > 0 && info.h > 0 {
-        Some(info)
-    } else {
-        None
-    }
 }
 
 /// BITPIX of a FITS file's primary HDU, for callers that need the source bit
@@ -356,19 +260,19 @@ pub fn fits_info_from_reader(f: &mut impl Read) -> Option<FitsInfo> {
 /// exactly the files the decode-and-spill fallback covers, whose original bit
 /// depth this probe cannot speak for).
 pub fn probe_bitpix(path: &Path) -> Option<i32> {
-    // The 3-D shapes `probe_fits` accepts for `PlaneReader` are still spilled by
+    // The 3-D shapes a `Layout` accepts for `PlaneReader` are still spilled by
     // `BandSource`, and this probe answers for the banded reader's world.
-    probe_fits(path).filter(|(_, i)| i.naxis == 2 && i.naxis3 == 1).map(|(_, i)| i.bitpix)
+    Reader::open(path).map(|r| *r.layout()).filter(|l| l.axes == 2).map(|l| l.kind.bitpix())
 }
 
 /// [`probe_bitpix`] over the header bytes of a zip entry (nothing is extracted): the same shape rule, the same
 /// `None` for anything the direct reader would not take (an XISF entry among them).
 pub fn probe_bitpix_from_header(header: &[u8]) -> Option<i32> {
-    fits_info_from_reader(&mut &header[..]).filter(|i| i.naxis == 2 && i.naxis3 == 1).map(|i| i.bitpix)
+    Layout::read(&mut &header[..]).filter(|l| l.axes == 2).map(|l| l.kind.bitpix())
 }
 
 /// Test-only observation hook (fix round 1, I1 regression pin): records
-/// which thread called `spill_via_read_raw`, keyed by path so a test can
+/// which thread called `spill`, keyed by path so a test can
 /// look up its OWN call even if some other test is spilling concurrently in
 /// the same process (cargo runs tests in parallel by default, and this is a
 /// process-wide `static` — keying by path, unique per test's own `tempdir`,
@@ -384,25 +288,26 @@ fn spill_thread_for(path: &Path) -> Option<std::thread::ThreadId> {
     SPILL_THREAD_LOG.lock().unwrap().iter().rev().find(|(p, _)| p == path).map(|(_, t)| *t)
 }
 
-fn spill_via_read_raw(path: &Path, scratch_dir: &Path, idx: usize)
+fn spill(path: &Path, scratch_dir: &Path, idx: usize)
     -> Result<(File, usize, usize), IntegrationError>
 {
     #[cfg(test)]
     SPILL_THREAD_LOG.lock().unwrap().push((path.to_path_buf(), std::thread::current().id()));
 
-    let (meta, pixels) = astroimage::ImageConverter::read_raw(path)
-        .map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?;
+    supported_header(path)?;
+
+    let image = read_stored(path).map_err(|e| IntegrationError::Decode(format!("{}: {e:#}", path.display())))?;
     // Every consumer of this reader (master build AND light calibration) works
     // strictly per-(x,y) on a 1-channel plane, so the message must not claim to
     // be about calibration *frames* only — it surfaces verbatim to a user whose
     // LIGHT is the multi-channel file.
-    if meta.channels != 1 {
+    if image.channels != 1 {
         return Err(IntegrationError::BadInput(format!(
             "{}: {}-channel image — frames must be 1-channel for calibration (CFA mosaics stay 1-channel; debayered files cannot be calibrated)",
-            path.display(), meta.channels
+            path.display(), image.channels
         )));
     }
-    let (w, h) = (meta.width, meta.height);
+    let (w, h) = (image.width, image.height);
     // `idx` alone repeats across concurrent `BandSource::open` calls in the
     // same process (each call restarts its own per-frame index at 0), so two
     // builds racing the spill fallback at the same `idx` can collide on this
@@ -416,14 +321,7 @@ fn spill_via_read_raw(path: &Path, scratch_dir: &Path, idx: usize)
     {
         let mut out = std::io::BufWriter::new(File::create(&scratch_path)?);
         use std::io::Write;
-        match &pixels {
-            astroimage::PixelData::Float32(v) => {
-                for &x in v { out.write_all(&x.to_le_bytes())?; }
-            }
-            astroimage::PixelData::Uint16(v) => {
-                for &x in v { out.write_all(&(x as f32).to_le_bytes())?; }
-            }
-        }
+        for &x in &image.data { out.write_all(&x.to_le_bytes())?; }
         out.flush()?;
     }
     let file = File::open(&scratch_path)?;
@@ -436,21 +334,20 @@ fn spill_via_read_raw(path: &Path, scratch_dir: &Path, idx: usize)
 /// What a probe worker found for one path — the header-probe part only.
 ///
 /// Fix round 1 (I1): the decode-and-spill fallback used to run INSIDE the
-/// probed worker (the old `open_one`'s `None` arm called `spill_via_read_raw`
-/// directly), so it ran on all `concurrency` workers at once.
-/// `spill_via_read_raw` decodes an entire frame into RAM via
-/// `ImageConverter::read_raw` — ~104 MB per frame per the throughput spec —
+/// probed worker (the old `open_one`'s `None` arm spilled directly), so it
+/// ran on all `concurrency` workers at once. A spill decodes an entire frame
+/// into RAM — ~104 MB per frame per the throughput spec —
 /// so that was up to `concurrency` decoded frames alive simultaneously
 /// (~1.7 GB locally, ~7.8 GB under the network policy), none of which the
 /// band budget this whole cycle exists to bound would ever see, for a
 /// fallback that used to cost one frame at a time before this task. The
-/// concurrency `open` adds is for `probe_fits`'s round trips (an `open` plus
+/// concurrency `open` adds is for the header probe's round trips (an `open` plus
 /// a couple of small reads), never for the spill — so a `NeedsSpill` verdict
 /// carries no reader yet, and `open` (below) performs the actual spill
 /// serially, on the calling thread, after every probe worker has joined. Do
 /// not fold the spill back into a worker.
 enum ProbeOutcome {
-    Fits(FrameReader, usize, usize),
+    Fits(Reader, usize, usize),
     NeedsSpill,
 }
 
@@ -478,25 +375,20 @@ fn round_robin_groups<T>(items: impl IntoIterator<Item = T>, workers: usize) -> 
 /// Header-probe only — never spills. See [`ProbeOutcome`]'s doc comment for
 /// why the spill lives outside this function.
 fn probe_one(p: &Path) -> Result<ProbeOutcome, IntegrationError> {
-    match probe_fits(p) {
+    match Reader::open(p) {
         // Multi-plane files are `PlaneReader`'s business; a banded source
         // stays single-plane and lets the spill path raise its 1-channel
         // error exactly as before.
-        Some((_, info)) if info.naxis3 != 1 => Ok(ProbeOutcome::NeedsSpill),
-        Some((file, info)) => Ok(ProbeOutcome::Fits(
-            FrameReader::Fits {
-                file,
-                data_offset: info.data_offset,
-                kind: plane_kind_for_bitpix(info.bitpix, info.bzero, info.bscale),
-            },
-            info.w, info.h,
-        )),
-        None => Ok(ProbeOutcome::NeedsSpill),
+        Some(reader) if reader.layout().planes == 1 => {
+            let (w, h) = (reader.layout().width, reader.layout().height);
+            Ok(ProbeOutcome::Fits(reader, w, h))
+        }
+        _ => Ok(ProbeOutcome::NeedsSpill),
     }
 }
 
 impl BandSource {
-    /// Opens every path's reader. `probe_fits` is an `open` plus a couple of
+    /// Opens every path's reader. A header probe is an `open` plus a couple of
     /// small reads PER FILE, so on a network mount a 100-frame set pays 100
     /// serial round trips before a single pixel is read — measured at 0.55s
     /// even locally. Probing across `concurrency` scoped threads amortizes
@@ -511,22 +403,17 @@ impl BandSource {
     /// That order is load-bearing — `bad_samples_per_frame` is indexed by it,
     /// and so is the per-pixel combine's column.
     ///
-    /// Workers are assigned round-robin (`i % workers`), fix round 1 (I2),
-    /// not contiguous chunks: a contiguous `n.div_ceil(workers)`-sized split
-    /// silently under-fills whenever `workers` doesn't divide `n` evenly —
-    /// 100 paths at `workers=32` gives chunk size 4, hence only 25 non-empty
-    /// chunks, a 22% shortfall on exactly the network case this concurrency
-    /// exists for. Round-robin always produces `min(n, workers)` non-empty
-    /// groups.
+    /// Workers are assigned round-robin (`i % workers`), not in contiguous chunks: a contiguous
+    /// `n.div_ceil(workers)`-sized split silently under-fills whenever `workers` doesn't divide `n` evenly — 100
+    /// paths at `workers=32` gives chunk size 4, hence only 25 non-empty chunks, a 22% shortfall on exactly the
+    /// network case this concurrency exists for. Round-robin always produces `min(n, workers)` non-empty groups.
     pub fn open(paths: &[PathBuf], scratch_dir: &Path, concurrency: usize) -> Result<BandSource, IntegrationError> {
         Self::open_with_cancel(paths, scratch_dir, concurrency, &NEVER_CANCELLED)
     }
 
-    /// `open` with the caller's cancel flag (review 2026-09-06 F2): each probe
-    /// worker checks it between files, the assembly loop checks it before
-    /// every decode-and-spill (a spill decodes a whole frame, ~100 MB, on
-    /// this thread), and a raised flag comes back as `Cancelled` — never as
-    /// a half-built source.
+    /// `open` with the caller's cancel flag: each probe worker checks it between files, the assembly loop checks it
+    /// before every decode-and-spill (a spill decodes a whole frame, ~100 MB, on this thread), and a raised flag
+    /// comes back as `Cancelled` — never as a half-built source.
     pub fn open_with_cancel(
         paths: &[PathBuf],
         scratch_dir: &Path,
@@ -609,8 +496,10 @@ impl BandSource {
                     // position in `paths`, matching the pre-parallel loop's
                     // per-`open`-call frame index exactly; path order is
                     // unaffected by which worker probed it.
-                    let (file, w, h) = spill_via_read_raw(p, scratch_dir, idx)?;
-                    (FrameReader::Scratch { file, kind: PlaneKind::F32Le }, w, h)
+                    let (file, w, h) = spill(p, scratch_dir, idx)?;
+                    let layout =
+                        Layout { data_offset: 0, kind: SampleKind::F32Le, axes: 2, width: w, height: h, planes: 1 };
+                    (Reader::new(file, layout), w, h)
                 }
             };
             match dims {
@@ -636,18 +525,16 @@ impl BandSource {
     /// The number of frames, in the order the paths were given to `open`.
     pub fn frame_count(&self) -> usize { self.readers.len() }
 
-    pub(crate) fn plane_kinds(&self) -> Vec<PlaneKind> {
-        self.readers.iter().map(|r| r.kind()).collect()
+    pub(crate) fn plane_kinds(&self) -> Vec<SampleKind> {
+        self.readers.iter().map(|r| r.layout().kind).collect()
     }
 
-    /// Source bytes `read_band` actually pulls off disk for one row, summed
-    /// over every frame in this source: `width * bytes_per_sample` per
-    /// frame, where `bytes_per_sample` is `bitpix.unsigned_abs() / 8` for a
-    /// direct FITS reader and 4 (f32) for the decode-and-spill scratch
-    /// fallback. This counts SOURCE bytes — the same bytes a `BandPlanes`
-    /// buffer now holds, since Task 4 stopped widening on read.
+    /// Source bytes `read_band` actually pulls off disk for one row, summed over every frame in this source: `width *
+    /// bytes_per_sample` per frame, where `bytes_per_sample` is `bitpix.unsigned_abs() / 8` for a direct FITS reader
+    /// and 4 (f32) for the decode-and-spill scratch fallback. This counts SOURCE bytes — the same bytes a
+    /// `BandPlanes` buffer holds: nothing is widened on read.
     pub fn bytes_per_row(&self) -> usize {
-        self.readers.iter().map(|r| self.width * r.kind().bytes_per_sample()).sum()
+        self.readers.iter().map(|r| self.width * r.layout().kind.bytes_per_sample()).sum()
     }
 
     /// Rows per band whose band buffers (one per frame, held in the SOURCE's
@@ -659,14 +546,13 @@ impl BandSource {
     /// ratio is `(4n+8)/(2n+8)` for n frames, not a flat 2x: 1.5x at n=4,
     /// 1.93x at n=50 — asymptotically twice the rows, but only in the limit.
     ///
-    /// Floor of 1: the floor must never override the budget (2026-08-02 audit
-    /// I5) — at very large frame counts a 16-row floor grew band memory
-    /// unbounded. One row per band is slow but bounded.
+    /// Floor of 1: the floor must never override the budget — at very large frame counts a 16-row floor grew band
+    /// memory unbounded. One row per band is slow but bounded.
     pub fn band_rows_for_budget(&self, budget_bytes: usize) -> usize {
         let per_row: usize = self
             .readers
             .iter()
-            .map(|r| self.width.saturating_mul(r.kind().bytes_per_sample()))
+            .map(|r| self.width.saturating_mul(r.layout().kind.bytes_per_sample()))
             .sum::<usize>()
             .saturating_add(self.width.saturating_mul(8))
             .max(1);
@@ -689,48 +575,34 @@ impl BandSource {
         self.read_band_with_progress(y0, rows, out, concurrency, &|_| {}, &NEVER_CANCELLED)
     }
 
-    /// Reads rows `[y0, y0+rows)` of every frame straight into `out`'s own
-    /// per-frame byte buffers — no decode here any more (Task 4): BZERO/BSCALE
-    /// and endianness are applied lazily by [`BandPlanes::sample`] /
-    /// `decode_row_into` / `decode_frame_into` on read.
+    /// Reads rows `[y0, y0+rows)` of every frame straight into `out`'s own per-frame byte buffers — no decode here
+    /// any more: BZERO/BSCALE and endianness are applied lazily by [`BandPlanes::sample`] / `decode_row_into` /
+    /// `decode_frame_into` on read.
     ///
-    /// `concurrency` comes from `IoPolicy` (Task 5) and is deliberately NOT
-    /// the rayon pool's width. A rayon pool caps parallelism at its own
-    /// thread count, which is derived from CPU cores — and a network mount is
-    /// latency-bound, so it needs MORE outstanding reads than the machine has
-    /// cores to fill the link at all. Scoped OS threads give a pool-independent
-    /// count — `min(frame_count, concurrency)` in flight, exactly, via
-    /// round-robin assignment (fix round 1, I2; a contiguous chunk split
-    /// under-fills whenever `concurrency` doesn't divide the frame count) —
-    /// cost ~10-20 us to spawn against a band read measured in seconds, and
-    /// are safe to use from inside a `pool.install(..)` (they are not rayon
-    /// workers, so they cannot deadlock against the pool that called in).
-    /// Taking `&self` (not `&mut self`) is what makes that safe: several
-    /// bands, or several frames of one band, can be read from the same
-    /// shared `BandSource` at once because there is no cursor to race —
-    /// every read through a `FrameReader`'s handle is positional.
+    /// `concurrency` comes from `IoPolicy` and is deliberately NOT the rayon pool's width. A rayon pool caps
+    /// parallelism at its own thread count, which is derived from CPU cores — and a network mount is latency-bound,
+    /// so it needs MORE outstanding reads than the machine has cores to fill the link at all. Scoped OS threads give
+    /// a pool-independent count — `min(frame_count, concurrency)` in flight, exactly, via round-robin assignment (a
+    /// contiguous chunk split under-fills whenever `concurrency` doesn't divide the frame count) — cost ~10-20 us to
+    /// spawn against a band read measured in seconds, and are safe to use from inside a `pool.install(..)` (they are
+    /// not rayon workers, so they cannot deadlock against the pool that called in). Taking `&self` (not `&mut self`)
+    /// is what makes that safe: several bands, or several frames of one band, can be read from the same shared
+    /// `BandSource` at once because there is no cursor to race — every read through a `Reader` is positional.
     ///
-    /// `on_bytes` (fix round 2, I2) is called with the byte count just read,
-    /// once per frame, the instant that frame's positional read completes —
-    /// including from inside the parallel workers below when `concurrency >
-    /// 1`, each holding its own copy of the same `&on_bytes` reference. This
-    /// is the only granularity below "one call per band" a reader has to
-    /// give: once a set's bands are counted in single digits (Task 6 cut
-    /// them from 40 to as few as 2), a caller that only hears from this
-    /// method at band END has nothing to report for however long that one
-    /// band takes. Never called from the per-pixel combine — only from this
-    /// read loop, one call per (frame, band). `on_bytes` must be `Sync`
-    /// because of that concurrent-worker use.
+    /// `on_bytes` is called with the byte count just read, once per frame, the instant that frame's positional read
+    /// completes — including from inside the parallel workers below when `concurrency > 1`, each holding its own copy
+    /// of the same `&on_bytes` reference. This is the only granularity below "one call per band" a reader has to
+    /// give: once a set's bands are counted in single digits (often as few as 2), a caller that only hears from this
+    /// method at band END has nothing to report for however long that one band takes. Never called from the per-pixel
+    /// combine — only from this read loop, one call per (frame, band). `on_bytes` must be `Sync` because of that
+    /// concurrent-worker use.
     ///
-    /// `cancel` (review 2026-09-06 F2) is checked by every worker between
-    /// frames, so a Cancel takes effect within one frame's read rather than
-    /// one band's (a band can be gigabytes). A worker that hits a read error
-    /// raises a shared abort so its siblings stop within one frame too — the
-    /// caller is about to discard the band either way. A raised cancel comes
-    /// back as `Cancelled` unless a real error happened first; the error wins,
-    /// because it is the one the operator has to act on. A worker that
-    /// skipped frames because of a cancel is always reported as `Cancelled`,
-    /// never as `Ok` — the band is never left half-filled behind an `Ok`.
+    /// `cancel` is checked by every worker between frames, so a Cancel takes effect within one frame's read rather
+    /// than one band's (a band can be gigabytes). A worker that hits a read error raises a shared abort so its
+    /// siblings stop within one frame too — the caller is about to discard the band either way. A raised cancel comes
+    /// back as `Cancelled` unless a real error happened first; the error wins, because it is the one the operator has
+    /// to act on. A worker that skipped frames because of a cancel is always reported as `Cancelled`, never as `Ok` —
+    /// the band is never left half-filled behind an `Ok`.
     pub fn read_band_with_progress(
         &self,
         y0: usize,
@@ -792,18 +664,19 @@ impl BandSource {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(IntegrationError::Cancelled);
                 }
-                let bpp = reader.kind().bytes_per_sample();
+                let kind = reader.layout().kind;
+                let bpp = kind.bytes_per_sample();
                 let need = rows * w * bpp;
-                if reader.kind().is_lane() {
+                if is_lane(kind) {
                     raw_scratch.resize(need, 0u8);
-                    reader.read_exact_at(&mut raw_scratch, (y0 * w * bpp) as u64)?;
+                    reader.read_rows(0, y0, &mut raw_scratch)?;
                     let lane = &mut out.lanes[i];
                     lane.resize(rows * w, 0.0);
-                    reader.kind().decode_run(&raw_scratch[..need], 0, lane);
+                    kind.decode_run(&raw_scratch[..need], 0, lane);
                 } else {
                     let buf = &mut out.bufs[i];
                     buf.resize(need, 0u8);
-                    reader.read_exact_at(buf, (y0 * w * bpp) as u64)?;
+                    reader.read_rows(0, y0, buf)?;
                 }
                 on_bytes(need as u64);
             }
@@ -853,21 +726,20 @@ impl BandSource {
                         if abort.load(Ordering::Relaxed) {
                             return Ok(());
                         }
-                        let bpp = reader.kind().bytes_per_sample();
+                        let kind = reader.layout().kind;
+                        let bpp = kind.bytes_per_sample();
                         let need = rows * w * bpp;
-                        if reader.kind().is_lane() {
+                        if is_lane(kind) {
                             raw_scratch.resize(need, 0u8);
-                            if let Err(e) =
-                                reader.read_exact_at(&mut raw_scratch, (y0 * w * bpp) as u64)
-                            {
+                            if let Err(e) = reader.read_rows(0, y0, &mut raw_scratch) {
                                 abort.store(true, Ordering::Relaxed);
                                 return Err(e.into());
                             }
                             lane.resize(rows * w, 0.0);
-                            reader.kind().decode_run(&raw_scratch[..need], 0, lane);
+                            kind.decode_run(&raw_scratch[..need], 0, lane);
                         } else {
                             buf.resize(need, 0u8);
-                            if let Err(e) = reader.read_exact_at(buf, (y0 * w * bpp) as u64) {
+                            if let Err(e) = reader.read_rows(0, y0, buf) {
                                 abort.store(true, Ordering::Relaxed);
                                 return Err(e.into());
                             }
@@ -910,36 +782,29 @@ impl BandSource {
 
 /// One band of every frame, held in the SOURCE's own sample format.
 ///
-/// Before 2026-09-06 the band was `Vec<Vec<f32>>`, so a BITPIX 16 camera file
-/// was widened on the way in and every band cost twice what the data does.
-/// Holding raw bytes halves band memory for the common case, which buys MORE
-/// rows for the same budget — not a flat 2x (see [`BandSource::band_rows_for_budget`]
-/// for the real, headroom-adjusted ratio), i.e. fewer read rounds. The
-/// widening happens per sample inside the parallel combine, where it is
-/// nearly free.
+/// A `Vec<Vec<f32>>` would widen a BITPIX 16 camera file on the way in, and every band would cost twice what the data
+/// does. Holding raw bytes halves band memory for the common case, which buys MORE rows for the same budget — not a
+/// flat 2x (see [`BandSource::band_rows_for_budget`] for the real, headroom-adjusted ratio), i.e. fewer read rounds.
+/// The widening happens per sample inside the parallel combine, where it is nearly free.
 ///
-/// Per-frame band storage is one of two representations, chosen once per
-/// frame by `PlaneKind::is_lane` and never both at once for the same
-/// frame (Task 7, Tier A W3): `bufs[frame]` — the source's own raw bytes,
-/// decoded per sample/run by `PlaneKind::decode`/`decode_run` exactly as
-/// before — for every kind that stays on the old path, and `lanes[frame]`
-/// — already-decoded f32 — for `F32Be`/`F32Le`, filled ONCE per band
-/// (`BandSource::read_band_with_progress`'s lane arm, or
-/// `RegisteredSource::read_band_with_progress`'s `put_lane`, which already
-/// had the f32 in hand from `fill_frame` and no longer round-trips it
-/// through bytes to get it there). A lane-kind frame's `bufs[frame]` is
-/// left permanently empty (0 length, 0 capacity) — the two never grow
-/// together, so this costs no more memory than the byte buffer alone did.
+/// Per-frame band storage is one of two representations, chosen once per frame by `is_lane` and never both at once
+/// for the same frame (Tier A W3): `bufs[frame]` — the source's own raw bytes, decoded per sample/run by
+/// `SampleKind::decode`/`decode_run` exactly as before — for every kind that stays on the old path, and
+/// `lanes[frame]` — already-decoded f32 — for `F32Be`/`F32Le`, filled ONCE per band
+/// (`BandSource::read_band_with_progress`'s lane arm, or `RegisteredSource::read_band_with_progress`'s `put_lane`,
+/// which already had the f32 in hand from `fill_frame` and no longer round-trips it through bytes to get it there). A
+/// lane-kind frame's `bufs[frame]` is left permanently empty (0 length, 0 capacity) — the two never grow together, so
+/// this costs no more memory than the byte buffer alone did.
 pub struct BandPlanes {
     bufs: Vec<Vec<u8>>,
     lanes: Vec<Vec<f32>>,
-    kinds: Vec<PlaneKind>,
+    kinds: Vec<SampleKind>,
     width: usize,
     rows: usize,
 }
 
 impl BandPlanes {
-    /// Allocates the band buffers for `src`'s frames, each decoded according to its [`PlaneKind`].
+    /// Allocates the band buffers for `src`'s frames, each decoded according to its [`SampleKind`].
     pub fn new<S: super::source::FrameSource + ?Sized>(src: &S) -> BandPlanes {
         BandPlanes::with_kinds(src.plane_kinds(), src.width())
     }
@@ -953,7 +818,7 @@ impl BandPlanes {
     #[inline]
     pub fn sample(&self, frame: usize, idx: usize) -> f32 {
         let kind = self.kinds[frame];
-        if kind.is_lane() {
+        if is_lane(kind) {
             self.lanes[frame][idx]
         } else {
             kind.decode(&self.bufs[frame], idx)
@@ -967,7 +832,7 @@ impl BandPlanes {
         assert_eq!(dst.len(), self.frame_count() * w, "decode_row_into: dst must be frame_count * width");
         for (i, kind) in self.kinds.iter().enumerate() {
             let out = &mut dst[i * w..(i + 1) * w];
-            if kind.is_lane() {
+            if is_lane(*kind) {
                 out.copy_from_slice(&self.lanes[i][row_in_band * w..row_in_band * w + w]);
             } else {
                 kind.decode_run(&self.bufs[i], row_in_band * w, out);
@@ -979,7 +844,7 @@ impl BandPlanes {
     pub fn decode_frame_into(&self, frame: usize, dst: &mut [f32]) {
         assert_eq!(dst.len(), self.rows * self.width, "decode_frame_into: dst must be rows * width");
         let kind = self.kinds[frame];
-        if kind.is_lane() {
+        if is_lane(kind) {
             dst.copy_from_slice(&self.lanes[frame]);
         } else {
             kind.decode_run(&self.bufs[frame], 0, dst);
@@ -988,8 +853,8 @@ impl BandPlanes {
 
     /// A band buffer set for a source that is not a `BandSource` (a
     /// resampling source hands in its own per-frame kinds — always
-    /// `PlaneKind::F32Le`, the native little-endian f32 it writes).
-    pub(crate) fn with_kinds(kinds: Vec<PlaneKind>, width: usize) -> BandPlanes {
+    /// `SampleKind::F32Le`, the native little-endian f32 it writes).
+    pub(crate) fn with_kinds(kinds: Vec<SampleKind>, width: usize) -> BandPlanes {
         let n = kinds.len();
         BandPlanes { bufs: vec![Vec::new(); n], lanes: vec![Vec::new(); n], kinds, width, rows: 0 }
     }
@@ -1084,14 +949,13 @@ mod tests {
         p
     }
 
-    /// A FITS file `probe_fits` rejects — bogus `NAXIS3` on an otherwise
-    /// ordinary 2D f32 image — but `astroimage::ImageConverter::read_raw`
-    /// (the decode-and-spill fallback's decoder) reads without complaint,
-    /// since `NAXIS < 3` makes it ignore NAXIS3 entirely. The cheapest of
-    /// `probe_fits`'s four rejection routes (a >64-block header, `NAXIS !=
-    /// 2`, `NAXIS3 != 1`, or an out-of-set `BITPIX` all take the same
-    /// fallback) — no XISF, no >64-block header padding, no RGB (which
-    /// would trip `spill_via_read_raw`'s own channels-must-be-1 check).
+    /// A FITS file that has no `Layout` (a `NAXIS3` of 2 on an otherwise
+    /// ordinary 2D f32 image) but that `astroimage::stored::read_stored` (the
+    /// decode-and-spill fallback's reader) reads without complaint, since
+    /// `NAXIS < 3` makes it ignore NAXIS3 entirely. The cheapest of the
+    /// routes to the fallback (a >65-block header, another `NAXIS` or
+    /// `BITPIX` take it too): no XISF, no header padding, no RGB (which
+    /// would trip `spill`'s own channels-must-be-1 check).
     fn f32_needs_spill_fixture(dir: &std::path::Path, name: &str, w: usize, h: usize, fill: impl Fn(usize, usize) -> f32) -> std::path::PathBuf {
         let p = dir.join(name);
         let mut header = Vec::new();
@@ -1101,7 +965,7 @@ mod tests {
             format!("{:<80}", format!("NAXIS   = {:>20}", 2)),
             format!("{:<80}", format!("NAXIS1  = {:>20}", w)),
             format!("{:<80}", format!("NAXIS2  = {:>20}", h)),
-            // The bogus card: `probe_fits` requires `naxis3 == 1` (its
+            // The bogus card: a `Layout` requires `naxis3 == 1` (its
             // default when the card is absent) whenever `naxis == 2`.
             // `NAXIS < 3` means `astroimage`'s reader ignores this entirely.
             format!("{:<80}", format!("NAXIS3  = {:>20}", 2)),
@@ -1121,7 +985,7 @@ mod tests {
     /// Fix round 1, I1 (round 2): pins the two-phase probe/spill shape
     /// end-to-end through the PUBLIC `open`/`read_band` API. The only
     /// existing spill test, `concurrent_spills_at_same_idx_never_cross_contaminate`,
-    /// calls the private `spill_via_read_raw` directly and so proves nothing
+    /// calls the private `spill` directly and so proves nothing
     /// about `ProbeOutcome::NeedsSpill`/`probe_one` or about which thread
     /// ends up running the spill.
     ///
@@ -1136,7 +1000,7 @@ mod tests {
     ///   worker — it only checks pixels, and the spill produces byte-identical
     ///   output regardless of which thread runs it. `spill_thread_for`
     ///   (backed by the `#[cfg(test)]`-only `SPILL_THREAD_LOG` hook in
-    ///   `spill_via_read_raw`) asserts the spill ran on THIS test's own
+    ///   `spill`) asserts the spill ran on THIS test's own
     ///   thread — `open`'s single-threaded post-join assembly loop — never
     ///   on a probe worker.
     #[test]
@@ -1176,7 +1040,7 @@ mod tests {
         // Structural: the spill ran on THIS test's own thread, never a probe
         // worker — the assertion a functional-only pixel check cannot make.
         let spill_thread = spill_thread_for(&spilled_path)
-            .expect("spill_via_read_raw must have run exactly once for this fixture");
+            .expect("spill must have run exactly once for this fixture");
         assert_eq!(
             spill_thread,
             std::thread::current().id(),
@@ -1256,7 +1120,7 @@ mod tests {
     /// `F32Be`'s band is now decoded ONCE into an f32 lane at fill time
     /// (`BandSource::read_band_with_progress`'s lane arm) instead of once
     /// per sample on every `sample`/`decode_row_into`/`decode_frame_into`
-    /// call. The oracle here is `PlaneKind::decode` called directly on the
+    /// call. The oracle here is `SampleKind::decode` called directly on the
     /// file's own raw bytes — a function this task does not touch — so a
     /// match proves the lane reproduces exactly what the untouched
     /// per-sample decode always has, `to_bits`, for a spread of
@@ -1302,13 +1166,12 @@ mod tests {
         src.read_band(0, h, &mut planes, 1).unwrap();
 
         // The oracle: decode the file's own raw bytes directly, bypassing
-        // `BandPlanes`/the lane entirely — `probe_fits`/`plane_kind_for_bitpix`/
-        // `PlaneKind::decode` are all untouched by this task.
-        let (_, info) = probe_fits(&path).unwrap();
-        let kind = plane_kind_for_bitpix(info.bitpix, info.bzero, info.bscale);
-        assert!(kind.is_lane(), "fixture must exercise the lane path — got {kind:?}");
+        // `BandPlanes`/the lane entirely.
+        let layout = *Reader::open(&path).unwrap().layout();
+        let kind = layout.kind;
+        assert!(is_lane(kind), "fixture must exercise the lane path — got {kind:?}");
         let raw = std::fs::read(&path).unwrap();
-        let raw_data = &raw[info.data_offset as usize..];
+        let raw_data = &raw[layout.data_offset as usize..];
 
         for y in 0..h {
             for x in 0..w {
@@ -1346,7 +1209,7 @@ mod tests {
     /// already-decoded f32 samples to little-endian bytes just to have
     /// `BandPlanes` decode them straight back (`put_lane` moves the f32
     /// `Vec` in directly) — this pins `put_lane`'s contract in isolation,
-    /// at the `BandPlanes`/`PlaneKind::F32Le` level, with no disk I/O and
+    /// at the `BandPlanes`/`SampleKind::F32Le` level, with no disk I/O and
     /// no dependency on `RegisteredSource`'s own warp/materialize
     /// machinery: whatever comes back from `sample`/`decode_row_into`/
     /// `decode_frame_into` for an `F32Le` frame is bit-for-bit what was
@@ -1384,7 +1247,7 @@ mod tests {
             data[w + x] = v;
         }
 
-        let mut planes = BandPlanes::with_kinds(vec![PlaneKind::F32Le], w);
+        let mut planes = BandPlanes::with_kinds(vec![SampleKind::F32Le], w);
         planes.set_rows(h);
         planes.put_lane(0, data.clone());
 
@@ -1463,7 +1326,7 @@ mod tests {
         //
         // Crafting a real non-FITS/fallback-triggering fixture is heavy, so
         // this pins the fix at the actual seam: call the private
-        // `spill_via_read_raw` helper directly from two threads with the
+        // `spill` helper directly from two threads with the
         // SAME `idx`, many times, each spilling a distinct known fill value,
         // and assert every read-back is exactly its own thread's value —
         // never the other thread's, and never garbage from a torn write.
@@ -1474,7 +1337,7 @@ mod tests {
             let fixtures = tempfile::tempdir().unwrap();
             for i in 0..25 {
                 let p = f32_fixture(fixtures.path(), &format!("f{i}.fits"), 12, 10, move |_, _| tag);
-                let (mut file, w, h) = spill_via_read_raw(&p, &scratch_dir, 0).unwrap();
+                let (mut file, w, h) = spill(&p, &scratch_dir, 0).unwrap();
                 let mut buf = vec![0u8; w * h * 4];
                 std::io::Read::read_exact(&mut file, &mut buf).unwrap();
                 for c in buf.chunks_exact(4) {
@@ -1516,146 +1379,6 @@ mod tests {
         let u16_file = u16_fixture(dir.path(), "u16.fits", 10, 4, 1000);
         let src = BandSource::open(&[f32_file, u16_file], dir.path(), 1).unwrap();
         assert_eq!(src.bytes_per_row(), 10 * 4 + 10 * 2);
-    }
-
-    // ── Task 4 fix-round-1 M4: table-driven pin for every `PlaneKind` arm ──
-    //
-    // The multi-band measurement gate is a BITPIX 16 corpus, so it only ever
-    // exercises `I16Be`. `planes_decode_identically_to_the_old_f32_path`
-    // above only exercises `F32Be`/`I16Be` too, and
-    // `concurrent_spills_at_same_idx_never_cross_contaminate` pins the spill
-    // *writer*'s little-endian encoding, not the `F32Le` *reader* arm. That
-    // left `U8`, `I32Be`, `F64Be` and `F32Le` with inspection only behind a
-    // byte-identical-pixels constraint. These tests hand-build byte arrays
-    // (no FITS fixtures) and check both `decode` and `decode_run` for all six
-    // variants.
-
-    /// `decode` and `decode_run` must agree, sample by sample, over every
-    /// sample in `bytes` — `decode_run` is the bulk path every production
-    /// caller reaches through (`decode_frame_into`/`decode_row_into`), so it
-    /// must never diverge from the scalar path `sample()` uses.
-    fn assert_decode_and_run_agree(kind: PlaneKind, bytes: &[u8], n: usize) {
-        let mut run = vec![0f32; n];
-        kind.decode_run(bytes, 0, &mut run);
-        for i in 0..n {
-            assert_eq!(kind.decode(bytes, i), run[i], "decode/decode_run disagree at sample {i}");
-        }
-    }
-
-    #[test]
-    fn u8_applies_bscale_and_bzero() {
-        // Non-unity scale AND non-zero offset: dropping either one changes
-        // the result, so a lost `bscale` or a lost `bzero` both fail this.
-        let kind = PlaneKind::U8 { bzero: 1.0, bscale: 2.5 };
-        let bytes = [10u8, 20, 30];
-        assert_eq!(kind.decode(&bytes, 0), 10.0 * 2.5 + 1.0);
-        assert_eq!(kind.decode(&bytes, 1), 20.0 * 2.5 + 1.0);
-        assert_eq!(kind.decode(&bytes, 2), 30.0 * 2.5 + 1.0);
-        assert_decode_and_run_agree(kind, &bytes, 3);
-    }
-
-    #[test]
-    fn i16be_negative_stored_value_with_unsigned_convention() {
-        // The real unsigned-16 FITS convention: BZERO=32768, BSCALE=1, and
-        // the on-disk value is SIGNED, with the negative half of the range
-        // representing the upper half of the unsigned range. -500 stored
-        // means physical 32268 — a wrong-endian read or a dropped BZERO both
-        // fail this.
-        let kind = PlaneKind::I16Be { bzero: 32768.0, bscale: 1.0 };
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(-500i16).to_be_bytes());
-        bytes.extend_from_slice(&(1000i16).to_be_bytes());
-        assert_eq!(kind.decode(&bytes, 0), 32268.0);
-        assert_eq!(kind.decode(&bytes, 1), 33768.0);
-        assert_decode_and_run_agree(kind, &bytes, 2);
-    }
-
-    #[test]
-    fn i32be_negative_stored_value() {
-        let kind = PlaneKind::I32Be { bzero: 7.0, bscale: 3.0 };
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(-123456i32).to_be_bytes());
-        bytes.extend_from_slice(&(654321i32).to_be_bytes());
-        assert_eq!(kind.decode(&bytes, 0), -123456.0 * 3.0 + 7.0);
-        assert_eq!(kind.decode(&bytes, 1), 654321.0 * 3.0 + 7.0);
-        assert_decode_and_run_agree(kind, &bytes, 2);
-    }
-
-    #[test]
-    fn f32be_byte_order_matters() {
-        // A value whose big-endian and little-endian byte patterns differ, so
-        // a byte-order slip in the decode arm is caught rather than passing
-        // by coincidence (a byte-palindromic bit pattern would not catch it).
-        // Two distinct samples so `decode_run` is checked over an actual run,
-        // not just a single-sample slice.
-        let kind = PlaneKind::F32Be { bzero: 0.0, bscale: 1.0 };
-        let v1: f32 = 12345.625;
-        let v2: f32 = -876.5;
-        let be1 = v1.to_be_bytes();
-        let le1 = v1.to_le_bytes();
-        assert_ne!(be1, le1, "test value's BE/LE byte patterns must differ to be a real test");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&be1);
-        bytes.extend_from_slice(&v2.to_be_bytes());
-        assert_eq!(kind.decode(&bytes, 0), v1);
-        assert_eq!(kind.decode(&bytes, 1), v2);
-        assert_decode_and_run_agree(kind, &bytes, 2);
-    }
-
-    #[test]
-    fn f64be_casts_only_at_the_end() {
-        // Catastrophic cancellation: `raw` and `-bzero` are equal to within a
-        // residual f32 cannot resolve at this magnitude (f32's spacing at 1e8
-        // is 8), so casting each operand to f32 BEFORE adding throws the
-        // residual away entirely and gives exactly 0.0. Doing the same
-        // subtraction in f64 first keeps the residual, and only THEN casting
-        // to f32 preserves it. This is the textbook case for needing the
-        // wider type — exactly what BITPIX -64 arithmetic depends on.
-        // Verified below rather than hand-computed, so the test cannot be
-        // fooled by an arithmetic slip of its own.
-        let raw: f64 = 100_000_000.0;
-        let bscale: f64 = 1.0;
-        let bzero: f64 = -raw + 1e-7;
-        let correct = (raw * bscale + bzero) as f32;
-        let wrong_early_cast = (raw as f32) * (bscale as f32) + (bzero as f32);
-        assert_ne!(
-            correct, wrong_early_cast,
-            "test input does not discriminate early-cast from late-cast — pick different numbers"
-        );
-        assert_ne!(correct, 0.0, "the whole point is that the f64 path keeps a nonzero residual");
-
-        // A second, unrelated sample so `decode_run` is checked over an
-        // actual multi-sample run, not just a single-sample slice.
-        let raw2: f64 = 42.0;
-        let expected2 = (raw2 * bscale + bzero) as f32;
-
-        let kind = PlaneKind::F64Be { bzero, bscale };
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&raw.to_be_bytes());
-        bytes.extend_from_slice(&raw2.to_be_bytes());
-        assert_eq!(kind.decode(&bytes, 0), correct);
-        assert_eq!(kind.decode(&bytes, 1), expected2);
-        assert_decode_and_run_agree(kind, &bytes, 2);
-    }
-
-    #[test]
-    fn f32le_applies_no_scaling() {
-        // Decode-and-spill scratch path (XISF / RGB FITS / nonstandard
-        // headers): the spilled data is already physical, little-endian, no
-        // BZERO/BSCALE. Confirm the raw value comes back completely
-        // unscaled — there is no bzero/bscale field on this variant to drop,
-        // so the only way to get this wrong is to apply some anyway.
-        // Two samples so `decode_run` is checked over an actual multi-sample
-        // run, not just a single-sample slice.
-        let kind = PlaneKind::F32Le;
-        let v1: f32 = -42.5;
-        let v2: f32 = 1234.75;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&v1.to_le_bytes());
-        bytes.extend_from_slice(&v2.to_le_bytes());
-        assert_eq!(kind.decode(&bytes, 0), v1, "F32Le must not apply any scale/offset");
-        assert_eq!(kind.decode(&bytes, 1), v2, "F32Le must not apply any scale/offset");
-        assert_decode_and_run_agree(kind, &bytes, 2);
     }
 
     /// Review 2026-09-06 F2: the read workers never looked at the caller's
@@ -1711,7 +1434,7 @@ mod tests {
         assert!(matches!(r, Err(IntegrationError::Cancelled)), "got {:?}", r.err());
     }
 
-    /// Review 2026-09-06 F6: `probe_fits` opened the file for its header and
+    /// Review 2026-09-06 F6: The probe opened the file for its header and
     /// `probe_one` opened it AGAIN for the reader. The handle is reused now;
     /// this pins that a reader built from the probe's own handle still reads
     /// the right bytes at the right offset (the header read left the cursor

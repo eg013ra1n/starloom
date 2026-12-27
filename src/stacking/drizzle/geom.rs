@@ -1,16 +1,11 @@
-//! Drizzle geometry (M3 Task 1, spec §7, rulings R-M3-1..R-M3-3): the pure
-//! math the drizzle stage driver (a later task) calls per source pixel —
-//! the reference ↔ output-grid coordinate map, the four corners of a
-//! source pixel's shrunk "drop", forward-mapping those corners subject →
-//! reference → output grid through a frame's [`PixelMap`], exact
-//! convex-quad ∩ unit-pixel clipping (Sutherland–Hodgman + shoelace), and
-//! the 16×16 tabulated micro-drop kernel table for `circle`/`gaussian`
-//! (`square` uses [`clip_area`] directly and has no table).
+//! Drizzle geometry: the pure math the drizzle stage driver calls per source pixel — the reference ↔ output-grid
+//! coordinate map, the four corners of a source pixel's shrunk "drop", forward-mapping those corners subject →
+//! reference → output grid through a frame's [`PixelMap`], exact convex-quad ∩ unit-pixel clipping
+//! (Sutherland–Hodgman + shoelace), and the 16×16 tabulated micro-drop kernel table for `circle`/`gaussian` (`square`
+//! uses [`clip_area`] directly and has no table).
 //!
-//! Coordinate convention (the whole pipeline's, spec-wide): integer pixel
-//! coordinates are pixel CENTRES — pixel `(x, y)` covers
-//! `[x − 0.5, x + 0.5] × [y − 0.5, y + 0.5]` — on both the subject/reference
-//! side and the output-grid side.
+//! Coordinate convention (the whole pipeline's): integer pixel coordinates are pixel CENTRES — pixel `(x, y)` covers
+//! `[x − 0.5, x + 0.5] × [y − 0.5, y + 0.5]` — on both the subject/reference side and the output-grid side.
 
 use astroimage::BayerPattern;
 
@@ -22,13 +17,11 @@ use crate::stacking::config::DrizzleKernel;
 /// orientation when a flipped [`PixelMap`] mirrors it).
 pub type Quad = [(f64, f64); 4];
 
-/// The 16×16 tabulated-kernel size (ruling R-M3-3): 256 sub-drops per
-/// source pixel for the `circle`/`gaussian` kernels.
+/// The 16×16 tabulated-kernel size: 256 sub-drops per source pixel for the `circle`/`gaussian` kernels.
 pub const KERNEL_GRID_SIZE: usize = 16;
 
-/// The Gaussian kernel's edge weight (ruling R-M3-3): `σ` is chosen so that
-/// `exp(-(dropShrink/2)² / (2σ²)) == KERNEL_EPSILON` — the drop's nominal
-/// radius carries `2.5%` of the centre's density.
+/// The Gaussian kernel's edge weight: `σ` is chosen so that `exp(-(dropShrink/2)² / (2σ²)) == KERNEL_EPSILON` — the
+/// drop's nominal radius carries `2.5%` of the centre's density.
 pub const KERNEL_EPSILON: f64 = 0.025;
 
 /// Output-grid coordinate of a reference coordinate: `v = s·u + (s − 1)/2`
@@ -85,21 +78,15 @@ pub fn drop_corners(x: usize, y: usize, drop_shrink: f64) -> [(f64, f64); 4] {
 /// bare `floor(v + 0.5)` resolves on its own — see `strict_ceil`/
 /// `strict_floor`.
 ///
-/// The returned bbox is **not** clamped to any output-grid extent and may
-/// be empty (`x_max < x_min` / `y_max < y_min`, e.g. for `drop_shrink = 0`
-/// or a locally singular mapping whose span collapses onto an exact
-/// half-integer boundary) — callers must intersect it with their own
-/// bounds before iterating; the stage driver (a later task) intersects
-/// with its band rectangle.
+/// The returned bbox is **not** clamped to any output-grid extent and may be empty (`x_max < x_min` / `y_max <
+/// y_min`, e.g. for `drop_shrink = 0` or a locally singular mapping whose span collapses onto an exact half-integer
+/// boundary) — callers must intersect it with their own bounds before iterating; the stage driver intersects with its
+/// band rectangle.
 ///
-/// Signed-area orientation fix: [`clip_area`] assumes a counter-clockwise
-/// polygon; a flipped `PixelMap` mirrors the quad, so this reverses the
-/// vertex order when the shoelace area of the mapped quad is negative.
-/// `fwd` is the frame's captured forward evaluator
-/// ([`PixelMap::forward_eval`]), taken once per frame rather than per
-/// corner: this runs four times for every source pixel of every frame,
-/// so a cache lock in here would be four locks per pixel (ruling
-/// R-T4-6b).
+/// Signed-area orientation fix: [`clip_area`] assumes a counter-clockwise polygon; a flipped `PixelMap` mirrors the
+/// quad, so this reverses the vertex order when the shoelace area of the mapped quad is negative. `fwd` is the
+/// frame's captured forward evaluator ([`PixelMap::forward_eval`]), taken once per frame rather than per corner: this
+/// runs four times for every source pixel of every frame, so a cache lock in here would be four locks per pixel.
 pub fn map_drop(
     fwd: &ForwardEval<'_>,
     corners: &[(f64, f64); 4],
@@ -152,20 +139,17 @@ pub fn quad_bbox(quad: &Quad) -> (i64, i64, i64, i64) {
     )
 }
 
-/// A convex quad's unsigned area (shoelace) — the drop-area invariant
-/// [`super::phase_table::PhaseTable`] every phase row must sum to (ruling
-/// R-M3-2).
+/// A convex quad's unsigned area (shoelace) — the drop-area invariant [`super::phase_table::PhaseTable`] every phase
+/// row must sum to.
 pub fn quad_area(quad: &Quad) -> f64 {
     signed_area(quad).abs()
 }
 
-/// ONE source pixel's drop, mapped into OUTPUT coordinates and translated
-/// so its mapped CENTRE sits at the origin — the parallelogram
-/// [`super::phase_table::PhaseTable::build`] tabulates (Tier C item C2,
-/// spec §3.2, ruling C-3). Counter-clockwise, like [`map_drop`]'s output,
-/// so [`clip_area`]'s half-plane clipping reads it the same way.
+/// ONE source pixel's drop, mapped into OUTPUT coordinates and translated so its mapped CENTRE sits at the origin —
+/// the parallelogram [`super::phase_table::PhaseTable::build`] tabulates. Counter-clockwise, like [`map_drop`]'s
+/// output, so [`clip_area`]'s half-plane clipping reads it the same way.
 ///
-/// Two arms, exactly as ruling C-3 draws them:
+/// Two arms:
 ///
 /// * **No distortion layer** — the drop's four corners and its centre go
 ///   through [`PixelMap::forward_exact`] and the corners are taken
@@ -183,11 +167,9 @@ pub fn quad_area(quad: &Quad) -> f64 {
 ///   rebuilds per [`super::phase_table::TILE`]-pixel tile, so the in-tile
 ///   error is the map's Jacobian variation over half a tile.
 ///
-/// Uses [`PixelMap::forward_exact`], never a grid-cached [`ForwardEval`]
-/// (ruling R-T4-3): this runs once per frame or once per tile — a few
-/// hundred evaluations — not once per pixel, so the `O(nodes)` spline path
-/// costs nothing measurable and no displacement grid is built or held for
-/// it (ruling R-T4-6 is untouched).
+/// Uses [`PixelMap::forward_exact`], never a grid-cached [`ForwardEval`]: this runs once per frame or once per tile —
+/// a few hundred evaluations — not once per pixel, so the `O(nodes)` spline path costs nothing measurable and no
+/// displacement grid is built or held for it.
 ///
 /// `None` when any evaluation is non-finite — the caller then keeps the
 /// exact per-pixel clip, which has its own non-finite fallback.
@@ -312,25 +294,17 @@ fn drop_half_diag_at(
     Some(half_diag)
 }
 
-/// The half-diagonal, in OUTPUT pixels, of ONE source pixel's mapped
-/// drop under `map` — a PER-FRAME constant (the drop's mapped SHAPE, not
-/// its position) `crate::stacking::drizzle::deposit_band`'s early skip
-/// (Tier A task 11, Z1) uses to reject a source pixel whose mapped drop
-/// cannot possibly touch the current output band, before doing any of
-/// the per-pixel work that follows (the rejection-bitmap lookup, the LN
-/// grid, or either kernel's dispatch).
+/// The half-diagonal, in OUTPUT pixels, of ONE source pixel's mapped drop under `map` — a PER-FRAME constant (the
+/// drop's mapped SHAPE, not its position) `crate::stacking::drizzle::deposit_band`'s early skip uses to reject a
+/// source pixel whose mapped drop cannot possibly touch the current output band, before doing any of the per-pixel
+/// work that follows (the rejection-bitmap lookup, the LN grid, or either kernel's dispatch).
 ///
-/// **Controller ruling R-TA-10 (fix round 1) — the single-origin-drop
-/// version this function shipped as first was WRONG.** It argued the
-/// bound was exact for "every Similarity/Affine/Homography map with no
-/// distortion layer" — true for Similarity/Affine (a linear map's
-/// Jacobian is position-independent), but FALSE for `LinearKind::
-/// Homography`: a projective map's Jacobian depends on position through
-/// `1/w(x, y)` where `w = m[2][0]·x + m[2][1]·y + m[2][2]`, and nothing
-/// in `fit_homography` (or a hand-built matrix) bounds `m[2][0]`/
-/// `m[2][1]`. Homography with no distortion is also the pipeline's
-/// DEFAULT registration output (`ModelChoice::Auto` picks it at ≥ 30
-/// correspondences), so this was not an edge case.
+/// **One drop at the origin is not enough.** A bound taken there is exact for "every Similarity/Affine/Homography map
+/// with no distortion layer" — true for Similarity/Affine (a linear map's Jacobian is position-independent), but
+/// FALSE for `LinearKind:: Homography`: a projective map's Jacobian depends on position through `1/w(x, y)` where
+/// `w = m[2][0]·x + m[2][1]·y + m[2][2]`, and nothing in `fit_homography` (or a hand-built matrix) bounds `m[2][0]`/
+/// `m[2][1]`. Homography with no distortion is also the pipeline's DEFAULT registration output (`ModelChoice::Auto`
+/// picks it at ≥ 30 correspondences), so this was not an edge case.
 ///
 /// This now SAMPLES the drop's mapped half-diagonal at 29 points spread
 /// across the frame's own `[0, width) x [0, height)` extent — a 5x5 grid
@@ -371,16 +345,12 @@ fn drop_half_diag_at(
 /// coordinate — the same degenerate non-finite case every other caller
 /// of [`map_drop`] already falls back on.
 ///
-/// M4 fix wave: this bound itself samples through [`PixelMap::
-/// forward_exact`], but the real per-pixel deposit `deposit_band` skips
-/// against maps through the grid-cached `ForwardEval` instead (built once
-/// per frame, evaluated once per pixel — the O(nodes) exact path is only
-/// affordable at 29-samples-per-frame, not width x height-per-frame). The
-/// two can disagree by the displacement grid's own interpolation error
-/// against the exact evaluator, which is ≪ 0.1 px (the TPS hold-out rms
-/// cited above) — well inside `DEPOSIT_SKIP_MARGIN_PX`, so the bound
-/// measured here still covers the drop shape `deposit_band` actually
-/// evaluates.
+/// This bound itself samples through [`PixelMap:: forward_exact`], but the real per-pixel deposit `deposit_band`
+/// skips against maps through the grid-cached `ForwardEval` instead (built once per frame, evaluated once per pixel —
+/// the O(nodes) exact path is only affordable at 29-samples-per-frame, not width x height-per-frame). The two can
+/// disagree by the displacement grid's own interpolation error against the exact evaluator, which is ≪ 0.1 px (the
+/// TPS hold-out rms cited above) — well inside `DEPOSIT_SKIP_MARGIN_PX`, so the bound measured here still covers the
+/// drop shape `deposit_band` actually evaluates.
 pub fn drop_bound_half_diag(
     map: &PixelMap,
     width: usize,
@@ -419,19 +389,14 @@ pub fn drop_bound_half_diag(
     half_diag + DEPOSIT_SKIP_MARGIN_PX
 }
 
-/// The Tier A task 11 (Z1) band-skip predicate
-/// `crate::stacking::drizzle::deposit_band` uses: true when a drop
-/// whose mapped centroid is at output row `oy` and whose half-diagonal
-/// is `half_diag` CANNOT touch the band's own continuous row extent
-/// `[band_y_lo, band_y_hi]` at all — see `deposit_band`'s own comment at
-/// the call site for the derivation (from `map_drop`'s `strict_ceil`/
-/// `strict_floor` inclusion rule) of why these two comparisons are a
-/// SUFFICIENT condition for the clipped intersection to be empty.
+/// The band-skip predicate `crate::stacking::drizzle::deposit_band` uses: true when a drop whose mapped centroid is
+/// at output row `oy` and whose half-diagonal is `half_diag` CANNOT touch the band's own continuous row extent
+/// `[band_y_lo, band_y_hi]` at all — see `deposit_band`'s own comment at the call site for the derivation (from
+/// `map_drop`'s `strict_ceil`/ `strict_floor` inclusion rule) of why these two comparisons are a SUFFICIENT condition
+/// for the clipped intersection to be empty.
 ///
-/// Pulled out as its own function (fix round 1, ruling R-TA-10) so the
-/// exhaustive skip-safety test calls the SAME code `deposit_band` runs,
-/// not a hand-copied restatement of the formula that could silently
-/// drift from it.
+/// Pulled out as its own function so the exhaustive skip-safety test calls the SAME code `deposit_band` runs, not a
+/// hand-copied restatement of the formula that could silently drift from it.
 #[inline]
 pub fn band_skip(oy: f64, half_diag: f64, band_y_lo: f64, band_y_hi: f64) -> bool {
     oy + half_diag < band_y_lo || oy - half_diag > band_y_hi
@@ -595,9 +560,8 @@ fn clip_half_plane(
     count
 }
 
-/// The 16 × 16 micro-drop table for the tabulated kernels (ruling R-M3-3):
-/// sub-drop centre offsets from the pixel centre (source-pixel units) and
-/// weights summing to `drop_shrink²`.
+/// The 16 × 16 micro-drop table for the tabulated kernels: sub-drop centre offsets from the pixel centre
+/// (source-pixel units) and weights summing to `drop_shrink²`.
 #[derive(Debug, Clone)]
 pub struct KernelTable {
     /// Sub-drop centre offsets from the pixel centre, in source pixels, one `(dx, dy)` per micro-drop (256
@@ -607,22 +571,16 @@ pub struct KernelTable {
     pub weights: Vec<f64>,
 }
 
-/// Builds the 256-entry micro-drop table for `circle`/`gaussian` (ruling
-/// R-M3-3); `None` for `square`, which uses [`clip_area`] directly and has
-/// no table. The drop (side `drop_shrink`) is subdivided into a
-/// `KERNEL_GRID_SIZE × KERNEL_GRID_SIZE` grid of sub-drops of side
-/// `drop_shrink / 16`; each carries the kernel's weight at its own centre
-/// (circle: 1 inside radius `drop_shrink / 2`, 0 outside; gaussian:
-/// `exp(−r² / (2σ²))`, `σ = (drop_shrink / 2) / sqrt(−2·ln(KERNEL_EPSILON))`),
-/// then every weight is rescaled so the 256 of them sum to `drop_shrink²`
-/// **in SOURCE-pixel units** — the drop's own area before any mapping.
-/// [`clip_area`] measures the mapped drop in OUTPUT-pixel units instead,
-/// i.e. `s²` times as much (ruling R-M3-2) — the two are not directly
-/// comparable, and the stage driver's `I`/`W` accumulator (`I += a·w·N`,
-/// `W += a·w`, final value `I / W`) cancels any constant factor common to
-/// every deposit, so this difference costs nothing in practice. It is
-/// flagged here so a later reader does not "fix" a perceived mismatch by
-/// inserting a stray `s²` into this function.
+/// Builds the 256-entry micro-drop table for `circle`/`gaussian`; `None` for `square`, which uses [`clip_area`]
+/// directly and has no table. The drop (side `drop_shrink`) is subdivided into a `KERNEL_GRID_SIZE ×
+/// KERNEL_GRID_SIZE` grid of sub-drops of side `drop_shrink / 16`; each carries the kernel's weight at its own centre
+/// (circle: 1 inside radius `drop_shrink / 2`, 0 outside; gaussian: `exp(−r² / (2σ²))`, `σ = (drop_shrink / 2) /
+/// sqrt(−2·ln(KERNEL_EPSILON))`), then every weight is rescaled so the 256 of them sum to `drop_shrink²` **in
+/// SOURCE-pixel units** — the drop's own area before any mapping. [`clip_area`] measures the mapped drop in
+/// OUTPUT-pixel units instead, i.e. `s²` times as much — the two are not directly comparable, and the stage driver's
+/// `I`/`W` accumulator (`I += a·w·N`, `W += a·w`, final value `I / W`) cancels any constant factor common to every
+/// deposit, so this difference costs nothing in practice. It is flagged here so a later reader does not "fix" a
+/// perceived mismatch by inserting a stray `s²` into this function.
 pub fn kernel_table(kernel: DrizzleKernel, drop_shrink: f64) -> Option<KernelTable> {
     if kernel == DrizzleKernel::Square {
         return None;
@@ -665,12 +623,9 @@ pub fn kernel_table(kernel: DrizzleKernel, drop_shrink: f64) -> Option<KernelTab
     Some(KernelTable { offsets, weights })
 }
 
-/// Which output plane mosaic pixel `(x, y)` carries (M4d Task 1, ruling
-/// R-M4d-2, math §6.4): `0 = R`, `1 = G`, `2 = B`. The pattern names the
-/// 2x2 tile in FILE row order — the same convention
-/// [`crate::integration::cfa::cfa_channel_at`] reads and the debayer
-/// itself assumes — and every supported pattern is 2x2, so the cell index
-/// is `(y mod 2) * 2 + (x mod 2)`.
+/// Which output plane mosaic pixel `(x, y)` carries: `0 = R`, `1 = G`, `2 = B`. The pattern names the 2x2 tile in
+/// FILE row order — the same convention [`crate::integration::cfa::cfa_channel_at`] reads and the debayer itself
+/// assumes — and every supported pattern is 2x2, so the cell index is `(y mod 2) * 2 + (x mod 2)`.
 ///
 /// The mosaic's own phase (`XBAYROFF`/`YBAYROFF`) is NOT folded in here:
 /// the caller passes the phase-corrected pattern the debayer would get

@@ -1,9 +1,7 @@
-//! The common-aperture photometry of the LN scale's second estimator (spec
-//! 2026-10-04 §4.1, L-13): a whole-pixel circle of radius `a·F` at each
-//! frame's own fitted centroid, `F` the larger of the two frames' median
-//! fitted FWHMs, and a local sky from the `[6F, 8F]` annulus median. A pair
-//! is valid when its circle is entirely present on both frames, at least
-//! half of each annulus is present, and both fluxes are positive.
+//! The common-aperture photometry of the LN scale's second estimator (L-13): a whole-pixel circle of radius `a·F` at
+//! each frame's own fitted centroid, `F` the larger of the two frames' median fitted FWHMs, and a local sky from the
+//! `[6F, 8F]` annulus median. A pair is valid when its circle is entirely present on both frames, at least half of
+//! each annulus is present, and both fluxes are positive.
 
 use crate::integration::stats::median_in_place;
 use crate::stacking::integrate::LnAperture;
@@ -54,9 +52,15 @@ impl FiniteMask {
         Self::from_fn(width, height, |_| true)
     }
 
-    /// Bit `k` (row-major) set where `f(k)`. Shared with the selection's
-    /// reference-frames saturation mask (L-23), the same one-bit storage.
-    pub(crate) fn from_fn(width: usize, height: usize, f: impl Fn(usize) -> bool) -> FiniteMask {
+    /// The mask as one flag per pixel (`true` = data), row-major, the form a measurement takes; `None` when every pixel
+    /// is data.
+    pub fn as_bools(&self) -> Option<Vec<bool>> {
+        let bits: Vec<bool> = (0..self.width * self.height).map(|k| (self.bits[k / 64] >> (k % 64)) & 1 == 1).collect();
+        bits.contains(&false).then_some(bits)
+    }
+
+    /// Bit `k` (row-major) set where `f(k)`.
+    fn from_fn(width: usize, height: usize, f: impl Fn(usize) -> bool) -> FiniteMask {
         let n = width * height;
         let mut bits = vec![0u64; n.div_ceil(64)];
         for k in 0..n {
@@ -100,10 +104,9 @@ pub struct ApertureSide<'a> {
     pub present: &'a FiniteMask,
 }
 
-/// `Σ_circle − N·sky` (spec §4.1), `None` when invalid: a circle pixel
-/// absent or outside the plane, fewer than half of the annulus pixels
-/// present, or a flux ≤ 0. Pixels whose centre lies within `radius` count
-/// whole; the annulus is `sky_inner ≤ d ≤ sky_outer`.
+/// `Σ_circle − N·sky`, `None` when invalid: a circle pixel absent or outside the plane, fewer than half of the
+/// annulus pixels present, or a flux ≤ 0. Pixels whose centre lies within `radius` count whole; the annulus is
+/// `sky_inner ≤ d ≤ sky_outer`.
 pub fn circle_flux(
     side: &ApertureSide<'_>,
     cx: f64,
@@ -126,11 +129,9 @@ pub fn circle_flux(
     .map(|(flux, _)| flux)
 }
 
-/// [`circle_flux`] plus the annulus-crowding fraction (spec §10, L-26): the
-/// share of the PRESENT annulus pixels above the annulus median plus
-/// `3 · sigma`. The flux is bit-identical to `circle_flux`'s. The fraction is
-/// `NaN` when `sigma` is not finite or `<= 0` (no noise reading, no
-/// fraction); the caller leaves that side's pair out.
+/// [`circle_flux`] plus the annulus-crowding fraction (L-26): the share of the PRESENT annulus pixels above the
+/// annulus median plus `3 · sigma`. The flux is bit-identical to `circle_flux`'s. The fraction is `NaN` when `sigma`
+/// is not finite or `<= 0` (no noise reading, no fraction); the caller leaves that side's pair out.
 #[allow(clippy::too_many_arguments)]
 pub fn circle_flux_crowding(
     side: &ApertureSide<'_>,

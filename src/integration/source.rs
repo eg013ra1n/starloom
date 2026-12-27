@@ -1,20 +1,17 @@
-//! What the banded engine needs from a set of frames: geometry, per-frame
-//! sample kinds, a byte budget model and "fill this band". `BandSource`
-//! reads files by position; `RegisteredSource` resamples calibrated frames
-//! through their registration transforms on the fly (spec §6.1).
+//! What the banded engine needs from a set of frames: geometry, per-frame sample kinds, a byte budget model and "fill
+//! this band". `BandSource` reads files by position; `RegisteredSource` resamples calibrated frames through their
+//! registration transforms on the fly.
 
 use std::sync::atomic::AtomicBool;
 
-use super::banded::{BandPlanes, BandSource, PlaneKind};
+use super::banded::{BandPlanes, BandSource};
+use astroimage::stored::SampleKind;
 use super::IntegrationError;
 
-/// Receives one band's per-frame rejection bits from `integrate_stack` (spec
-/// §6.2 "per-frame rejection bitmaps"). `bits` is laid out
-/// `[row_in_band][frame][word]` — `rows × n × words_per_row` u64 words, bit
-/// `x % 64` of word `x / 64` set when frame `frame` was PRESENT at
-/// `(x, y0 + row)` and NOT a survivor (algorithm or range rejection; a
-/// missing/non-finite sample is not a rejection). Called from the band
-/// loop's single-threaded tail, once per band, in band order.
+/// Receives one band's per-frame rejection bits from `integrate_stack`. `bits` is laid out
+/// `[row_in_band][frame][word]` — `rows × n × words_per_row` u64 words, bit `x % 64` of word `x / 64` set when frame
+/// `frame` was PRESENT at `(x, y0 + row)` and NOT a survivor (algorithm or range rejection; a missing/non-finite
+/// sample is not a rejection). Called from the band loop's single-threaded tail, once per band, in band order.
 ///
 /// Lives here, next to [`FrameSource`], rather than in `stacking::rej`
 /// (the implementer): `integration/` never depends on `stacking` (gated on
@@ -32,14 +29,11 @@ pub trait RejectionBitSink: Sync {
     fn record_band(&self, y0: usize, rows: usize, bits: &[u64]) -> Result<(), IntegrationError>;
 }
 
-/// Forced rejections the band loop applies BEFORE any per-pixel rejection
-/// algorithm runs (M4c Task 3, spec §6.2's large-scale paragraph, ruling
-/// R-M4c-4): a set bit means "this frame's sample at this pixel is not a
-/// survivor, whatever the algorithm would have decided". One instance is
-/// bound to ONE plane by its own producer — exactly like
-/// [`RejectionBitSink`], since `integrate_stack` also consumes one plane at
-/// a time (`StackParams` is a per-plane struct, so neither trait carries a
-/// plane index).
+/// Forced rejections the band loop applies BEFORE any per-pixel rejection algorithm runs (large-scale rejection): a
+/// set bit means "this frame's sample at this pixel is not a survivor, whatever the algorithm would have decided".
+/// One instance is bound to ONE plane by its own producer — exactly like [`RejectionBitSink`], since
+/// `integrate_stack` also consumes one plane at a time (`StackParams` is a per-plane struct, so neither trait carries
+/// a plane index).
 ///
 /// [`Self::forced_row`], not a bare per-pixel accessor, is what the band
 /// loop calls: the loop visits `pixels × frames` samples, so a `&dyn` call
@@ -81,8 +75,8 @@ pub trait FrameSource: Sync {
     fn height(&self) -> usize;
     /// The number of frames.
     fn frame_count(&self) -> usize;
-    /// How each frame's stored bytes decode, one [`PlaneKind`] per frame.
-    fn plane_kinds(&self) -> Vec<PlaneKind>;
+    /// How each frame's stored bytes decode, one [`SampleKind`] per frame.
+    fn plane_kinds(&self) -> Vec<SampleKind>;
     /// Source bytes one row of every frame costs (drives the band budget).
     fn bytes_per_row(&self) -> usize;
     /// How many rows of every frame fit in `budget_bytes` of memory, at least one.
@@ -116,7 +110,7 @@ impl FrameSource for BandSource {
     fn frame_count(&self) -> usize {
         BandSource::frame_count(self)
     }
-    fn plane_kinds(&self) -> Vec<PlaneKind> {
+    fn plane_kinds(&self) -> Vec<SampleKind> {
         BandSource::plane_kinds(self)
     }
     fn bytes_per_row(&self) -> usize {

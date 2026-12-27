@@ -6,216 +6,171 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::calibration_library::options::CalibratedLightOptions;
-use crate::integration::stats::{RejectionNormalization, ScaleEstimator};
+use crate::calibration_library::LIGHT_CAL_VERSION;
+use crate::integration::stats::RejectionNormalization;
 use crate::resample::Interpolation;
 use crate::stacking::fits_artifact::FITS_ARTIFACT_VERSION;
 use crate::stacking::integrate::{IntegrationConfig, NormalizationConfig, RejectionChoice};
 use crate::stacking::measure::{MeasureOptions, MEASURE_STAGE_VERSION};
-use crate::stacking::prefilter::SeedPrefilter;
-use crate::stacking::psf_signal::PsfModel;
 use crate::stacking::register::align::ALIGN_VERSION;
 use crate::stacking::register::{DistortionChoice, RegistrationConfig};
-use crate::stacking::structure::SeedDetector;
 use crate::stacking::weights::{FormulaWeights, SelectionConfig, WeightMode};
 use crate::star_measure::MEASURE_VERSION;
 
-/// The measurement settings of a stacking run, chosen once per run: how frames are weighted, which star profile is
-/// fitted and how stars are found (spec §9.2 `measurement:`).
+/// The measurement settings of a stacking run, chosen once per run: how frames are weighted, the star limit and the
+/// detection threshold (the `measurement` section). A stored document may still carry the keys that 0.4.0 removed
+/// (`psfModel`, `seedSource`, `seedDetector`, `seedPrefilter`, `fitStars`, and the old peak detector's level
+/// `detectionSigma`): they are read and dropped, so such a config decodes (and hashes) as if they had never been
+/// written. The one old key that still means something is `seedThreshold`, the threshold that really ran: a document
+/// without `detectionThreshold` takes it as its detection threshold ([`MeasurementConfig::detection_threshold`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct MeasurementConfig {
     /// How a frame's measurement becomes its stacking weight.
     pub weight_mode: WeightMode,
-    /// The star profile fitted to each detected star.
-    #[cfg_attr(feature = "ts", ts(as = "crate::stacking::psf_signal::PsfModelTs"))]
-    pub psf_model: PsfModel,
-    /// Detection cap: the most stars kept per frame (spec §9.2 `maxStars`; stars, not pixels).
+    /// The stacking star limit N, counted in voters (`maxStars`, default 9000): the most stars the frame's list
+    /// carries at weight, the rest of the voters standing in by a weighted sample. A value outside
+    /// [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`] is refused when a user gives it ([`check_star_limit`]: `--set`, the
+    /// Settings field); a STORED document's value is clamped into the range with a warning ([`clamp_star_limit`]).
+    /// Register's `maxStars` is a floor too: the brightest stars are measured on until that many pass Register's own
+    /// shape checks, so a frame can carry more measured stars than this limit.
     pub max_stars: usize,
     /// The coefficients of the user formula weight; read only by `WeightMode::Formula`.
     pub formula: FormulaWeights,
     /// FITS keyword `WeightMode::Keyword` reads its value from.
     pub keyword: String,
-    /// Star-detection threshold for the quality measurement, in sigma above
-    /// the local background (spec §9.2). The measurement detector's two
-    /// levels sit at `background + k*noise` and `background + (k/2)*noise`,
-    /// so the seed population follows THIS frame's sky instead of a fixed
-    /// bright-pixel budget (M4a Task 2, ruling R-M4a-1). Peak only: the
-    /// matched filter and the structure map do not read it.
-    pub detection_sigma: f64,
-    /// What the seed detection runs on (math reference §5.1): the plane as
-    /// it is, or its 3×3 median. Everything downstream of detection always
-    /// measures the untouched plane. Read by the peak detector only.
-    pub seed_prefilter: SeedPrefilter,
-    /// Legacy mirror of [`Self::seed_source`] (peak vs structure, R-M4c-11),
-    /// kept so older readers of the stored document still find the field. It
-    /// steers nothing: the measurement stage reads `seed_source` only.
-    /// A stored config written before M4c Task 0 has no such field and
-    /// decodes to the shipped default.
-    pub seed_detector: SeedDetector,
-    /// The seed source (spec §2.2): the star-measurement module's matched filter (default), the peak threshold
-    /// (reads `detectionSigma` and `seedPrefilter`), or the structure map. A document without it is decoded by
-    /// `legacy_seed_source`; one that carries it uses it as is.
-    pub seed_source: SeedSource,
-    /// The matched filter's threshold in units of the filtered plane's noise (ruling R-OSP-2). Clamped to
-    /// `MIN_SEED_THRESHOLD`..=`MAX_SEED_THRESHOLD` by `resolve_config`.
-    pub seed_threshold: f64,
-    /// Fast measurement (FM-2, FM-3): the first K seeds in detection order (filter flux descending) get the PSF
-    /// fits, the rest keep their detection record and are not fitted; `None` = all (the shipped behaviour). No
-    /// imputation: the frame aggregates, `c` and the F-6 medians are over the fitted set. Clamped up to
-    /// `max(MIN_FIT_STARS, registration.maxStars)` and canonicalized to `None` at or above
-    /// `measurement.maxStars` by `resolve_config`. Absent from the document at `None`, so every All-mode hash is
-    /// the one before the field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub fit_stars: Option<u32>,
+    /// The detection threshold of the star measurement: the matched filter's, in σ of the filtered plane's noise
+    /// (`detectionThreshold`, default [`crate::star_measure::DEFAULT_THRESHOLD`] = 6). It is handed to the module's
+    /// detection as is; [`resolve_algorithm`] clamps it to [`MIN_DETECTION_THRESHOLD`]..=[`MAX_DETECTION_THRESHOLD`].
+    /// A document of 0.3.0 has no such key: its `seedThreshold` (the threshold that ran) maps in, and its
+    /// `detectionSigma` (the old peak detector's level, never read by the matched filter) is dropped.
+    pub detection_threshold: f64,
 }
 
-/// Where the Measure stage takes its star seeds from, the starting points the profile fits refine (spec §2.2, ruling
-/// R-OSP-2; R-M4c-11 for the other two).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub enum SeedSource {
-    /// The module's two-pass matched filter ([`crate::star_measure::seeds::detect`]) at `seedThreshold`.
-    #[default]
-    MatchedFilter,
-    /// The peak threshold: `detectionSigma` and `seedPrefilter`.
-    Peak,
-    /// The structure map.
-    Structure,
+/// The smallest star limit a config may carry (10 voters).
+pub const MIN_STAR_LIMIT: usize = 10;
+/// The largest star limit a config may carry (1 000 000 voters).
+pub const MAX_STAR_LIMIT: usize = 1_000_000;
+
+/// A star limit outside [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: the config that carries it is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarLimitError {
+    /// The refused limit.
+    pub value: usize,
+    /// The smallest limit allowed.
+    pub min: usize,
+    /// The largest limit allowed.
+    pub max: usize,
 }
 
-impl SeedSource {
-    /// The serde name, for logs: `"matchedFilter"` / `"peak"` / `"structure"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SeedSource::MatchedFilter => "matchedFilter",
-            SeedSource::Peak => "peak",
-            SeedSource::Structure => "structure",
-        }
+impl std::fmt::Display for StarLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "maxStars {} is outside the star limit's range {} to {} stars",
+            self.value, self.min, self.max
+        )
     }
 }
 
-/// The one decode for every stored document that has no `seedSource` (set, global, user preset — spec §2.2):
-/// Structure → Structure; otherwise `seedPrefilter = median3` or a `detectionSigma` other than the old default
-/// (20) → Peak; otherwise → MatchedFilter. A stored value is never reinterpreted in other units.
-fn legacy_seed_source(
-    detector: Option<SeedDetector>,
-    prefilter: Option<SeedPrefilter>,
-    sigma: Option<f64>,
-) -> SeedSource {
-    if detector == Some(SeedDetector::Structure) {
-        return SeedSource::Structure;
+impl std::error::Error for StarLimitError {}
+
+/// Checks the stacking star limit against [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`]: a value inside is returned, one
+/// outside is logged at `error` and refused with its error (never clamped: a limit nobody asked for would move every
+/// weight of the run).
+pub fn check_star_limit(value: usize) -> Result<usize, StarLimitError> {
+    if (MIN_STAR_LIMIT..=MAX_STAR_LIMIT).contains(&value) {
+        return Ok(value);
     }
-    let old_sigma = crate::stacking::measure::DEFAULT_DETECTION_SIGMA as f64;
-    if prefilter == Some(SeedPrefilter::Median3) || sigma.is_some_and(|s| s != old_sigma) {
-        return SeedSource::Peak;
-    }
-    SeedSource::MatchedFilter
+    let err = StarLimitError { value, min: MIN_STAR_LIMIT, max: MAX_STAR_LIMIT };
+    tracing::error!(
+        max_stars = value,
+        min = MIN_STAR_LIMIT,
+        max = MAX_STAR_LIMIT,
+        "stacking config: star limit out of range; refused"
+    );
+    Err(err)
 }
 
-/// The wire shape of [`MeasurementConfig`]: every field optional so the decode can tell "absent" from "default"
-/// (the legacy decode needs it).
+/// A STORED star limit into [`MIN_STAR_LIMIT`]..=[`MAX_STAR_LIMIT`], warning when it moves. The old stacking field allowed
+/// 1 and up with no maximum, and what it capped was fits, not voters, so a stored config never fails to decode whole for
+/// its limit; a value a user types goes through [`check_star_limit`] and is refused instead.
+pub fn clamp_star_limit(value: u64) -> usize {
+    let clamped = value.clamp(MIN_STAR_LIMIT as u64, MAX_STAR_LIMIT as u64);
+    if clamped != value {
+        warn!(
+            max_stars = value,
+            clamped,
+            min = MIN_STAR_LIMIT,
+            max = MAX_STAR_LIMIT,
+            "stacking config: stored star limit out of range; clamped"
+        );
+    }
+    clamped as usize
+}
+
+/// The wire shape of [`MeasurementConfig`]: every field optional so an absent key reads as the default. A key the struct
+/// does not name (`detectionSigma` and the five others the one yardstick removed) is ignored by serde and so dropped.
+/// `maxStars` and `seedThreshold` are read as bare values: the first is judged in [`Deserialize`] (an integer is clamped,
+/// anything else logged and refused), the second is the old key that maps into `detectionThreshold` when that is absent.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct MeasurementConfigWire {
     weight_mode: Option<WeightMode>,
-    psf_model: Option<PsfModel>,
-    max_stars: Option<usize>,
+    max_stars: Option<serde_json::Value>,
     formula: Option<FormulaWeights>,
     keyword: Option<String>,
-    detection_sigma: Option<f64>,
-    seed_prefilter: Option<SeedPrefilter>,
-    seed_detector: Option<SeedDetector>,
-    seed_source: Option<SeedSource>,
-    seed_threshold: Option<f64>,
-    fit_stars: Option<u32>,
+    detection_threshold: Option<f64>,
+    seed_threshold: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for MeasurementConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let w = MeasurementConfigWire::deserialize(d)?;
         let base = MeasurementConfig::default();
-        let seed_source = w.seed_source.unwrap_or_else(|| {
-            legacy_seed_source(w.seed_detector, w.seed_prefilter, w.detection_sigma)
-        });
+        let max_stars = match w.max_stars {
+            None | Some(serde_json::Value::Null) => base.max_stars,
+            Some(v) => match v.as_u64() {
+                Some(n) => clamp_star_limit(n),
+                None => {
+                    tracing::error!(max_stars = %v, "stacking config: maxStars is not a whole non-negative number; refused");
+                    return Err(serde::de::Error::custom(format!(
+                        "maxStars {v} is not a whole non-negative number of stars"
+                    )));
+                }
+            },
+        };
+        // The key the config reads now; else the threshold that ran before the one yardstick (`seedThreshold`, only a
+        // number); else the default. `detectionSigma` was the old peak detector's level and is never the threshold.
+        let detection_threshold =
+            match (w.detection_threshold, w.seed_threshold.as_ref().and_then(serde_json::Value::as_f64)) {
+                (Some(t), _) | (None, Some(t)) => clamp_detection_threshold(t),
+                (None, None) => base.detection_threshold,
+            };
         Ok(MeasurementConfig {
             weight_mode: w.weight_mode.unwrap_or(base.weight_mode),
-            psf_model: w.psf_model.unwrap_or(base.psf_model),
-            max_stars: w.max_stars.unwrap_or(base.max_stars),
+            max_stars,
             formula: w.formula.unwrap_or(base.formula),
             keyword: w.keyword.unwrap_or(base.keyword),
-            detection_sigma: w.detection_sigma.unwrap_or(base.detection_sigma),
-            seed_prefilter: w.seed_prefilter.unwrap_or(base.seed_prefilter),
-            // Kept on the wire for round-trips; it mirrors the source (Structure <=> Structure, else Peak).
-            seed_detector: if seed_source == SeedSource::Structure {
-                SeedDetector::Structure
-            } else {
-                SeedDetector::Peak
-            },
-            seed_source,
-            seed_threshold: w.seed_threshold.unwrap_or(base.seed_threshold),
-            fit_stars: w.fit_stars,
+            detection_threshold,
         })
     }
-}
-
-/// The calibrated [`MeasurementConfig::detection_sigma`] default (used by
-/// `Default` and by the legacy decode when a stored document has no such
-/// field — not to `0.0`).
-fn default_detection_sigma() -> f64 {
-    crate::stacking::measure::DEFAULT_DETECTION_SIGMA as f64
 }
 
 impl Default for MeasurementConfig {
     fn default() -> Self {
         MeasurementConfig {
             weight_mode: WeightMode::PsfSignalWeight,
-            psf_model: PsfModel::Auto,
             max_stars: 9_000,
             formula: FormulaWeights::default(),
             keyword: "SSWEIGHT".to_string(),
-            detection_sigma: default_detection_sigma(),
-            seed_prefilter: crate::stacking::measure::DEFAULT_SEED_PREFILTER,
-            seed_detector: SeedDetector::Peak,
-            seed_source: SeedSource::MatchedFilter,
-            seed_threshold: crate::star_measure::seeds::DEFAULT_THRESHOLD,
-            fit_stars: None,
+            detection_threshold: crate::stacking::measure::DEFAULT_DETECTION_THRESHOLD,
         }
     }
 }
 
-impl MeasurementConfig {
-    /// [`MeasureOptions`] for Plan 2's `measure_frame`/`measure_plane`,
-    /// built from this config's fields. `scale_estimator` comes from the
-    /// caller (the orchestrator keeps it equal to
-    /// `NormalizationConfig::scale_estimator`, spec §9.2 — the two are
-    /// stored separately because normalization's estimator also drives
-    /// stage 5, which never measures a frame). `min_snr` is not yet a
-    /// `StackingConfig` field, so this takes the detector's own default
-    /// sensitivity (`MeasureOptions::default().min_snr`).
-    pub fn measure_options(&self, scale_estimator: ScaleEstimator) -> MeasureOptions {
-        MeasureOptions {
-            psf_model: self.psf_model,
-            max_stars: self.max_stars,
-            scale_estimator,
-            min_snr: MeasureOptions::default().min_snr,
-            detection_sigma: self.detection_sigma as f32,
-            seed_prefilter: self.seed_prefilter,
-            seed_source: self.seed_source,
-            seed_threshold: self.seed_threshold,
-            // Not a config field: a run picks the detector, not its dials
-            // (M4c Task 0, ruling R-M4c-11).
-            structure: MeasureOptions::default().structure,
-            // The run fits every seed (route A); only the probes opt into the two populations.
-            population: None,
-            fit_stars: self.fit_stars.map(|k| k as usize),
-        }
-    }
-}
-
-/// The drizzle settings of a stacking run (spec §9.2 `drizzle:`): whether it runs, the output scale, the drop size,
+/// The drizzle settings of a stacking run (the `drizzle` section): whether it runs, the output scale, the drop size,
 /// the kernel and which maps feed it. Off by default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -236,15 +191,11 @@ pub struct DrizzleConfig {
     pub use_weights: bool,
     /// Whether the drizzle follows local output normalization (default on).
     ///
-    /// B8 (M3 final fix wave, M5 ruling): the drizzle follows the plain
-    /// master's OUTPUT normalization, so this toggle only has an effect when
-    /// local normalization drives output normalization
-    /// (`normalization.local.enabled == true`). With it off, the drizzle
-    /// falls back to each included frame's own global output-normalization
-    /// pair, exactly as [`super::integrate`]'s own engine does for the plain
-    /// master - including when LN was computed for rejection alone
-    /// (`normalization.rejection == "local"`, the default): those grids never
-    /// drive the drizzle's output (pcores review r1, I1).
+    /// The drizzle follows the plain master's OUTPUT normalization, so this toggle only has an effect when local
+    /// normalization drives output normalization (`normalization.local.enabled == true`). With it off, the drizzle
+    /// falls back to each included frame's own global output-normalization pair, exactly as [`super::integrate`]'s
+    /// own engine does for the plain master - including when LN was computed for rejection alone
+    /// (`normalization.rejection == "local"`, the default): those grids never drive the drizzle's output.
     pub use_local_normalization: bool,
     /// Also keep the drizzle's weight map, the accumulated deposit weight per output pixel divided by its maximum, so
     /// it lies in [0, 1] (default off).
@@ -252,19 +203,14 @@ pub struct DrizzleConfig {
     /// Bayer drizzle: whether each colour is deposited from its own samples of the calibrated mosaic instead of the
     /// debayered planes (default off).
     ///
-    /// M4d Task 1 (ruling R-M4d-2): deposit each colour's OWN samples from
-    /// the calibrated CFA mosaic instead of the debayered planes'
-    /// interpolated ones. Ignored for a mono group (silently — there is no
-    /// mosaic to deposit), and it makes stage 1 keep one extra artifact per
-    /// OSC frame.
+    /// Deposit each colour's OWN samples from the calibrated CFA mosaic instead of the debayered planes' interpolated
+    /// ones. Ignored for a mono group (silently — there is no mosaic to deposit), and it makes stage 1 keep one extra
+    /// artifact per OSC frame.
     ///
-    /// `#[serde(default)]` rides the struct-level `default`, so every stored
-    /// config written before M4d decodes as `false` and no
-    /// `STACKING_CONFIG_VERSION` bump is needed. It deliberately does NOT
-    /// enter `calibration_subtree`: the debayered artifact is
-    /// byte-identical either way, so flipping this must not invalidate a
-    /// set's whole calibrated cache — the missing `calibrated_mosaic`
-    /// artifact is what makes the run regenerate the pair (`stacking::run`).
+    /// A stored config without the field decodes as `false`. It deliberately does NOT enter `calibration_subtree`:
+    /// the debayered artifact is byte-identical either way, so flipping this must not invalidate a set's whole
+    /// calibrated cache — the missing `calibrated_mosaic` artifact is what makes the run regenerate the pair
+    /// (`stacking::run`).
     pub bayer: bool,
 }
 
@@ -298,10 +244,8 @@ pub enum DrizzleKernel {
     Gaussian,
 }
 
-/// [`crate::stacking::integrate::LargeScaleRejection::protected_layers`]
-/// bounds (M4c Task 3): 1 (the cascade's first median, window 3) to 6
-/// (window 65, effective support ≈ 127 px) — the range the Integrate
-/// panel's field offers.
+/// [`crate::stacking::integrate::LargeScaleRejection::protected_layers`] bounds: 1 (the cascade's first median,
+/// window 3) to 6 (window 65, effective support ≈ 127 px) — the range the Integrate panel's field offers.
 pub const MIN_PROTECTED_LAYERS: u8 = 1;
 /// The largest `protected_layers` the Integrate panel offers (window 65 pixels, support about 127 pixels).
 pub const MAX_PROTECTED_LAYERS: u8 = 6;
@@ -309,21 +253,14 @@ pub const MAX_PROTECTED_LAYERS: u8 = 6;
 /// (0 — no dilation — is legitimate).
 pub const MAX_GROWTH: u8 = 4;
 
-/// The drizzle deposit kernel's own generation (Tier C item C2, spec
-/// `2026-09-20-stacking-compute-tierC-design.md` §3, ruling C-3).
+/// The drizzle deposit kernel's own generation.
 ///
-/// * `1` — M3..M4d: the exact Sutherland-Hodgman clip of every source
-///   pixel's mapped drop against every output pixel it touches.
-/// * `2` — Tier C: the same clip, tabulated over a `PHASES x PHASES` grid
-///   of sub-pixel phases (per frame for a linear map, per 256-px source
-///   tile under distortion). Level-preserving by construction; the drop's
-///   mass is split among its neighbours as if the drop sat up to
-///   `1 / (2 · PHASES)` = 1/128 of an output pixel from where it really
-///   is. `2` names the phase table AS SHIPPED, i.e. at
-///   `drizzle::phase_table::PHASES = 64` (ruling C-21). The 32-phase
-///   variant of the same kernel never left this branch, so it gets no
-///   generation of its own — a generation marks a change in what a
-///   RELEASED run produces.
+/// * `1`: the exact Sutherland-Hodgman clip of every source pixel's mapped drop against every output pixel it
+///   touches.
+/// * `2`: the same clip, tabulated over a `PHASES x PHASES` grid of sub-pixel phases (per frame for a linear map, per
+///   256-px source tile under distortion). Level-preserving by construction; the drop's mass is split among its
+///   neighbours as if the drop sat up to `1 / (2 · PHASES)` = 1/128 of an output pixel from where it really is. `2`
+///   names the phase table AS SHIPPED, i.e. at `drizzle::phase_table::PHASES = 64`.
 ///
 /// **Why it rides `config_hash` and no `stage_hash`.** The drizzle
 /// stage has no cache: it re-runs from the calibrated frames on every run,
@@ -347,9 +284,8 @@ pub const MAX_GROWTH: u8 = 4;
 /// every stored `stacking_artifacts` row is untouched.
 pub const DRIZZLE_KERNEL_VERSION: u32 = 2;
 
-/// spec §9.2: built-in config transforms. Editing any field afterward makes
-/// the effective config "Custom" — that bookkeeping belongs to the caller
-/// (the Stacking tab / run orchestration), not here.
+/// Built-in config transforms. Editing any field afterward makes the effective config "Custom" — that bookkeeping
+/// belongs to the caller (the Stacking tab / run orchestration), not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -399,15 +335,42 @@ impl Default for AlgorithmConfig {
     }
 }
 
+impl AlgorithmConfig {
+    /// The star limit's block floor: what registration keeps, its budget `registration.maxStars` and its cut
+    /// `registration.detection.minSnr` (the `1 / residual` of a fit). Registration reads the block of a list the
+    /// limit cut, and a limit under twice its budget would starve it (production's `resolve_fit_stars` clamped the
+    /// fit count up to the same budget, FM-3); `register::detect::passes_register_cuts` asks the same predicate
+    /// (`BlockFloor::keeps`), so the floor counts what registration keeps.
+    pub fn block_floor(&self) -> crate::star_measure::BlockFloor {
+        crate::star_measure::BlockFloor {
+            stars: self.registration.max_stars,
+            min_fit_snr: f64::from(self.registration.detection.min_snr),
+        }
+    }
+
+    /// [`MeasureOptions`] for `measure_frame`/`measure_plane`, the one constructor from a config: the star limit and the
+    /// detection threshold reach the measurement as they are, the scale estimator is `normalization.scaleEstimator` (the
+    /// two are stored separately because normalization's estimator also drives stage 5, which never measures a frame),
+    /// and the star limit's block floor is [`Self::block_floor`]. Every measurement of a stacking run takes these
+    /// options: the frames, the masters, the SNR gain's crops and LN's integrated reference plane.
+    pub fn measure_options(&self) -> MeasureOptions {
+        MeasureOptions {
+            max_stars: self.measurement.max_stars,
+            block_floor: self.block_floor(),
+            scale_estimator: self.normalization.scale_estimator,
+            detection_threshold: self.measurement.detection_threshold,
+        }
+    }
+}
+
 /// Resolves a [`StackingPreset`] to its algorithm sections.
 ///
-/// `MaximumQuality` (M3 Task 5, spec §9.2): turns on everything the spec text always described: `distortion`,
-/// `writeRejectionMaps`, LOCAL NORMALIZATION and 2x DRIZZLE.
+/// `MaximumQuality`: turns on `distortion`, `writeRejectionMaps`, LOCAL NORMALIZATION and 2x DRIZZLE.
 ///
-/// `FastPreview` (M4a Task 4, ruling R-M4a-18) pins the rejection normalization to `ScaleZeroOffset` (owner ruling
-/// 2026-11-01, OD-3): the shipped default is `Local`, whose Normalize stage costs about as much as the integration
-/// itself, and a preview has no use for it. `Default` and `MaximumQuality` inherit `Local`. A caller's own sections
-/// (Athenaeum's `FastPreview` also turns off the two-pass reference pick and deletes intermediates) are the caller's.
+/// `FastPreview` pins the rejection normalization to `ScaleZeroOffset`: the shipped default is `Local`, whose
+/// Normalize stage costs about as much as the integration itself, and a preview has no use for it. `Default` and
+/// `MaximumQuality` inherit `Local`. A caller's own sections (Athenaeum's `FastPreview` also turns off the two-pass
+/// reference pick and deletes intermediates) are the caller's.
 pub fn algorithm_preset(p: StackingPreset) -> AlgorithmConfig {
     match p {
         StackingPreset::Default => AlgorithmConfig::default(),
@@ -434,16 +397,13 @@ pub fn algorithm_preset(p: StackingPreset) -> AlgorithmConfig {
     }
 }
 
-/// The `grouping.exposureToleranceSec` value [`calibration_subtree`] writes, whatever the config says (spec
-/// 2026-11-08 §5.2). It holds the hash shape — a set at the shipped default tolerance keeps a byte-identical hash —
-/// and says nothing about the run: the tolerance decides which frames share a group, never what a calibrated frame
-/// contains.
+/// The `grouping.exposureToleranceSec` value [`calibration_subtree`] writes, whatever the config says. It holds the
+/// hash shape — a set at the shipped default tolerance keeps a byte-identical hash — and says nothing about the run:
+/// the tolerance decides which frames share a group, never what a calibrated frame contains.
 pub const CALIBRATION_HASH_GROUPING_TOLERANCE_SEC: f64 = 2.0;
 
-/// Stage 1 (calibration) config subtree (spec §9.3): the frame's
-/// calibration options plus the grouping key's shape, written as the
-/// constant [`CALIBRATION_HASH_GROUPING_TOLERANCE_SEC`] (not the config's
-/// tolerance).
+/// Stage 1 (calibration) config subtree: the frame's calibration options plus the grouping key's shape, written as
+/// the constant [`CALIBRATION_HASH_GROUPING_TOLERANCE_SEC`] (not the config's tolerance).
 pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     // `calibration.format` (the XISF plan, 2026-09-18, ruling R6) is the
     // container an EXPORT or a SEND writes; the run forces FITS for its own
@@ -462,18 +422,21 @@ pub fn calibration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     // recomputed under the new keys) but must never move this hash, which
     // would make every frame set recompute once. Pinned by
     // `stage_hashes_are_pinned_to_golden_literals`.
-    serde_json::json!({
+    let mut subtree = serde_json::json!({
         "calibration": calibration,
         "grouping": { "exposureToleranceSec": CALIBRATION_HASH_GROUPING_TOLERANCE_SEC },
-    })
+    });
+    // The math and the cards of a calibrated light (the light-cal version) enter only past 1, as the measure stage
+    // version does: a calibrated file made before them is made again.
+    if LIGHT_CAL_VERSION != 1 {
+        subtree["lightCalVersion"] = LIGHT_CAL_VERSION.into();
+    }
+    subtree
 }
 
-/// Stage 3 (measurement) config subtree: the measurement settings, the
-/// scale estimator normalization keeps in lockstep with it (see
-/// [`MeasurementConfig::measure_options`]), and
-/// [`crate::star_measure::MEASURE_VERSION`] — the config alone
-/// cannot express "the fitter itself now accepts different stars", which is
-/// what M4a Task 2 did to every stored measurement (ruling R-M4a-15).
+/// Stage 3 (measurement) config subtree: the measurement settings, the scale estimator normalization keeps in
+/// lockstep with it (see [`AlgorithmConfig::measure_options`]), and [`crate::star_measure::MEASURE_VERSION`] — the
+/// config alone cannot express "the fitter itself now accepts different stars", so the version says it.
 pub fn measurement_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     measurement_subtree_with_fits_artifact_version(cfg, FITS_ARTIFACT_VERSION)
 }
@@ -500,7 +463,7 @@ pub fn measurement_subtree_with_fits_artifact_version(
 /// Folds starloom's [`MEASURE_STAGE_VERSION`] into a subtree that reads the measure stage's numbers, as
 /// `measureStageVersion`, only when it is not 1: at 1 the key is absent, so every hash keeps the bytes it had before
 /// the version existed (starloom phase 1, P1-R1). A bump recomputes the measurement, registration and normalization
-/// artifacts, and is raised together with `PASS1_ARTIFACT_VERSION`.
+/// artifacts.
 // doc(hidden): public only for Athenaeum core's pinned hash tests; a stage hash built at another version
 // is not API, so the CLI never calls it.
 #[doc(hidden)]
@@ -529,31 +492,45 @@ pub fn measurement_subtree_with_measure_version(
     measurement.weight_mode = defaults.weight_mode;
     measurement.formula = defaults.formula;
     measurement.keyword = defaults.keyword;
-    serde_json::json!({
+    let mut subtree = serde_json::json!({
         "measurement": measurement,
         "normalization": { "scaleEstimator": cfg.normalization.scale_estimator },
         "measureVersion": measure_version,
-    })
+    });
+    fold_registration_block(&mut subtree, cfg);
+    subtree
 }
 
-/// Stage 5 (registration) config subtree, plus
-/// [`crate::star_measure::MEASURE_VERSION`] (Tier C Task 3, ruling
-/// C-6): a mono frame's registration star list can now come straight from
-/// Measure's own accepted PSF fits (`stacking::register::detect::
-/// stars_from_fits`) instead of a fresh detection, so a fitter change —
-/// which changes what those fits SAY — has to re-register every mono set
-/// exactly the way it already re-measures and re-normalizes them (the same
-/// reasoning [`measurement_subtree`]/[`normalization_subtree`] already
-/// follow). The first run after this fold-in re-registers every set once
-/// on purpose, rewriting every `registered` artifact
-/// (perf tier A Task 6a) and re-running every downstream stage that reads
-/// it (Normalize, Integrate).
+/// Folds the block's floor into a subtree that reads a list the star limit cut: `registrationBlock` is
+/// `{stars, minFitSnr}` ([`AlgorithmConfig::block_floor`]: registration's budget B and its cut),
+/// whenever B is above 0, at every limit N (`measurement.maxStars`): the floor makes rule D's block run on until it holds
+/// B fits registration keeps as well as ⌈N / 2⌉ voters (Athenaeum #37), and a voter need not pass registration's cut, so
+/// it can bind whatever B is against ⌈N / 2⌉ (on a frame whose first ⌈N / 2⌉ voters already hold B kept fits the list is
+/// the limit alone's, but the hash cannot know that). The key is absent only at B 0, which asks nothing. A config the
+/// floor changes is keyed on another hash, so a measurement made without the floor is never read as one made with it,
+/// and the cut is in the key because it decides which fits count.
+// doc(hidden): public only for Athenaeum core's pinned hash tests; it is not API.
+#[doc(hidden)]
+pub fn fold_registration_block(subtree: &mut serde_json::Value, cfg: &AlgorithmConfig) {
+    let floor = cfg.block_floor();
+    if floor.stars > 0 {
+        subtree["registrationBlock"] = serde_json::json!({
+            "stars": floor.stars,
+            "minFitSnr": floor.min_fit_snr,
+        });
+    }
+}
+
+/// Stage 5 (registration) config subtree, plus [`crate::star_measure::MEASURE_VERSION`]: every frame's registration
+/// star list, mono or OSC, is Measure's own accepted PSF fits (`stacking::register::detect::stars_from_fits`; nothing
+/// else detects stars), so a fitter change — which changes what those fits SAY — has to re-register every set exactly
+/// the way it already re-measures and re-normalizes them (the same reasoning
+/// [`measurement_subtree`]/[`normalization_subtree`] already follow), rewriting every `registered` artifact and
+/// re-running every downstream stage that reads it (Normalize, Integrate).
 ///
-/// It also carries [`crate::stacking::register::align::ALIGN_VERSION`]
-/// (`alignVersion`, robust quad seed RQ-5): what `align` returns for an
-/// unchanged star list (the seed, the coverage gate) is no config field
-/// either, so a change in it moves this hash the way a fitter change does —
-/// every set re-registers once, and Calibrate and Measure stay cached.
+/// It also carries [`crate::stacking::register::align::ALIGN_VERSION`] (`alignVersion`): what `align` returns for an
+/// unchanged star list (the seed, the coverage gate) is no config field either, so a change in it moves this hash the
+/// way a fitter change does — every set re-registers once, and Calibrate and Measure stay cached.
 pub fn registration_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     let mut subtree = registration_subtree_with_versions(cfg, MEASURE_VERSION, ALIGN_VERSION);
     fold_measure_stage_version(&mut subtree, MEASURE_STAGE_VERSION);
@@ -593,25 +570,14 @@ pub fn registration_subtree_with_measure_version(
     })
 }
 
-/// Stage 6 (local normalization, M2) config subtree: the whole
-/// `normalization` block (global output/rejection choice AND the `local`
-/// block — a change to either invalidates a stored `.athln`/reference; this
-/// already covers the PSF model [`crate::stacking::ln::normalize_frame`]
-/// actually hands [`crate::stacking::ln::scale::relative_scale`], which is
-/// `normalization.local.psfModel`, never `measurement.psfModel`) plus
-/// `measurement.maxStars` — the ONE genuinely extra fold-in, since it is the
-/// detection/PSF-fit budget `relative_scale` uses for both planes but lives
-/// under `measurement`, not `normalization`. `measurement.psfModel` rides
-/// along too (harmless — it just widens what invalidates a sidecar — but
-/// plays no role in `relative_scale`'s own model choice; fix round 1, item
-/// 11: an earlier version of this comment claimed otherwise), plus
-/// [`crate::star_measure::MEASURE_VERSION`]: `relative_scale` fits
-/// its matched stars through the same `fit_stars` /
-/// `FitParams::default()` the measurement uses, so a change to what the
-/// fitter accepts silently changes every `.athln` — and no config field
-/// moves when it does (ruling R-M4a-15). It also carries
-/// [`crate::stacking::ln::LN_MODEL_VERSION`] (`lnModelVersion`): a change in
-/// what an existing config's LN model produces moves the hashes the same way.
+/// Stage 6 (local normalization) config subtree: the whole `normalization` block (global output/rejection choice AND
+/// the `local` block — a change to either invalidates a stored `.athln`/reference) plus `measurement.maxStars` — the
+/// star limit LN uses for both planes, which lives under `measurement`, not `normalization`. Also
+/// [`crate::star_measure::MEASURE_VERSION`]: a change to what the star fit accepts silently changes every `.athln`,
+/// and no config field moves when it does. It also carries [`crate::stacking::ln::LN_MODEL_VERSION`]
+/// (`lnModelVersion`): a change in what an existing config's LN model produces moves the hashes the same way.
+/// `integration.rangeLow` / `rangeHigh` are in it when set: the LN reference is integrated within them
+/// ([`crate::stacking::ln::reference::build_reference`]).
 pub fn normalization_subtree(cfg: &AlgorithmConfig) -> serde_json::Value {
     let mut subtree = normalization_subtree_with_measure_version(cfg, MEASURE_VERSION);
     fold_measure_stage_version(&mut subtree, MEASURE_STAGE_VERSION);
@@ -627,15 +593,23 @@ pub fn normalization_subtree_with_measure_version(
     cfg: &AlgorithmConfig,
     measure_version: u32,
 ) -> serde_json::Value {
-    serde_json::json!({
+    // LN measures its integrated reference plane with the stack's options, the block's floor among them
+    let mut subtree = serde_json::json!({
         "normalization": canonical_normalization(cfg),
         "measurement": {
-            "psfModel": cfg.measurement.psf_model,
             "maxStars": cfg.measurement.max_stars,
         },
         "measureVersion": measure_version,
         "lnModelVersion": crate::stacking::ln::LN_MODEL_VERSION,
-    })
+    });
+    fold_registration_block(&mut subtree, cfg);
+    // the reference is integrated within the group's own range; a bound that is off adds nothing
+    for (key, bound) in [("rangeLow", cfg.integration.range_low), ("rangeHigh", cfg.integration.range_high)] {
+        if let Some(bound) = bound {
+            subtree[key] = serde_json::json!(bound);
+        }
+    }
+    subtree
 }
 
 /// The normalization block as the LN hashes see it (L-19): `scale`,
@@ -658,39 +632,25 @@ fn canonical_normalization(cfg: &AlgorithmConfig) -> serde_json::Value {
     v
 }
 
-/// The range [`resolve_algorithm`] clamps [`MeasurementConfig::detection_sigma`]
-/// to — the same numbers Athenaeum's Measure panel field offers, enforced on the
-/// backend too because a stored or hand-edited document never went through
-/// that field (M4a Task 2 fix round 3).
-pub const MIN_DETECTION_SIGMA: f64 = 1.0;
-/// The largest [`MeasurementConfig::detection_sigma`] [`resolve_algorithm`] keeps.
-pub const MAX_DETECTION_SIGMA: f64 = 100.0;
+/// The range [`resolve_algorithm`] clamps [`MeasurementConfig::detection_threshold`]
+/// to: the matched filter's own (`seeds::MIN_THRESHOLD`..=`MAX_THRESHOLD`, 2 to 20 σ; Analysis offers the same),
+/// enforced on the backend too because a stored or hand-edited document never went through the field that offers it.
+pub const MIN_DETECTION_THRESHOLD: f64 = crate::star_measure::seeds::MIN_THRESHOLD;
+/// The largest [`MeasurementConfig::detection_threshold`] [`resolve_algorithm`] keeps.
+pub const MAX_DETECTION_THRESHOLD: f64 = crate::star_measure::seeds::MAX_THRESHOLD;
 
-/// The range [`resolve_algorithm`] clamps
-/// [`crate::stacking::register::RegistrationConfig::tps_smoothing`] to —
-/// the same 0–10 Athenaeum's Register panel field offers (M4c Task 4 fix round 1,
-/// minor 5). Enforced on the backend for the same reason as
-/// `detectionSigma`: a stored or hand-edited document never went through
-/// that field, and a negative or non-finite λ would otherwise make
-/// `ThinPlateSpline::fit` refuse EVERY frame's spline one at a time, with
-/// a per-frame note instead of one honest warning about the config.
+/// The range [`resolve_algorithm`] clamps [`crate::stacking::register::RegistrationConfig::tps_smoothing`] to — the
+/// same 0–10 Athenaeum's Register panel field offers. Enforced on the backend for the same reason as
+/// `detectionThreshold`: a stored or hand-edited document never went through that field, and a negative or non-finite
+/// λ would otherwise make `ThinPlateSpline::fit` refuse EVERY frame's spline one at a time, with a per-frame note
+/// instead of one honest warning about the config.
 pub const MIN_TPS_SMOOTHING: f64 = 0.0;
 /// The largest `tps_smoothing` [`resolve_algorithm`] keeps.
 pub const MAX_TPS_SMOOTHING: f64 = 10.0;
 
-/// The smallest `measurement.fitStars` ([`resolve_algorithm`] clamps up to `max(MIN_FIT_STARS, registration.maxStars)`):
-/// mono Register takes Measure's fits whenever they exist and never falls back to detection, so a K under its
-/// budget would starve it (FM-3).
-pub const MIN_FIT_STARS: u32 = 1_000;
-
-/// [`MeasurementConfig::seed_threshold`]'s range (ruling R-OSP-2): the smallest value [`resolve_algorithm`] keeps.
-pub const MIN_SEED_THRESHOLD: f64 = crate::star_measure::seeds::MIN_THRESHOLD;
-/// The largest [`MeasurementConfig::seed_threshold`] [`resolve_algorithm`] keeps.
-pub const MAX_SEED_THRESHOLD: f64 = crate::star_measure::seeds::MAX_THRESHOLD;
-
 /// The algorithm half of Athenaeum's config resolution (its `resolve_config` runs the app half, the grouping clamps
 /// and the version, then this): the `tpsSmoothing` clamp, the large-scale filter's two integer clamps, then
-/// [`resolve_ln_fields`] (the LN fields, the two seed clamps and `fitStars`). A value out of range is clamped with one
+/// [`resolve_ln_fields`] (the selection's ranges, the LN fields and the detection-threshold clamp). A value out of range is clamped with one
 /// `warn!` each. Idempotent. A config resolved here runs and hashes as Athenaeum would run and hash it.
 pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
     config.registration.tps_smoothing = clamp_tps_smoothing(config.registration.tps_smoothing);
@@ -726,16 +686,54 @@ pub fn resolve_algorithm(config: &mut AlgorithmConfig) {
     resolve_ln_fields(config);
 }
 
-/// L-9 and the spec §6 clamps for the LN fields (and the two seed clamps
-/// `detectionSigma` / `seedThreshold`), on any config that came from
-/// storage or from a caller (a stored config, a plan override, a decoded user
-/// preset), and the `measurement.fitStars` clamp (`resolve_fit_stars`). Idempotent.
+/// The smallest and largest [`SelectionConfig::max_streak_share`] [`resolve_algorithm`] keeps.
+pub const STREAK_SHARE_RANGE: (f64, f64) = (0.25, 0.75);
+/// The smallest and largest [`SelectionConfig::streak_cover`] [`resolve_algorithm`] keeps.
+pub const STREAK_COVER_RANGE: (f64, f64) = (0.25, 0.8);
+/// The smallest and largest [`SelectionConfig::max_ring_share`] [`resolve_algorithm`] keeps.
+pub const RING_SHARE_RANGE: (f64, f64) = (0.3, 0.9);
+/// The smallest and largest [`SelectionConfig::max_elongation_px`], in pixels, [`resolve_algorithm`] keeps.
+pub const ELONGATION_PX_RANGE: (f64, f64) = (0.1, 20.0);
+
+/// `value` into `range`, a NaN to its minimum (`!(x >= MIN)`, as the other clamps), with one `warn!` when it moves.
+fn clamp_bar(name: &'static str, value: f64, range: (f64, f64)) -> f64 {
+    let clamped = if !(value >= range.0) {
+        range.0
+    } else if value > range.1 {
+        range.1
+    } else {
+        value
+    };
+    if clamped.to_bits() != value.to_bits() {
+        warn!(value, clamped, "stacking config: {name} out of range; clamped");
+    }
+    clamped
+}
+
+/// The documented ranges of the selection's gross bars and its elongation cap (Athenaeum #29): the user's strictness is
+/// bounded, a hand-edited or stored value outside it is clamped. A bar that is off (`None`) stays off. Idempotent.
+fn resolve_selection_bars(sel: &mut SelectionConfig) {
+    if let Some(v) = sel.max_streak_share {
+        sel.max_streak_share = Some(clamp_bar("selection.maxStreakShare", v, STREAK_SHARE_RANGE));
+    }
+    sel.streak_cover = clamp_bar("selection.streakCover", sel.streak_cover, STREAK_COVER_RANGE);
+    if let Some(v) = sel.max_ring_share {
+        sel.max_ring_share = Some(clamp_bar("selection.maxRingShare", v, RING_SHARE_RANGE));
+    }
+    if let Some(v) = sel.max_elongation_px {
+        sel.max_elongation_px = Some(clamp_bar("selection.maxElongationPx", v, ELONGATION_PX_RANGE));
+    }
+}
+
+/// The LN scale-mode rule and the clamps for the LN fields (and the `detectionThreshold` clamp), and the selection's
+/// ranges (the gross bars and the elongation cap), on any config that came from storage or from a caller (a stored
+/// config, a plan override, a decoded user preset, the CLI's `--set`): every entry point resolves the selection
+/// alike. Idempotent.
 pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
-    // The two seed clamps ride the same shared resolver, so a plan override or
+    resolve_selection_bars(&mut config.selection);
+    // The threshold clamp rides the same shared resolver, so a plan override or
     // a decoded preset cannot carry an out-of-range value past resolve_config.
-    config.measurement.detection_sigma = clamp_detection_sigma(config.measurement.detection_sigma);
-    config.measurement.seed_threshold = clamp_seed_threshold(config.measurement.seed_threshold);
-    resolve_fit_stars(config);
+    config.measurement.detection_threshold = clamp_detection_threshold(config.measurement.detection_threshold);
     use crate::stacking::integrate::LnScaleMode;
     use crate::stacking::ln::{effective_scale_mode, snap_ln_scale, MAX_GRID_SIZE, MIN_GRID_SIZE};
     let local = &mut config.normalization.local;
@@ -785,62 +783,10 @@ pub fn resolve_ln_fields(config: &mut AlgorithmConfig) {
         );
         sel.max_stars = clamped;
     }
-    if !(sel.saturation >= 0.5) || sel.saturation > 1.0 {
-        let clamped = if sel.saturation > 1.0 { 1.0 } else { 0.5 };
-        warn!(
-            value = sel.saturation,
-            clamped, "stacking config: LN starSelection.saturation out of range; clamped"
-        );
-        sel.saturation = clamped;
-    }
 }
 
-/// `measurement.fitStars` (FM-3): a K under the floor `max(`[`MIN_FIT_STARS`]`, registration.maxStars)` is clamped up
-/// to it with a `warn!`; a K at or above `measurement.maxStars` is All and is stored as `None` (equivalent configs
-/// share hashes); a `selection.minStars` above the effective K warns, since selection reads `stars_fitted` and every
-/// frame would be excluded. Idempotent. The probe passes its K straight to the module and never comes through here.
-fn resolve_fit_stars(config: &mut AlgorithmConfig) {
-    let Some(k) = config.measurement.fit_stars else {
-        return;
-    };
-    let floor = MIN_FIT_STARS.max(u32::try_from(config.registration.max_stars).unwrap_or(u32::MAX));
-    let resolves_to_all = |k: u32| k as usize >= config.measurement.max_stars;
-    let k = if k < floor {
-        if resolves_to_all(floor) {
-            warn!(
-                value = k,
-                clamped = floor,
-                "stacking config: fitStars below the floor; resolves to all"
-            );
-        } else {
-            warn!(
-                value = k,
-                clamped = floor,
-                "stacking config: fitStars below the floor; clamped"
-            );
-        }
-        floor
-    } else {
-        k
-    };
-    if resolves_to_all(k) {
-        config.measurement.fit_stars = None;
-        return;
-    }
-    config.measurement.fit_stars = Some(k);
-    if let Some(min) = config.selection.min_stars {
-        if min > k as usize {
-            warn!(
-                value = min,
-                count = k,
-                "stacking config: selection.minStars above fitStars; every frame would be excluded"
-            );
-        }
-    }
-}
-
-/// [`MeasurementConfig::detection_sigma`] into
-/// `[MIN_DETECTION_SIGMA, MAX_DETECTION_SIGMA]`, warning when it moves.
+/// [`MeasurementConfig::detection_threshold`] into
+/// `[MIN_DETECTION_THRESHOLD, MAX_DETECTION_THRESHOLD]`, warning when it moves.
 ///
 /// The UI's own field already offers exactly that range; this is the
 /// backend's guard for a value that never went through it — a stored
@@ -854,44 +800,22 @@ fn resolve_fit_stars(config: &mut AlgorithmConfig) {
 /// both the literals and out-of-range magnitudes such as `1e309`), so that
 /// arm only ever fires for a programmatic caller; it is cheap and it means
 /// the value handed to the detector is finite by construction.
-pub fn clamp_detection_sigma(value: f64) -> f64 {
-    if !(value >= MIN_DETECTION_SIGMA) {
+pub fn clamp_detection_threshold(value: f64) -> f64 {
+    if !(value >= MIN_DETECTION_THRESHOLD) {
         warn!(
-            detection_sigma = value,
-            min = MIN_DETECTION_SIGMA,
-            "stacking config: detectionSigma below the minimum; clamped"
+            detection_threshold = value,
+            min = MIN_DETECTION_THRESHOLD,
+            "stacking config: detectionThreshold below the minimum; clamped"
         );
-        return MIN_DETECTION_SIGMA;
+        return MIN_DETECTION_THRESHOLD;
     }
-    if value > MAX_DETECTION_SIGMA {
+    if value > MAX_DETECTION_THRESHOLD {
         warn!(
-            detection_sigma = value,
-            max = MAX_DETECTION_SIGMA,
-            "stacking config: detectionSigma above the maximum; clamped"
+            detection_threshold = value,
+            max = MAX_DETECTION_THRESHOLD,
+            "stacking config: detectionThreshold above the maximum; clamped"
         );
-        return MAX_DETECTION_SIGMA;
-    }
-    value
-}
-
-/// [`MeasurementConfig::seed_threshold`] into [`MIN_SEED_THRESHOLD`]..=[`MAX_SEED_THRESHOLD`], warning when it
-/// moves. `!(x >= MIN)` so a NaN clamps too.
-fn clamp_seed_threshold(value: f64) -> f64 {
-    if !(value >= MIN_SEED_THRESHOLD) {
-        warn!(
-            seed_threshold = value,
-            min = MIN_SEED_THRESHOLD,
-            "stacking config: seedThreshold below the minimum; clamped"
-        );
-        return MIN_SEED_THRESHOLD;
-    }
-    if value > MAX_SEED_THRESHOLD {
-        warn!(
-            seed_threshold = value,
-            max = MAX_SEED_THRESHOLD,
-            "stacking config: seedThreshold above the maximum; clamped"
-        );
-        return MAX_SEED_THRESHOLD;
+        return MAX_DETECTION_THRESHOLD;
     }
     value
 }
@@ -923,6 +847,72 @@ pub fn clamp_tps_smoothing(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::capture_logs;
+    use crate::integration::stats::ScaleEstimator;
+
+    /// The LN reference is integrated within the group's range, so a bound set after a first run (Range low 0 for
+    /// frames with black borders) must not read the reference made without it.
+    #[test]
+    fn the_range_bounds_are_on_the_normalization_hash_only_when_set() {
+        let off = AlgorithmConfig::default();
+        let (mut low, mut high) = (off.clone(), off.clone());
+        low.integration.range_low = Some(0.0);
+        high.integration.range_high = Some(0.9);
+        let base = normalization_subtree(&off);
+        assert!(base.get("rangeLow").is_none() && base.get("rangeHigh").is_none());
+        assert_eq!(normalization_subtree(&low)["rangeLow"], 0.0);
+        assert_eq!(normalization_subtree(&high)["rangeHigh"], 0.9);
+        assert_eq!(measurement_subtree(&low), measurement_subtree(&off));
+        assert_eq!(registration_subtree(&low), registration_subtree(&off));
+    }
+
+    /// Task 14: `normalization.local.psfModel` (the one fit has no model choice) is accepted on decode and dropped,
+    /// whatever its shape; the config reads as if it had never been there and does not write it back.
+    #[test]
+    fn a_config_with_local_psf_model_decodes() {
+        let with: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "scale": 512, "psfModel": { "moffat4": null } } }
+        }))
+        .expect("a config with a local psfModel decodes");
+        let without: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "scale": 512 } }
+        }))
+        .unwrap();
+        assert_eq!(with, without);
+        let plain: AlgorithmConfig =
+            serde_json::from_value(serde_json::json!({ "normalization": { "local": {} } })).unwrap();
+        assert!(with.normalization.local.enabled);
+        assert_eq!(with.normalization.local.scale, 512);
+        for shape in [serde_json::json!("moffat4"), serde_json::json!(3), serde_json::Value::Null] {
+            let odd: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+                "normalization": { "local": { "psfModel": shape } }
+            }))
+            .expect("a psfModel of any shape decodes");
+            assert_eq!(odd, plain);
+        }
+        let written = serde_json::to_string(&with).unwrap();
+        assert!(!written.contains("psfModel"), "{written}");
+    }
+
+    /// Task 14: the LN hashes fold no β and no PSF model: a config that still carries `psfModel` hashes as one that
+    /// never did, and nothing in the folded subtree names a model or a β.
+    #[test]
+    fn the_ln_hash_folds_no_beta() {
+        let with: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true, "psfModel": { "moffat": 3.0 }, "referenceBeta": 3.0 } }
+        }))
+        .unwrap();
+        let without: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "normalization": { "local": { "enabled": true } }
+        }))
+        .unwrap();
+        let (a, b) = (normalization_subtree(&with), normalization_subtree(&without));
+        assert_eq!(a, b);
+        let text = a.to_string().to_lowercase();
+        for word in ["beta", "psfmodel", "moffat"] {
+            assert!(!text.contains(word), "the subtree names {word}: {text}");
+        }
+    }
 
     /// A whole Athenaeum stacking configuration document parses into the algorithm sections: the other sections
     /// (grouping, reference, output, paths and the version) are ignored, and the seven it reads come out as the defaults.
@@ -971,33 +961,286 @@ mod tests {
         cfg.registration.tps_smoothing = f64::NAN;
         cfg.integration.large_scale.protected_layers = 40;
         cfg.integration.large_scale.growth = 9;
-        cfg.measurement.detection_sigma = 500.0;
-        cfg.measurement.seed_threshold = -1.0;
-        cfg.measurement.fit_stars = Some(5);
+        cfg.measurement.detection_threshold = 500.0;
         cfg.normalization.local.scale_mode = None;
         cfg.normalization.local.scale = 700;
         cfg.normalization.local.grid_size = 0;
-        cfg.normalization.local.star_selection.saturation = 2.0;
+        cfg.normalization.local.star_selection.max_stars = 9000;
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg.registration.tps_smoothing, MIN_TPS_SMOOTHING);
         assert_eq!(cfg.integration.large_scale.protected_layers, MAX_PROTECTED_LAYERS);
         assert_eq!(cfg.integration.large_scale.growth, MAX_GROWTH);
-        assert_eq!(cfg.measurement.detection_sigma, MAX_DETECTION_SIGMA);
-        assert_eq!(cfg.measurement.seed_threshold, MIN_SEED_THRESHOLD);
-        let floor = MIN_FIT_STARS.max(cfg.registration.max_stars as u32);
-        assert_eq!(cfg.measurement.fit_stars, Some(floor));
+        assert_eq!(cfg.measurement.detection_threshold, MAX_DETECTION_THRESHOLD);
         assert_eq!(cfg.normalization.local.scale_mode, Some(crate::stacking::integrate::LnScaleMode::Fixed));
         assert_eq!(cfg.normalization.local.scale, 768, "700 px snaps to the nearest supported size");
         assert_eq!(cfg.normalization.local.grid_size, crate::stacking::ln::MIN_GRID_SIZE);
-        assert_eq!(cfg.normalization.local.star_selection.saturation, 1.0);
+        assert_eq!(cfg.normalization.local.star_selection.max_stars, 5000);
         let once = cfg.clone();
         resolve_algorithm(&mut cfg);
         assert_eq!(cfg, once);
-        // A fitStars at or above measurement.maxStars means all and is stored as None.
-        let mut all = AlgorithmConfig::default();
-        all.measurement.fit_stars = Some(all.measurement.max_stars as u32);
-        resolve_ln_fields(&mut all);
-        assert_eq!(all, AlgorithmConfig::default());
+    }
+
+    /// Athenaeum #29 part 2: the selection's gross bars and its elongation cap are clamped into their documented ranges,
+    /// a bar that is off stays off, a NaN reads the minimum, and the defaults are inside the ranges.
+    #[test]
+    fn resolve_algorithm_clamps_the_selection_bars_into_their_ranges() {
+        let mut cfg = AlgorithmConfig::default();
+        let before = cfg.selection;
+        resolve_algorithm(&mut cfg);
+        assert_eq!(cfg.selection, before, "the defaults are in range");
+        cfg.selection.max_streak_share = Some(0.9);
+        cfg.selection.streak_cover = 0.1;
+        cfg.selection.max_ring_share = Some(0.1);
+        cfg.selection.max_elongation_px = Some(50.0);
+        resolve_algorithm(&mut cfg);
+        let s = cfg.selection;
+        assert_eq!((s.max_streak_share, s.streak_cover, s.max_ring_share, s.max_elongation_px), (Some(0.75), 0.25, Some(0.3), Some(20.0)));
+        cfg.selection.max_elongation_px = Some(0.0);
+        cfg.selection.max_streak_share = None;
+        cfg.selection.streak_cover = f64::NAN;
+        cfg.selection.max_ring_share = Some(f64::NAN);
+        resolve_algorithm(&mut cfg);
+        let s = cfg.selection;
+        assert_eq!((s.max_streak_share, s.streak_cover, s.max_ring_share, s.max_elongation_px), (None, 0.25, Some(0.3), Some(0.1)));
+        let once = cfg.clone();
+        resolve_algorithm(&mut cfg);
+        assert_eq!(cfg, once);
+        // Review r1: the shared path (a plan override, a decoded preset) clamps the selection too.
+        let mut shared = AlgorithmConfig::default();
+        shared.selection.max_elongation_px = Some(0.0);
+        shared.selection.max_streak_share = Some(0.9);
+        resolve_ln_fields(&mut shared);
+        assert_eq!((shared.selection.max_elongation_px, shared.selection.max_streak_share), (Some(0.1), Some(0.75)));
+    }
+
+    /// The six keys the measurement section lost (the one yardstick, #5): a stored config that carries them still
+    /// decodes, the values are dropped whatever their shape, and the section reads as if they had never been there.
+    #[test]
+    fn a_stored_config_with_removed_fields_decodes() {
+        let old = serde_json::json!({
+            "weightMode": "psfSnr",
+            "maxStars": 5000,
+            "detectionSigma": 20.0,
+            "psfModel": { "moffat4": null },
+            "seedSource": "peak",
+            "seedDetector": "matchedFilter",
+            "seedThreshold": 5.0,
+            "seedPrefilter": true,
+            "fitStars": 4000,
+        });
+        let decoded: MeasurementConfig = serde_json::from_value(old).expect("a stored config with removed fields decodes");
+        let plain: MeasurementConfig = serde_json::from_value(serde_json::json!({
+            "weightMode": "psfSnr", "maxStars": 5000, "detectionThreshold": 5.0,
+        }))
+        .unwrap();
+        assert_eq!(decoded, plain);
+        assert_eq!(decoded.max_stars, 5000);
+        assert_eq!(decoded.detection_threshold, 5.0, "the seed threshold maps in; the peak level is dropped");
+        // A null, an absent key and a wrong-typed value of a removed key all drop the same.
+        let odd: MeasurementConfig =
+            serde_json::from_value(serde_json::json!({ "fitStars": null, "seedThreshold": "x", "psfModel": 3 })).unwrap();
+        assert_eq!(odd, MeasurementConfig::default());
+        // They are gone from what is serialized, so the measurement hash moves once and then stays.
+        let written = serde_json::to_value(&decoded).unwrap();
+        let keys: Vec<&str> = written.as_object().unwrap().keys().map(String::as_str).collect();
+        for gone in ["psfModel", "seedSource", "seedDetector", "seedThreshold", "seedPrefilter", "fitStars", "detectionSigma"] {
+            assert!(!keys.contains(&gone), "{gone} is still written: {keys:?}");
+        }
+        let mut with = AlgorithmConfig::default();
+        with.measurement = decoded;
+        let mut without = AlgorithmConfig::default();
+        without.measurement = plain;
+        assert_eq!(measurement_subtree(&with), measurement_subtree(&without));
+        let whole: AlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "measurement": { "seedSource": "structure", "fitStars": 2000 }
+        }))
+        .unwrap();
+        assert_eq!(whole, AlgorithmConfig::default());
+    }
+
+    /// Spec 7: the star limit enters the Measure stage hash (it changes which stars carry weight), and so does the
+    /// stage version; a limit alone moves the measurement hash and nothing else about the document.
+    #[test]
+    fn the_star_limit_folds_into_the_measure_stage_hash() {
+        let base = AlgorithmConfig::default();
+        let mut other = base.clone();
+        other.measurement.max_stars = 1000;
+        let (a, b) = (measurement_subtree(&base), measurement_subtree(&other));
+        assert_eq!(a["measurement"]["maxStars"], serde_json::json!(9000));
+        assert_eq!(b["measurement"]["maxStars"], serde_json::json!(1000));
+        assert_ne!(a, b);
+        let mut c = a.clone();
+        c["measurement"]["maxStars"] = serde_json::json!(1000);
+        // the registration budget (2000) rides both hashes (#37): the limit alone is the difference
+        assert_eq!(a["registrationBlock"], b["registrationBlock"]);
+        assert_eq!(b["registrationBlock"]["stars"], serde_json::json!(2000));
+        assert_eq!(c, b, "the limit is the only difference");
+        assert_eq!(a["measureStageVersion"], serde_json::json!(MEASURE_STAGE_VERSION));
+        assert_eq!(a["fitsArtifactVersion"], serde_json::json!(5));
+        // The weighting is not folded: it never re-measures.
+        let mut weighted = base.clone();
+        weighted.measurement.weight_mode = WeightMode::PsfSnr;
+        assert_eq!(measurement_subtree(&weighted), a);
+        let mut formula = base.clone();
+        formula.measurement.formula.fwhm += 1.0;
+        assert_eq!(measurement_subtree(&formula), a, "a changed formula");
+        let mut keyword = base.clone();
+        keyword.measurement.keyword.push('X');
+        assert_eq!(measurement_subtree(&keyword), a, "a changed weight keyword");
+        // The detection threshold is folded: it changes the list.
+        let mut sharper = base.clone();
+        sharper.measurement.detection_threshold = 4.0;
+        assert_ne!(measurement_subtree(&sharper), a);
+    }
+
+    /// Spec 4.9 and 6: the star limit is 10 to 1 000 000 voters. A value typed by the user (`check_star_limit`, which
+    /// `--set` and the Settings field call) outside is refused with its error, never clamped.
+    #[test]
+    fn a_star_limit_of_9_is_refused() {
+        assert_eq!(check_star_limit(10).unwrap(), 10);
+        assert_eq!(check_star_limit(1_000_000).unwrap(), 1_000_000);
+        for bad in [0usize, 9, 1_000_001] {
+            let e = check_star_limit(bad).expect_err("a star limit outside 10..=1000000 is refused");
+            assert_eq!((e.value, e.min, e.max), (bad, 10, 1_000_000));
+            let text = e.to_string();
+            assert!(text.contains("maxStars") && text.contains(&bad.to_string()) && text.contains("10") && text.contains("1000000"), "{text}");
+        }
+    }
+
+    /// Ruling (2) of the Task 11b review: a STORED document never fails to decode for its star limit (the old stacking
+    /// field allowed 1 and up, with no maximum, and a fit cap meant fits, not voters): it is clamped with a warning.
+    #[test]
+    fn a_stored_star_limit_outside_the_range_is_clamped_with_a_warning() {
+        for (stored, kept) in [(5u64, 10usize), (0, 10), (9, 10), (2_000_000, 1_000_000), (1_000_001, 1_000_000), (10, 10), (1_000_000, 1_000_000)] {
+            let (c, logs) = capture_logs(|| {
+                serde_json::from_value::<MeasurementConfig>(serde_json::json!({ "maxStars": stored }))
+                    .expect("a stored star limit never fails the decode")
+            });
+            assert_eq!(c.max_stars, kept, "stored {stored}");
+            let clamped = kept as u64 != stored;
+            assert_eq!(logs.contains("star limit") && logs.contains("clamped"), clamped, "stored {stored}: {logs}");
+            let (whole, _) = capture_logs(|| {
+                serde_json::from_value::<AlgorithmConfig>(serde_json::json!({ "measurement": { "maxStars": stored } }))
+                    .expect("and not inside a whole config")
+            });
+            assert_eq!(whole.measurement.max_stars, kept);
+        }
+    }
+
+    /// Nit of the review: a `maxStars` that is not a whole non-negative number (9000.5, -5, "9000") cannot be clamped;
+    /// the decode refuses it AND logs it at error where the config is decoded.
+    #[test]
+    fn a_stored_star_limit_that_is_not_an_integer_is_logged_and_refused() {
+        for bad in [serde_json::json!(9000.5), serde_json::json!(-5), serde_json::json!("9000"), serde_json::json!(true)] {
+            let (res, logs) = capture_logs(|| serde_json::from_value::<MeasurementConfig>(serde_json::json!({ "maxStars": bad })));
+            let err = res.expect_err("not a whole non-negative number").to_string();
+            assert!(err.contains("maxStars"), "{err}");
+            assert!(logs.contains("maxStars") && logs.contains("not a whole"), "{bad}: {logs}");
+        }
+    }
+
+    /// Ruling (1) of the Task 11b review: the threshold that ran before the one yardstick was `seedThreshold` (default
+    /// 6); `detectionSigma` was the old peak detector's level (default 20) and never reached the matched filter. A
+    /// document written before carries `seedThreshold` and `detectionSigma`; the key the config reads now is
+    /// `detectionThreshold`.
+    #[test]
+    fn a_stored_document_maps_its_seed_threshold_to_the_detection_threshold_and_drops_detection_sigma() {
+        let decode = |v: serde_json::Value| serde_json::from_value::<MeasurementConfig>(v).unwrap().detection_threshold;
+        // Athenaeum's stored default.
+        assert_eq!(decode(serde_json::json!({ "detectionSigma": 20.0, "seedSource": "matchedFilter", "seedThreshold": 6.0 })), 6.0);
+        // The peak level alone is never the threshold.
+        assert_eq!(decode(serde_json::json!({ "detectionSigma": 20.0 })), 6.0);
+        assert_eq!(decode(serde_json::json!({ "detectionSigma": 7.5 })), 6.0);
+        // A user's seed threshold is kept.
+        assert_eq!(decode(serde_json::json!({ "detectionSigma": 20.0, "seedThreshold": 4.5 })), 4.5);
+        // The new key wins over both old ones.
+        assert_eq!(decode(serde_json::json!({ "detectionThreshold": 8.0 })), 8.0);
+        assert_eq!(decode(serde_json::json!({ "detectionThreshold": 8.0, "detectionSigma": 20.0, "seedThreshold": 3.0 })), 8.0);
+        assert_eq!(decode(serde_json::json!({})), 6.0);
+        // A mapped seed threshold is clamped to 2..=20 with a warning; a wrong-typed one reads as absent.
+        let (kept, logs) = capture_logs(|| decode(serde_json::json!({ "seedThreshold": 50.0 })));
+        assert_eq!(kept, MAX_DETECTION_THRESHOLD);
+        assert!(logs.contains("detectionThreshold") && logs.contains("clamped"), "{logs}");
+        assert_eq!(decode(serde_json::json!({ "seedThreshold": 0.5 })), MIN_DETECTION_THRESHOLD);
+        assert_eq!(decode(serde_json::json!({ "seedThreshold": "x" })), 6.0);
+        // What is written is the new key only.
+        let written = serde_json::to_value(MeasurementConfig::default()).unwrap();
+        assert_eq!(written["detectionThreshold"], serde_json::json!(6.0));
+        for gone in ["detectionSigma", "seedThreshold"] {
+            assert!(written.get(gone).is_none(), "{gone} is still written");
+        }
+        // The default fixture (Athenaeum's shape) decodes to the default.
+        let fixture: AlgorithmConfig =
+            serde_json::from_str(include_str!("../../tests/fixtures/stacking-config-default.json")).unwrap();
+        assert_eq!(fixture.measurement.detection_threshold, 6.0);
+    }
+
+    #[test]
+    fn the_stacking_star_limit_defaults_to_9000() {
+        assert_eq!(MeasurementConfig::default().max_stars, 9_000);
+        let absent: MeasurementConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.max_stars, 9_000);
+        let opts = AlgorithmConfig::default().measure_options();
+        assert_eq!((opts.max_stars, opts.scale_estimator), (9_000, ScaleEstimator::Bwmv));
+        // the block's floor is registration's budget and its cut
+        let d = AlgorithmConfig::default().registration.detection;
+        assert_eq!(opts.block_floor.stars, 2_000);
+        assert_eq!(opts.block_floor.min_fit_snr, f64::from(d.min_snr));
+    }
+
+    /// Athenaeum #37 (Codex r2 P1-1): the block's floor is on the hash at every limit and every positive budget, because
+    /// a voter need not pass registration's cut, so the floor can bind whatever B is against ⌈N / 2⌉. It holds B and
+    /// registration's cut (at the shipped N 9000 and B 2000 as well); only B 0 leaves the key out.
+    #[test]
+    fn the_registration_block_floor_is_on_the_measure_and_normalization_hashes_at_every_positive_budget() {
+        let key = "registrationBlock";
+        let at = |n: usize, b: usize| {
+            let mut c = AlgorithmConfig::default();
+            c.measurement.max_stars = n;
+            c.registration.max_stars = b;
+            c
+        };
+        for subtree in [measurement_subtree, normalization_subtree] {
+            // the default: N 9000, B 2000, registration's own cut
+            let default = AlgorithmConfig::default();
+            let d = default.registration.detection;
+            assert_eq!(
+                subtree(&default)[key],
+                serde_json::json!({ "stars": 2_000, "minFitSnr": f64::from(d.min_snr) })
+            );
+            // B moves the hash, at a limit under twice it and at one far over it ...
+            let bound = at(1_000, 2_000);
+            assert_ne!(subtree(&bound), subtree(&at(1_000, 3_000)));
+            assert_ne!(subtree(&default), subtree(&at(9_000, 3_000)));
+            // ... and so does registration's cut (it decides which fits count), at either
+            for cfg in [&bound, &default] {
+                let mut cleaner = cfg.clone();
+                cleaner.registration.detection.min_snr = 20.0;
+                assert_ne!(subtree(cfg), subtree(&cleaner));
+            }
+            // a budget at or under ceil(N / 2) is keyed too: the voters need not pass the cut
+            for (n, b) in [(1_000, 500), (1_000, 400), (1_001, 501), (9_000, 4_500), (9_000, 1)] {
+                assert_eq!(subtree(&at(n, b))[key]["stars"], serde_json::json!(b), "N {n} B {b}");
+            }
+            // B 0 asks nothing: no key, and the cut moves neither hash
+            assert!(subtree(&at(1_000, 0)).get(key).is_none());
+            let mut cleaner = at(1_000, 0);
+            cleaner.registration.detection.min_snr = 20.0;
+            assert_eq!(subtree(&cleaner), subtree(&at(1_000, 0)));
+        }
+        // the registration hash reads B itself (it is a field of `registration`) and gets no key
+        assert!(registration_subtree(&at(1_000, 2_000)).get(key).is_none());
+    }
+
+    /// One yardstick: the default detection threshold is rustafits' own (6), and the config's value is what the
+    /// measurement options carry.
+    #[test]
+    fn the_detection_threshold_defaults_to_the_one_yardsticks_and_reaches_the_options() {
+        assert_eq!(MeasurementConfig::default().detection_threshold, crate::star_measure::DEFAULT_THRESHOLD);
+        assert_eq!(MeasurementConfig::default().detection_threshold, 6.0);
+        let mut c = AlgorithmConfig::default();
+        c.measurement.detection_threshold = 4.5;
+        assert_eq!(c.measure_options().detection_threshold, 4.5);
     }
 
     #[test]

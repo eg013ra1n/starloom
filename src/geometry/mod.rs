@@ -1,9 +1,7 @@
-//! Plane geometry for image registration: linear transform models, the
-//! two distortion layers (a SIP-style polynomial and, since M4c, a
-//! thin-plate spline), a KD-tree for correspondences and a deterministic
-//! RANSAC. Pure math, no I/O, ungated. Conventions: 0-based pixel
-//! coordinates, integer = pixel centre; `forward` maps subject →
-//! reference, `inverse` maps reference → subject.
+//! Plane geometry for image registration: linear transform models, the two distortion layers (a SIP-style polynomial
+//! and a thin-plate spline), a KD-tree for correspondences and a deterministic RANSAC. Pure math, no I/O, ungated.
+//! Conventions: 0-based pixel coordinates, integer = pixel centre; `forward` maps subject → reference, `inverse` maps
+//! reference → subject.
 
 pub mod eigen;
 pub mod kdtree;
@@ -28,17 +26,13 @@ pub use polynomial::{Distortion, Polynomial2D};
 pub use ransac::{ransac_fit, refit_weighted, Quality, RansacConfig, RansacResult, RefitResult};
 pub use tps::{select_nodes, ThinPlateSpline, TPS_GRID_PX, TPS_MAX_NODES, TPS_MIN_NODES};
 
-/// Pixel scale from the header's focal length and pixel size (M4b, ruling
-/// R-M4b-1): `206.2648 * xpixsz_um / focallen_mm`, arcsec/px — the standard
-/// plate-scale formula. `xpixsz_um` is trusted as already binned-effective
-/// (an ASI294MM bin-2 light's `XPIXSZ` already reads twice the sensor's
-/// native pixel size, the FITS convention every camera driver in the wild
-/// follows) — there is deliberately NO separate binning factor here.
-/// `None` when either input is missing, non-finite, or non-positive (a
-/// zero/negative `focallen` would divide by zero or invert the sign,
-/// neither a usable optical setup; a non-finite value is reachable from a
-/// real header — the FITS parser passes a literal `1E999` through as `inf`
-/// with no finiteness filter of its own, the catalog's FITS header reader).
+/// Pixel scale from the header's focal length and pixel size: `206.2648 * xpixsz_um / focallen_mm`, arcsec/px — the
+/// standard plate-scale formula. `xpixsz_um` is trusted as already binned-effective (an ASI294MM bin-2 light's
+/// `XPIXSZ` already reads twice the sensor's native pixel size, the FITS convention every camera driver in the wild
+/// follows) — there is deliberately NO separate binning factor here. `None` when either input is missing, non-finite,
+/// or non-positive (a zero/negative `focallen` would divide by zero or invert the sign, neither a usable optical
+/// setup; a non-finite value is reachable from a real header — the FITS parser passes a literal `1E999` through as
+/// `inf` with no finiteness filter of its own, the catalog's FITS header reader).
 pub fn header_pixel_scale_arcsec(xpixsz_um: Option<f64>, focallen_mm: Option<f64>) -> Option<f64> {
     let xpixsz = xpixsz_um?;
     let focallen = focallen_mm?;

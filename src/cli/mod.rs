@@ -1,7 +1,7 @@
 //! The `starloom` command: the working-folder pipeline behind a command line.
 //!
-//! This module is the one place in starloom that writes to stdout and stderr (P2-R13), through [`out`]. stdout carries
-//! command products only (`facts`, `config show`); progress, warnings, notes and the summary line go to stderr.
+//! This module is the one place in starloom that writes to stdout and stderr, through [`out`]. stdout carries command
+//! products only (`facts`, `config show`); progress, warnings, notes and the summary line go to stderr.
 //!
 //! # What a command does
 //!
@@ -11,9 +11,9 @@
 //!    made (a command refused before that leaves no folder);
 //! 2. builds the effective config: preset, `--config` file, the short flags' `--set`s, then the user's `--set`s;
 //! 3. builds the one rayon pool (`--threads`, the only pool starloom builds outside tests) and clears `<work>/.tmp/`;
-//! 4. runs the stage on the frames it was given or, with none, on the previous stage's (P2-R20);
-//! 5. prints the summary line on stderr and appends a `history` row to the manifest, also when the stage failed or was
-//!    refused (P2-R19).
+//! 4. runs the stage on the frames it was given or, with none, on the previous stage's;
+//! 5. prints the summary line on stderr and appends a `history` row to the manifest, also when the stage failed or
+//!    was refused.
 //!
 //! # Exit codes
 //!
@@ -23,22 +23,22 @@
 //! - 1: the machine or the code failed: an I/O error, a thread pool that would not build, a stage that panicked (it is
 //!   caught, logged, summarised and recorded like any failure), a frame that would not decode;
 //! - 2: the input is at fault and the user must change it: a usage error (clap's own, which leaves no log and no
-//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a bound
-//!   (`--psf moffat=1`), a file named on the command line that is missing or not a frame, a product a stage needs that
-//!   is not there, no frames to work on, a frame with no transform, a calibration that does not fit, a light that is
-//!   really a dark (a shell expanded a glob), fewer than three frames to stack. The pipeline marks these with a typed
+//!   history row, the working folder being unknown before the command line is read), a bad `--set` or config, a file
+//!   named on the command line that is missing or not a frame, a product a stage needs that is not there (the
+//!   calibrated mosaics of a folder `measure` is given), no frames to work on, a frame with no transform, a
+//!   calibration that does not fit, a light that is really a dark (a shell expanded a glob), fewer than three frames to
+//!   stack. The pipeline marks these with a typed
 //!   [`Refusal`]; every other error it returns is a failure.
 //!
 //! A refusal and a failure both keep their log file (which holds the `error:` line and why) and append a history row.
 //!
-//! There is no Ctrl-C handler this cycle: a killed command leaves only `<work>/.tmp/` and part files, which the next
+//! There is no Ctrl-C handler: a killed command leaves only `<work>/.tmp/` and part files, which the next
 //! writing command clears, and no log close or history row.
 //!
-//! The stages are not linked (P2-R24): a command reads the products it is given (`--measure`, `--transforms`, `--ln`)
-//! or else the ones in the working folder, and never judges them stale. A product named on the command line is read
-//! with its own folder: Measure's `.athf` star fits from the `fits/` folder beside `--measure`'s report, the `.athln`
-//! grids from `--ln`'s folder, so a stage run in a fresh working folder on products made in another gets the same
-//! result.
+//! The stages are not linked: a command reads the products it is given (`--measure`, `--transforms`, `--ln`) or else
+//! the ones in the working folder, and never judges them stale. A product named on the command line is read with its
+//! own folder: Measure's `.athf` star fits from the `fits/` folder beside `--measure`'s report, the `.athln` grids
+//! from `--ln`'s folder, so a stage run in a fresh working folder on products made in another gets the same result.
 
 pub mod args;
 pub mod log;
@@ -507,9 +507,7 @@ fn pool_and_memory(global: &Global) -> Result<(Arc<rayon::ThreadPool>, u64), Fai
 fn execute(cli: &Cli, work: &Path, hash: &mut String, gate: &Arc<LogGate>) -> Result<Outcome, Fail> {
     let sugar: Vec<Set> = match &cli.command {
         Command::Calibrate(a) => a.sugar(),
-        Command::Measure(a) => a.sugar().refuse()?,
         Command::Stack(a) => a.sugar(),
-        Command::Run(a) => a.sugar().refuse()?,
         _ => Vec::new(),
     };
     let cfg = build_config(cli, sugar).refuse()?;
@@ -740,11 +738,12 @@ fn cmd_master(env: &Env, a: &MasterArgs) -> Result<Outcome, Fail> {
 fn cmd_calibrate(env: &Env, a: &CalibrateArgs) -> Result<Outcome, Fail> {
     let groups = cal_groups(&a.lights, &a.cal, a.plan.as_deref())?;
     let lights: usize = groups.iter().map(|g| g.lights.len()).sum();
-    let mut opts = env.cfg.calibration.clone();
-    opts.keep_mosaic = a.keep_mosaic;
+    if a.keep_mosaic {
+        warning_line("--keep-mosaic is implied: calibrate keeps the mosaic of every frame it debayers");
+    }
     let dir = calibrated_dir(&env.work);
     env.begin_stage();
-    let report = calibrate(&env.ctx(), &env.cfg, &groups, &opts, &dir, a.format.into()).fail()?;
+    let report = calibrate(&env.ctx(), &env.cfg, &groups, &env.cfg.calibration, &dir, a.format.into()).fail()?;
     Ok(Outcome { frames: report.frames.len(), excluded: lights.saturating_sub(report.frames.len()), product: Some(dir) })
 }
 

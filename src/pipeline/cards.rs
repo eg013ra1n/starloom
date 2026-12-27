@@ -1,4 +1,4 @@
-//! The cards every file the pipeline writes carries (P2-R6). A stage adds its own on top of these.
+//! The cards every file the pipeline writes carries. A stage adds its own on top of these.
 
 use anyhow::{anyhow, Result};
 

@@ -1,5 +1,4 @@
-//! Per-pixel robust integration recipes — the reference's two-axis model
-//! (Combination × Rejection). Spec:
+//! Per-pixel robust integration recipes, a two-axis model (Combination × Rejection). The design:
 //! <https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/specs/2026-07-06-master-integration-model-design.md>.
 //!
 //! An [`IntegrationRecipe`] pairs a [`Combination`] (Average or Median of the
@@ -8,15 +7,11 @@
 //! then applies to the survivors — every rejection composes with either
 //! combination (the reference semantics).
 //!
-//! The pre-2026-07-06 flat `CombineMethod` enum is retained only as a private,
-//! deserialize-only `LegacyCombineMethod` so old `recipe_json` blobs still
-//! parse (spec §3). Its equivalences: `Mean` = Average+None, `Median` =
-//! Median+None, `WinsorizedSigmaClip` = Average+WinsorizedSigma,
-//! `PercentileClip` = Average+PercentileClip. `Mean` and `PercentileClip`
-//! are still pinned bit-for-bit by the tests; `WinsorizedSigmaClip` maps to
-//! the same recipe but no longer to the same NUMBERS — ruling R-M4c-3 moved
-//! the winsorized fixed point onto the reference loop (see
-//! `reject_winsorized`).
+//! The old flat `CombineMethod` enum is retained only as a private, deserialize-only `LegacyCombineMethod` so old
+//! `recipe_json` blobs still parse. Its equivalences: `Mean` = Average+None, `Median` = Median+None,
+//! `WinsorizedSigmaClip` = Average+WinsorizedSigma, `PercentileClip` = Average+PercentileClip. `Mean` and
+//! `PercentileClip` are still pinned bit-for-bit by the tests; `WinsorizedSigmaClip` maps to the same recipe but no
+//! longer to the same numbers: the winsorized fixed point runs another loop now (see `reject_winsorized`).
 
 use super::student_t;
 use serde::{Deserialize, Serialize};
@@ -79,9 +74,8 @@ impl IntegrationRecipe {
         Self { combination: Combination::Median, rejection }
     }
 
-    /// Human summary — "Average | Winsorized sigma (3.0/3.0)" style (spec §4).
-    /// Printable-ASCII only: the caller writes this string into a FITS header
-    /// card, whose values are restricted to 0x20–0x7E.
+    /// Human summary — "Average | Winsorized sigma (3.0/3.0)" style. Printable-ASCII only: the caller writes this
+    /// string into a FITS header card, whose values are restricted to 0x20–0x7E.
     pub fn describe(&self) -> String {
         format!("{} | {}", self.combination.label(), self.rejection.label())
     }
@@ -134,11 +128,9 @@ pub enum Rejection {
         /// How many standard deviations above the centre a sample may lie before it is rejected.
         sigma_high: f64
     },
-    /// Huber-style winsorized sigma clip, the reference loop (math reference
-    /// §3.4, ruling R-M4c-3): a winsorized location/scale estimate from the
-    /// median and the MAD, then reject original samples outside
-    /// [m − sigma_low·s, m + sigma_high·s], repeated until stable. Not the
-    /// pre-M4c fixed point — see `reject_winsorized`.
+    /// Huber-style winsorized sigma clip, the reference loop (math reference §3.4): a winsorized location/scale
+    /// estimate from the median and the MAD, then reject original samples outside [m − sigma_low·s, m +
+    /// sigma_high·s], repeated until stable. See `reject_winsorized`.
     WinsorizedSigma {
         /// How many winsorized standard deviations below the centre a sample may lie before it is rejected.
         sigma_low: f64,
@@ -166,12 +158,18 @@ pub enum Rejection {
         /// How many of the largest samples to drop.
         high: usize
     },
-    /// Generalized extreme studentized deviate test (Rosner 1983, math
-    /// reference §3.4): up to `k = clamp(trunc(outliers_fraction·n), 1, n-2)`
-    /// sequential tests of the most extreme studentized residual against the
-    /// critical value `lambda_i` for significance `alpha`, each removing that
-    /// one sample; `low_relaxation` inflates the scale used below the centre,
-    /// so faint samples are rejected less eagerly than bright ones.
+    /// ESD (math reference §3.4): up to
+    /// `k = clamp(trunc(outliers_fraction·n), 1, n-2)` sequential tests of the
+    /// most extreme studentized residual against Rosner's (1983) critical
+    /// value `lambda_i` for significance `alpha`, each removing that one
+    /// sample; `low_relaxation` inflates the scale used below the centre, so
+    /// faint samples are rejected less eagerly than bright ones.
+    ///
+    /// The stop differs from Rosner's generalized ESD: the first test that
+    /// fails ends it, where Rosner takes the largest test that passes. So a
+    /// minority of bright samples large enough to inflate the first scale
+    /// hides itself: the sharpest frames' star cores stay whole, and so does a
+    /// hot pixel repeated in as many frames (7 equal ones of 92 go, 13 stay).
     Esd {
         /// The largest share of the samples that may be removed as outliers, in `[0, 1]`.
         outliers_fraction: f64,
@@ -447,8 +445,7 @@ pub fn mask_get(mask: &[u64], i: usize) -> bool {
     mask[i / 64] & (1u64 << (i % 64)) != 0
 }
 
-/// Weighted combination of one pixel column (spec §6.2, math reference §3.2
-/// steps 3, 5, 6).
+/// Weighted combination of one pixel column (math reference §3.2 steps 3, 5, 6).
 ///
 /// `work[k] = (rejection-normalized value, frame index)` for every frame
 /// with a usable sample (the caller has already dropped missing and
@@ -473,18 +470,14 @@ pub fn mask_get(mask: &[u64], i: usize) -> bool {
 /// survivor but skipped by the mean) — rejection maps count rejections, not
 /// contributions.
 ///
-/// The third return value (perf tier A Task 9, I5) is `true` exactly when
-/// `work[..n - rejected]` (the surviving prefix, `rejected` being the
-/// second return value) is ascending by `value()` — every rejection
-/// algorithm but `None`/`SigmaClip` sorts `work` before compacting, and the
-/// stable, order-preserving compaction that follows keeps that order in the
-/// surviving prefix (each one's own doc says so where it isn't obvious). A
-/// caller that wants a plain positional median of the survivors — not
-/// weighted, not `out_values`-based — can read it directly out of that
-/// prefix instead of re-sorting `work` a second time. Always `false` when
-/// every sample was rejected (the early return below): that branch's own
-/// median already comes from `out_values` (selection or sort), not `work`, so
-/// there is nothing for the caller to reuse either way.
+/// The third return value is `true` exactly when `work[..n - rejected]` (the surviving prefix, `rejected` being the
+/// second return value) is ascending by `value()` — every rejection algorithm but `None`/`SigmaClip` sorts `work`
+/// before compacting, and the stable, order-preserving compaction that follows keeps that order in the surviving
+/// prefix (each one's own doc says so where it isn't obvious). A caller that wants a plain positional median of the
+/// survivors — not weighted, not `out_values`-based — can read it directly out of that prefix instead of re-sorting
+/// `work` a second time. Always `false` when every sample was rejected (the early return below): that branch's own
+/// median already comes from `out_values` (selection or sort), not `work`, so there is nothing for the caller to
+/// reuse either way.
 pub fn combine_pixel_weighted(
     work: &mut [(f32, u16)],
     out_values: &[f32],
@@ -870,19 +863,10 @@ fn reject_winsorized<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
     (kept, true)
 }
 
-/// Dispersion-scale knob for [`Rejection::LinearFitClip`]: the rejection band
-/// half-width is `sigma_low`/`sigma_high` multiples of
-/// `s = LINEAR_FIT_SIGMA_SCALE * 2 * adev` (`adev` = mean absolute deviation
-/// of the residuals from the fitted line — spec §6.3, math reference §3.4).
-/// Empirical, calibrated by the M4a acceptance run (ruling R-M4a-4): with the
-/// least-squares line the M2 acceptance run measured 0.83 %/0.74 % rejected
-/// at the Auto 5.0/3.5 thresholds on the LDN 1272 set, against the reference
-/// implementation's 2.5–2.8 %. Switching to the minimum-absolute-deviation
-/// line (below) closes the whole gap on its own: the M4a acceptance run
-/// (2026-09-11, run 13 on the same set) measured 2.985 % (mono) / 2.733 %
-/// (OSC) rejected at the Auto 5.0/3.5 with this constant at `1.0` — inside
-/// the 2.3–3.3 % target — so `1.0` is the calibrated value, not a
-/// placeholder; a future re-tune is still a one-line diff away.
+/// Dispersion-scale knob for [`Rejection::LinearFitClip`]: the rejection band half-width is `sigma_low`/`sigma_high`
+/// multiples of `s = LINEAR_FIT_SIGMA_SCALE * 2 * adev` (`adev` = mean absolute deviation of the residuals from the
+/// fitted line, math reference §3.4). Empirical: with the least-absolute-deviation line and this constant at `1.0`, a
+/// real 208-frame set rejects 2.985 % (mono) and 2.733 % (OSC) of its samples at 5.0/3.5.
 pub const LINEAR_FIT_SIGMA_SCALE: f64 = 1.0;
 
 thread_local! {
@@ -1010,9 +994,8 @@ fn reject_linear_fit<T: Sample>(values: &mut [T], sigma_low: f64, sigma_high: f6
 
 // ── Min/max, generalized ESD and RCR (M4c Task 1, rulings R-M4c-1/2) ───────
 //
-// All three are USER choices: `RejectionChoice::resolve`'s Auto ladder never
-// selects them (ruling R-M4c-1), so no existing master or stack changes
-// because they exist.
+// Min/max and RCR are user choices only. ESD is one too, and what
+// `RejectionChoice::resolve`'s Auto picks from 20 frames (Athenaeum #78).
 
 /// Median of a value-sorted slice in f64. The f32 `median_sorted` above
 /// rounds the even-length average through f32; the ESD centre must not,
@@ -1058,7 +1041,8 @@ fn reject_min_max<T: Sample>(values: &mut [T], low: usize, high: usize) -> (usiz
     (kept, true)
 }
 
-/// Generalized ESD (Rosner 1983; math reference §3.4), `n >= 3`.
+/// ESD (Rosner's 1983 statistic and critical values, a stop of its own; math
+/// reference §3.4), `n >= 3`.
 ///
 /// `k = clamp(trunc(f·n), 1, n-2)` sequential tests. Each one estimates the
 /// centre as a trimmed mean of the current set (`t_l` dropped low, `t_h`
@@ -1068,6 +1052,13 @@ fn reject_min_max<T: Sample>(values: &mut [T], low: usize, high: usize) -> (usiz
 /// compares the largest against `lambda_i`. The first `i` whose maximum
 /// residual falls below `lambda_i` IS the outlier count, so the loop stops
 /// there without removing anything more.
+///
+/// That stop is not Rosner's generalized ESD, which runs all `k` tests and
+/// takes the largest `i` that passes. Do not "repair" it: with Rosner's stop
+/// the sharpest frames' star peaks are cut harder than by the linear fit
+/// (Athenaeum #78, median 0.80 of the unrejected peak on 92 mono frames,
+/// against 0.94 and 1.00). The price is masking, pinned by the two
+/// `esd_stop_*` tests.
 ///
 /// The residual grows monotonically away from the centre on each side, so
 /// the sample removed by a test is always one of the two ENDS of the sorted
@@ -1411,9 +1402,8 @@ impl From<LegacyCombineMethod> for IntegrationRecipe {
     }
 }
 
-/// Parse a `combine` recipe value out of `master_provenance.recipe_json`
-/// (spec §3): the new-shape [`IntegrationRecipe`] first, then the legacy
-/// `CombineMethod` mapped to its equivalent. `None` if it matches neither.
+/// Parse a `combine` recipe value out of `master_provenance.recipe_json`: the new-shape [`IntegrationRecipe`] first,
+/// then the legacy `CombineMethod` mapped to its equivalent. `None` if it matches neither.
 pub fn parse_recipe_value(value: &serde_json::Value) -> Option<IntegrationRecipe> {
     if let Ok(recipe) = serde_json::from_value::<IntegrationRecipe>(value.clone()) {
         return Some(recipe);
@@ -1423,9 +1413,8 @@ pub fn parse_recipe_value(value: &serde_json::Value) -> Option<IntegrationRecipe
         .map(Into::into)
 }
 
-/// Render a `master_provenance.recipe_json` blob for display (spec §3 reader):
-/// pull its `combine` field, parse via [`parse_recipe_value`] (new-shape then
-/// legacy), and describe it. Falls back to the raw JSON string when the blob
+/// Render a `master_provenance.recipe_json` blob for display: pull its `combine` field, parse via
+/// [`parse_recipe_value`] (new-shape then legacy), and describe it. Falls back to the raw JSON string when the blob
 /// is neither shape (or has no `combine` field) so nothing is ever lost.
 pub fn describe_recipe_json(recipe_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(recipe_json)
@@ -2962,6 +2951,38 @@ mod tests {
         // Identical samples have no dispersion: nothing is extreme.
         let mut flat: Vec<(f32, u16)> = (0..12).map(|i| (7.0f32, i as u16)).collect();
         assert_eq!(reject_esd(&mut flat, 0.3, 0.05, 1.5).0, 12);
+    }
+
+    /// What the first-fail stop buys: a sharp minority of a star-core pixel
+    /// (13 frames of 92 reading higher) is kept whole, where the linear fit
+    /// drops all 13 and lowers the core.
+    #[test]
+    fn esd_stop_keeps_the_sharpest_frames_star_core() {
+        let make = || {
+            let sharp: Vec<f32> = (0..13).map(|i| 1085.0 + 2.5 * i as f32).collect();
+            planted_stack(79, 1000.0, 10.0, 0xE5D_0078, &sharp)
+        };
+        let mut esd = make();
+        assert_eq!(reject_esd(&mut esd, 0.3, 0.05, 1.5).0, 92, "ESD keeps the core whole");
+        let mut linear = make();
+        let (kept, _) = reject_linear_fit(&mut linear, 5.0, 3.5);
+        assert_eq!(survivors(&linear, kept), (0u16..79).collect::<Vec<_>>(), "the linear fit cuts the sharp frames");
+    }
+
+    /// What it costs: equal outliers mask each other. 7 planted hot samples of
+    /// 92 go, 13 all stay; the linear fit removes both. A hot pixel in
+    /// undithered frames is this case.
+    #[test]
+    fn esd_stop_keeps_a_hot_pixel_repeated_in_13_of_92_frames() {
+        for (hot, esd_kept) in [(7u16, 85u16), (13, 92)] {
+            let make = || planted_stack(92 - hot as usize, 1000.0, 10.0, 0xE5D_0079, &vec![2000.0; hot as usize]);
+            let mut esd = make();
+            let (kept, _) = reject_esd(&mut esd, 0.3, 0.05, 1.5);
+            assert_eq!(survivors(&esd, kept), (0..esd_kept).collect::<Vec<_>>(), "ESD with {hot} hot samples");
+            let mut linear = make();
+            let (kept, _) = reject_linear_fit(&mut linear, 5.0, 3.5);
+            assert_eq!(survivors(&linear, kept), (0..92 - hot).collect::<Vec<_>>(), "linear fit with {hot} hot samples");
+        }
     }
 
     /// The low relaxation protects the faint side: with `rho = 1` a planted

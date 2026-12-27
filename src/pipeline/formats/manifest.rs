@@ -1,11 +1,11 @@
 //! The manifest (`starloom.json`): a journal of what each stage made in the working folder, and of the commands run
 //! there.
 //!
-//! Manual mode (P2-R24): the manifest is for the user to read, and nothing checks it. An entry says "this stage, under
-//! a config with these hashes and a build with these versions, made these products from these inputs"; a later
-//! command never compares it with anything and never refuses a product as stale. The user decides what to re-run and
-//! what to clean. Two things are read from it: the frames a command takes when it is given none
-//! ([`frames_or_upstream`], P2-R20), and a calibrated frame's raw-light facts ([`source_facts`]).
+//! Manual mode: the manifest is for the user to read, and nothing checks it. An entry says "this stage, under a
+//! config with these hashes and a build with these versions, made these products from these inputs"; a later command
+//! never compares it with anything and never refuses a product as stale. The user decides what to re-run and what to
+//! clean. Two things are read from it: the frames a command takes when it is given none ([`frames_or_upstream`]), and
+//! a calibrated frame's raw-light facts ([`source_facts`]).
 //!
 //! Each product is staged beside its destination ([`part_path`](super::part_path)) and renamed into place, and
 //! [`commit_stage`] writes the entry after them, so an interrupted stage leaves no entry.
@@ -48,13 +48,13 @@ pub struct Entry {
     /// Every version of the build that ran the stage, by constant name
     /// ([`all_versions`](crate::pipeline::versions::all_versions)).
     pub versions: BTreeMap<String, u32>,
-    /// The files the stage read, absolute. For `measure`, `register` and `normalize` they are the frames, in the order
-    /// the stage kept them (P2-R10), and [`frames_or_upstream`] hands that order to the next command.
+    /// The files the stage read, absolute. For `measure`, `register` and `normalize` they are the frames, in the
+    /// order the stage kept them, and [`frames_or_upstream`] hands that order to the next command.
     pub inputs: Vec<PathBuf>,
     /// The files the stage made, absolute. They exist when the entry is written.
     pub products: Vec<PathBuf>,
     /// For `calibrate`: each calibrated product's raw light's facts, keyed by the product. `measure` takes a frame's
-    /// exposure and date from here (P2-R3), because the calibrated file no longer carries them.
+    /// exposure and date from here, because the calibrated file no longer carries them.
     #[serde(default)]
     pub sources: BTreeMap<PathBuf, FrameFacts>,
 }
@@ -75,8 +75,7 @@ impl Entry {
     }
 }
 
-/// One command run in the working folder (P2-R19). A row is appended when the command ends, also when it fails or is
-/// refused.
+/// One command run in the working folder. A row is appended when the command ends, also when it fails or is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRow {
@@ -221,7 +220,7 @@ pub fn commit_stage(work_dir: &Path, moves: &[(PathBuf, PathBuf)], entry: Entry)
 }
 
 /// The frames a command works on: `given` when the command line named any (they win), else the frames the previous
-/// stage left in the manifest, in the order it recorded (P2-R20): `measure` takes `calibrate`'s products; `register`,
+/// stage left in the manifest, in the order it recorded: `measure` takes `calibrate`'s products; `register`,
 /// `normalize` and `stack` take `measure`'s frames.
 pub fn frames_or_upstream(manifest: &Manifest, stage: Stage, given: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !given.is_empty() {
@@ -244,9 +243,9 @@ pub fn frames_or_upstream(manifest: &Manifest, stage: Stage, given: Vec<PathBuf>
 }
 
 /// The raw-light facts of each frame, keyed by the frame's absolute path (a [`FrameMap`]: on Windows any case or
-/// separator spelling of it finds the same entry): the facts the `calibrate` entry recorded for
-/// it when the manifest has them, else the frame's own header facts (a frame calibrated elsewhere, or given from
-/// another folder). `measure` takes exposure and date from here (P2-R3), and `finish` takes the map as its `sources`.
+/// separator spelling of it finds the same entry): the facts the `calibrate` entry recorded for it when the manifest
+/// has them, else the frame's own header facts (a frame calibrated elsewhere, or given from another folder).
+/// `measure` takes exposure and date from here, and `finish` takes the map as its `sources`.
 pub fn source_facts(manifest: &Manifest, frames: &[PathBuf]) -> Result<FrameMap<FrameFacts>> {
     let recorded: Option<FrameMap<&FrameFacts>> =
         manifest.entry(Stage::Calibrate).map(|e| e.sources.iter().map(|(p, f)| (p.clone(), f)).collect());

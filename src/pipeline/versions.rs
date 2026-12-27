@@ -2,7 +2,7 @@
 //!
 //! Every manifest entry and every report records [`all_versions`]: each version constant of this build under the
 //! constant's own name, as `tests/stage_goldens.rs` spells it (`ALIGN_VERSION`, never `align`). They are a record for
-//! the user to read (P2-R24): nothing compares them, and a product made by another build is used as it is.
+//! the user to read: nothing compares them, and a product made by another build is used as it is.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +18,6 @@ use crate::stacking::integrate::{INTEGRATE_VERSION, SNR_GAIN_VERSION};
 use crate::stacking::ln::grid::LN_GRID_VERSION;
 use crate::stacking::ln::LN_MODEL_VERSION;
 use crate::stacking::measure::MEASURE_STAGE_VERSION;
-use crate::stacking::pass1_artifact::PASS1_ARTIFACT_VERSION;
 use crate::stacking::register::align::ALIGN_VERSION;
 use crate::star_measure::MEASURE_VERSION;
 
@@ -39,7 +38,6 @@ pub fn all_versions() -> BTreeMap<&'static str, u32> {
         ("MEASURE_STAGE_VERSION", MEASURE_STAGE_VERSION),
         ("MEASURE_VERSION", MEASURE_VERSION),
         ("NORMALIZE_REPORT_VERSION", NORMALIZE_REPORT_VERSION),
-        ("PASS1_ARTIFACT_VERSION", u32::from(PASS1_ARTIFACT_VERSION)),
         ("PIPELINE_VERSION", PIPELINE_VERSION),
         ("SNR_GAIN_VERSION", SNR_GAIN_VERSION),
         ("TRANSFORMS_VERSION", TRANSFORMS_VERSION),
@@ -52,7 +50,7 @@ pub fn recorded_versions() -> BTreeMap<String, u32> {
     all_versions().into_iter().map(|(name, v)| (name.to_string(), v)).collect()
 }
 
-/// The version cards a product carries (P2-R6), each with the [`all_versions`] key whose value it holds.
+/// The version cards a product carries, each with the [`all_versions`] key whose value it holds.
 pub const VERSION_CARDS: [(&str, &str); 8] = [
     ("SLM_MSV", "MEASURE_STAGE_VERSION"),
     ("SLM_MV", "MEASURE_VERSION"),
@@ -70,7 +68,7 @@ mod tests {
 
     #[test]
     fn each_version_name_holds_its_constant_and_every_version_card_names_one() {
-        let expected: [(&str, u32); 18] = [
+        let expected: [(&str, u32); 17] = [
             ("ALIGN_VERSION", ALIGN_VERSION),
             ("DRIZZLE_KERNEL_VERSION", DRIZZLE_KERNEL_VERSION),
             ("ENGINE_VERSION", ENGINE_VERSION),
@@ -84,7 +82,6 @@ mod tests {
             ("MEASURE_STAGE_VERSION", MEASURE_STAGE_VERSION),
             ("MEASURE_VERSION", MEASURE_VERSION),
             ("NORMALIZE_REPORT_VERSION", NORMALIZE_REPORT_VERSION),
-            ("PASS1_ARTIFACT_VERSION", u32::from(PASS1_ARTIFACT_VERSION)),
             ("PIPELINE_VERSION", PIPELINE_VERSION),
             ("SNR_GAIN_VERSION", SNR_GAIN_VERSION),
             ("TRANSFORMS_VERSION", TRANSFORMS_VERSION),

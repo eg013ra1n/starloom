@@ -17,7 +17,7 @@ use starloom::calibration_library::options::CalibratedLightOptions;
 use starloom::calibration_library::params::BiasFallback;
 use starloom::fits_writer::bayer::Bayer;
 use starloom::fits_writer::{write_fits_f32, Card, CardValue, OutputFormat};
-use starloom::integration::banded::{BandPlanes, BandSource};
+use starloom::integration::banded::{BandPlanes, BandSource, SampleScale, Told};
 use starloom::integration::cfa::{flat_channel_norms, CfaGeometry};
 use starloom::integration::combine::IntegrationRecipe;
 use starloom::integration::engine::{integrate_flat, EngineProgress, FlatPrecal};
@@ -28,10 +28,9 @@ use starloom::pipeline::{
     build_master, calibrate, preflight, CalGroup, CalSource, Ctx, FlatPrecalSource, Manifest, MasterKind, Progress, Stage,
 };
 use starloom::stacking::config::{algorithm_preset, AlgorithmConfig, StackingPreset};
-use starloom::pipeline::{athf_path, finish, measure, measure_dir, pass1_path, Entry, MeasureReport};
+use starloom::pipeline::{athf_path, finish, measure, measure_dir, Entry, MeasureReport};
 use starloom::pipeline::formats::{commit_stage, source_facts, MEASURE_CSV_COLUMNS};
 use starloom::stacking::fits_artifact::read_fits;
-use starloom::stacking::psf_signal::PsfModel;
 use starloom::stacking::weights::WeightMode;
 
 const W: usize = 32;
@@ -243,6 +242,35 @@ fn master_dark_from_raw_frames_carries_the_recipe_and_no_ath_card() {
     assert!(Manifest::load(&work).unwrap().entry(Stage::Calibrate).is_none(), "a master leaves no manifest entry");
 }
 
+/// An XISF master's `bounds` run from 0 to its own full scale: 255 for a master of 8-bit frames.
+#[test]
+fn an_xisf_master_of_8_bit_frames_is_bounded_by_255() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let raw: Vec<PathBuf> = (0..4)
+        .map(|k| {
+            let cards = [
+                format!("{:<8}= {:>20}", "SIMPLE", "T"),
+                format!("{:<8}= {:>20}", "BITPIX", 8),
+                format!("{:<8}= {:>20}", "NAXIS", 2),
+                format!("{:<8}= {:>20}", "NAXIS1", W),
+                format!("{:<8}= {:>20}", "NAXIS2", H),
+                "END".to_string(),
+            ];
+            let mut bytes: Vec<u8> = cards.iter().flat_map(|c| format!("{c:<80}").into_bytes()).collect();
+            bytes.resize(bytes.len().div_ceil(2880) * 2880, b' ');
+            bytes.extend((0..W * H).map(|i| 10 + ((i + k) % 3) as u8));
+            bytes.resize(bytes.len().div_ceil(2880) * 2880, 0);
+            let path = tmp.path().join(format!("dark_{k}.fits"));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect();
+    let out = tmp.path().join("master_dark.xisf");
+    build_master(&env.ctx(&tmp.path().join("work")), &cfg(), MasterKind::Dark, &raw, None, None, &out, OutputFormat::Xisf).unwrap();
+    assert!(String::from_utf8_lossy(&std::fs::read(&out).unwrap()).contains(r#"bounds="0:255""#));
+}
+
 #[test]
 fn master_refuses_a_bad_set_from_the_headers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -398,11 +426,11 @@ fn calibrate_uses_the_bias_only_without_a_dark() {
     let r = calibrate(&env.ctx(&work), &cfg(), &with_dark, &opts, &tmp.path().join("a"), OutputFormat::Fits).unwrap();
     assert_eq!(r.frames[0].calstat, "BD", "the dark removes the bias too");
     let (_, _, a) = read_plane(&r.frames[0].output, tmp.path());
-    assert!(a.iter().all(|v| (*v - 900.0).abs() < 1e-3), "light minus dark only");
+    assert!(a.iter().all(|v| (*v - 900.0 / 65535.0).abs() < 1e-6), "light minus dark only");
     let k = keys(&r.frames[0].output);
     assert_eq!(k["CALSTAT"], "BD");
     assert_eq!(k["IMAGETYP"], "Light Frame");
-    assert_eq!(k["SLM_CSCL"].parse::<f64>().unwrap(), 1.0, "a float light is not scaled");
+    assert_eq!(k["SLM_CSCL"].parse::<f64>().unwrap(), 65535.0, "a float light in counts is brought to 0-1");
     assert_eq!(k["SLM_LCV"], starloom::calibration_library::LIGHT_CAL_VERSION.to_string());
     assert!(!k.contains_key("SLM_CHPX"), "a dark with no spread gives no hot-pixel map, so no card");
     assert!(r.warnings.iter().any(|w| w.starts_with("Hot-pixel correction skipped")), "{:?}", r.warnings);
@@ -414,7 +442,7 @@ fn calibrate_uses_the_bias_only_without_a_dark() {
     let r = calibrate(&env.ctx(&work), &cfg(), &bias_only, &opts, &tmp.path().join("b"), OutputFormat::Fits).unwrap();
     assert_eq!(r.frames[0].calstat, "B");
     let (_, _, b) = read_plane(&r.frames[0].output, tmp.path());
-    assert!(b.iter().all(|v| (*v - 950.0).abs() < 1e-3), "light minus bias");
+    assert!(b.iter().all(|v| (*v - 950.0 / 65535.0).abs() < 1e-6), "light minus bias");
     assert!(!keys(&r.frames[0].output).contains_key("SLM_CHPX"), "no dark, no cosmetic pass");
 
     // The entry records the product and the raw light's facts.
@@ -691,7 +719,7 @@ fn a_bias_only_light_carries_slm_cbia_and_a_trimmed_mean_one_slm_ctrm() {
 }
 
 #[test]
-fn keep_mosaic_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
+fn calibrate_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -699,7 +727,7 @@ fn keep_mosaic_writes_the_calibrated_mosaic_beside_the_debayered_frame() {
     let lights = frames(&tmp.path().join("lights"), "Light", 2, 3000.0, 100.0, &cfa);
     let darks = write_f32(&tmp.path().join("dark.fits"), W, H, &(0..W * H).map(|i| 100.0 + 4.0 * noise(9, i)).collect::<Vec<_>>(), &[]);
     let g = [group(lights, Some(CalSource::Master(darks)), None, None)];
-    let opts = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
+    let opts = CalibratedLightOptions::default();
     let r = calibrate(&env.ctx(&work), &cfg(), &g, &opts, &tmp.path().join("out"), OutputFormat::Fits).unwrap();
     let out = tmp.path().join("out");
     let mut names = dir_entries(&out);
@@ -770,17 +798,17 @@ fn a_group_with_no_calibration_frame_is_excluded_not_refused() {
 }
 
 #[test]
-fn the_scale_divisor_is_65535_for_a_light_the_direct_reader_cannot_probe() {
+fn a_float_light_in_counts_is_divided_by_65535_however_it_is_stored() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
     let dark = write_f32(&tmp.path().join("dark.fits"), W, H, &vec![100.0; W * H], &[]);
     let plane: Vec<f32> = (0..W * H).map(|i| 1000.0 + 10.0 * noise(2, i)).collect();
-    // A plain 2-D float light: probe_bitpix reads -32, so no scaling.
+    // A plain 2-D float light in counts.
     let flat2d = write_f32(&tmp.path().join("light_2d.fits"), W, H, &plane, &[]);
-    // A plain 3-D light with one plane: the direct reader's probe does not take it, whatever its BITPIX says.
+    // A plain 3-D light with one plane.
     let flat3d = write_raw_fits(&tmp.path().join("light_3d.fits"), -32, &[W, H, 1], &f32_bytes(&plane));
-    // The same float light gzipped: a compressed file is read by its logical header (P2-R22).
+    // The same float light gzipped.
     let zipped = gzip_copy(&flat2d, &tmp.path().join("light_gz.fits.gz"));
     let divisor = |light: &PathBuf| {
         let g = [group(vec![light.clone()], Some(CalSource::Master(dark.clone())), None, None)];
@@ -788,9 +816,9 @@ fn the_scale_divisor_is_65535_for_a_light_the_direct_reader_cannot_probe() {
         let r = calibrate(&env.ctx(&work), &cfg(), &g, &CalibratedLightOptions::default(), &tmp.path().join(format!("out_{name}")), OutputFormat::Fits).unwrap();
         keys(&r.frames[0].output)["SLM_CSCL"].parse::<f64>().unwrap()
     };
-    assert_eq!(divisor(&flat2d), 1.0);
-    assert_eq!(divisor(&flat3d), 65535.0, "Athenaeum keeps the historic divisor where probe_bitpix has no answer");
-    assert_eq!(divisor(&zipped), 1.0, "a gzipped float light keeps its logical depth");
+    assert_eq!(divisor(&flat2d), 65535.0);
+    assert_eq!(divisor(&flat3d), 65535.0);
+    assert_eq!(divisor(&zipped), 65535.0);
 }
 
 #[test]
@@ -831,7 +859,9 @@ fn a_flat_master_precalibrated_with_a_master_bias_equals_the_engine_with_that_fr
     let out = tmp.path().join("flat.fits");
     let precal = FlatPrecalSource::Master(bias);
     build_master(&env.ctx(&work), &cfg(), MasterKind::Flat, &flats, Some(&precal), None, &out, OutputFormat::Fits).unwrap();
-    let want = engine_flat(&env, &flats, &FlatPrecal::MasterFrame { data: bias_plane, width: W, height: H }, tmp.path());
+    let scale = SampleScale { full: 65535.0, reader_full: 65535.0, file_full: Some(65535.0), counts: 65535.0, told: Told::PixelsCounts, shift: 0, ceiling: None };
+    let precal_frame = FlatPrecal::MasterFrame { data: bias_plane, width: W, height: H, scale };
+    let want = engine_flat(&env, &flats, &precal_frame, tmp.path());
     assert_eq!(bits(&read_plane(&out, tmp.path()).2), bits(&want), "the master is the engine's, pre-calibrated with the frame");
     let bare = tmp.path().join("bare.fits");
     build_master(&env.ctx(&work), &cfg(), MasterKind::Flat, &flats, None, None, &bare, OutputFormat::Fits).unwrap();
@@ -1066,7 +1096,7 @@ fn a_master_dark_shared_by_two_groups_is_measured_and_warned_about_once() {
 /// Writes a calibrated mono frame of the 150-star fixture (768 x 512) with `cards`.
 fn star_frame(dir: &Path, name: &str, seed: u64, cards: &[Card]) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    let (data, w, h) = starloom::test_support::fixture_field(seed, 1.0, 0.002);
+    let (data, w, h) = starloom::test_support::moffat_fixture_field(seed, 1.0, 0.002);
     write_f32(&dir.join(name), w, h, &data, cards)
 }
 
@@ -1093,12 +1123,15 @@ fn measure_writes_one_csv_row_per_frame_and_channel_with_the_fixed_columns() {
     let optics = [real_card("XPIXSZ", 3.76), real_card("FOCALLEN", 1000.0)];
     let mut frames = star_frames(&tmp.path().join("cal"), 3, &optics);
     // One debayered frame: three planes, three rows.
-    let (a, w, h) = starloom::test_support::fixture_field(20, 1.0, 0.002);
-    let (b, _, _) = starloom::test_support::fixture_field(21, 1.0, 0.002);
-    let (c, _, _) = starloom::test_support::fixture_field(22, 1.0, 0.002);
-    let all: Vec<f32> = [a, b, c].concat();
+    let (a, w, h) = starloom::test_support::moffat_fixture_field(20, 1.0, 0.002);
+    let (b, _, _) = starloom::test_support::moffat_fixture_field(21, 1.0, 0.002);
+    let (c, _, _) = starloom::test_support::moffat_fixture_field(22, 1.0, 0.002);
+    let all: Vec<f32> = [a.clone(), b, c].concat();
     let rgb = tmp.path().join("cal").join("c_Light_0003_d.fits");
     write_fits_f32(&rgb, w, h, 3, &all, &optics).unwrap();
+    // The mosaic `calibrate` keeps beside it: Measure reads it.
+    let cfa = [str_card("BAYERPAT", "RGGB"), int_card("XBAYROFF", 0), int_card("YBAYROFF", 0)];
+    write_f32(&tmp.path().join("cal").join("c_Light_0003.fits"), w, h, &a, &cfa);
     frames.push(rgb);
 
     let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
@@ -1117,12 +1150,11 @@ fn measure_writes_one_csv_row_per_frame_and_channel_with_the_fixed_columns() {
         assert!((arcsec - px * scale).abs() <= 1e-9 * arcsec.abs().max(1.0), "{px} {arcsec}");
         assert_eq!(r[16], "true");
     }
-    // The per-plane star fits and, under the default `auto` profile, the first-pass spills are in place.
+    // The per-plane star fits are in place.
     for f in &frames {
         assert!(athf_path(&work, f, 0).is_file());
-        assert!(pass1_path(&work, f).is_file());
     }
-    assert!(athf_path(&work, frames.last().unwrap(), 2).is_file());
+    assert!(!athf_path(&work, frames.last().unwrap(), 2).exists(), "only the frame's one list (.p0) is written");
     let manifest = Manifest::load(&work).unwrap();
     let entry = manifest.entry(Stage::Measure).unwrap();
     assert_eq!(entry.inputs.len(), 4);
@@ -1146,13 +1178,11 @@ fn measure_json_round_trips_the_frame_measurements_bit_for_bit_and_refolds_on_re
     for (a, b) in back.frames.iter().zip(&report.frames) {
         let (a, b) = (a.measurement.as_ref().unwrap(), b.measurement.as_ref().unwrap());
         for (ca, cb) in a.channels.iter().zip(&b.channels) {
-            assert_eq!(ca.fwhm_px.to_bits(), cb.fwhm_px.to_bits());
+            assert_eq!(ca.fwhm_px.map(f64::to_bits), cb.fwhm_px.map(f64::to_bits));
             assert_eq!(ca.psf_signal_weight.to_bits(), cb.psf_signal_weight.to_bits());
             assert_eq!(ca.tflux.to_bits(), cb.tflux.to_bits());
         }
     }
-    assert_eq!(back.group_beta.map(f64::to_bits), report.group_beta.map(f64::to_bits));
-    assert!(report.group_beta.is_some(), "the auto profile resolves a group beta");
 
     let manifest = Manifest::load(&work).unwrap();
     let sources = source_facts(&manifest, &frames).unwrap();
@@ -1171,7 +1201,7 @@ fn measure_json_round_trips_the_frame_measurements_bit_for_bit_and_refolds_on_re
     // every read; the stored value stays as the module made it.
     let mut floored = back.clone();
     let stored = floored.frames[0].measurement.as_mut().unwrap();
-    assert!(stored.channels[0].stars_fitted > 0 && stored.channels[0].aperture_correction.is_some());
+    assert!(stored.channels[0].stars_fitted > 0.0 && stored.channels[0].aperture_correction.is_some());
     stored.channels[0].aperture_correction = None;
     let tflux = stored.channels[0].tflux;
     let folded = finish(&floored, &c, &sources);
@@ -1260,28 +1290,6 @@ fn measure_takes_the_exposure_of_the_raw_light() {
 }
 
 #[test]
-fn a_moffat_8_measure_runs_one_pass_at_beta_8() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = star_frames(&tmp.path().join("cal"), 3, &[]);
-    let mut c = cfg();
-    c.measurement.psf_model = PsfModel::Moffat(8.0);
-    let report = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    assert_eq!(report.group_beta, None, "no group beta: one pass at a fixed profile");
-    assert_eq!(report.resolved_group_beta(), Some(8.0));
-    for f in &report.frames {
-        assert!(f.measurement.as_ref().unwrap().channels.iter().all(|c| c.beta == 8.0));
-    }
-    for frame in &frames {
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() > 20 && fits.iter().all(|s| s.beta == 8.0), "{} fits", fits.len());
-        assert!(!pass1_path(&work, frame).exists(), "a fixed profile spills no first pass");
-    }
-    assert!(!measure_dir(&work).join("pass1").exists());
-}
-
-#[test]
 fn finish_with_another_weight_mode_changes_weights_and_not_measurements() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
@@ -1360,70 +1368,7 @@ fn measure_refuses_an_xisf_frame_with_the_reason() {
 // ---------------------------------------------------------------------------------------------------------------
 
 use starloom::stacking::measure::FrameMeasurement;
-use starloom::stacking::pass1_artifact::read_pass1_head;
-use starloom::test_support::{add_noise, moffat_field, MoffatStar};
-
-/// A calibrated mono frame of 30 round Moffat stars of FWHM 4 px and exponent `beta` (480 x 400), with `cards`.
-fn moffat_frame(path: &Path, beta: f64, seed: u64, cards: &[Card]) -> PathBuf {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let alpha = 4.0 / (2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt());
-    let stars: Vec<MoffatStar> = (0..30)
-        .map(|i| MoffatStar {
-            x: 60.0 + (i % 6) as f64 * 70.0 + 0.3,
-            y: 60.0 + (i / 6) as f64 * 60.0 + 0.6,
-            amp: 0.04 + 0.01 * i as f64,
-            alpha_x: alpha,
-            alpha_y: alpha,
-            theta: 0.0,
-        })
-        .collect();
-    let mut data = moffat_field(480, 400, &stars, beta, 0.08);
-    add_noise(&mut data, 0.002, seed);
-    write_f32(path, 480, 400, &data, cards)
-}
-
-/// The lower median of `values`, spelled out (Athenaeum's rule for the group beta).
-fn lower_median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    sorted[(sorted.len() - 1) / 2]
-}
-
-#[test]
-fn the_group_beta_is_the_lower_median_of_the_first_passes_and_every_fit_is_made_at_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames: Vec<PathBuf> = [2.5, 3.5, 5.0, 7.0]
-        .iter()
-        .enumerate()
-        .map(|(k, &beta)| moffat_frame(&tmp.path().join("cal").join(format!("c_Light_{k:04}.fits")), beta, 30 + k as u64, &[]))
-        .collect();
-    let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
-
-    // Each frame's own beta, as the first pass found it.
-    let own: Vec<f64> = frames.iter().flat_map(|f| read_pass1_head(&pass1_path(&work, f)).unwrap().beta_own).collect();
-    assert_eq!(own.len(), 4);
-    assert!(own.windows(2).all(|w| w[0] + 0.2 < w[1]), "the frames' own betas are apart: {own:?}");
-    // Four values: the lower median is the second, never the upper one (the third) or their mean.
-    let expected = lower_median(&own);
-    assert_eq!(expected.to_bits(), own[1].to_bits());
-
-    let gb = report.group_beta.expect("the auto profile resolves a group beta");
-    assert_eq!(gb.to_bits(), expected.to_bits(), "group beta {gb}, own betas {own:?}");
-    assert_eq!(report.resolved_group_beta().map(f64::to_bits), Some(expected.to_bits()));
-    assert!(own.iter().any(|b| b.to_bits() != gb.to_bits()), "the group beta is not every frame's own");
-
-    // Every channel and every accepted fit of the second pass was made at it (the `.athf` holds each number as an f32).
-    for (f, frame) in report.frames.iter().zip(&frames) {
-        for c in &f.measurement.as_ref().unwrap().channels {
-            assert_eq!(c.beta.to_bits(), gb.to_bits(), "{}", frame.display());
-        }
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() >= 15, "{} fits", fits.len());
-        assert!(fits.iter().all(|s| s.beta as f32 == gb as f32), "{}", frame.display());
-    }
-}
+use starloom::test_support::add_noise;
 
 /// The weight keyword of the calibrated frame as `SSWEIGHT` (one per frame).
 fn weighted_frames(dir: &Path, weights: &[f64]) -> Vec<PathBuf> {
@@ -1477,26 +1422,34 @@ fn gain_given_wins_over_a_header_gain() {
     let c = cfg();
     let snr = |work: &Path| stars_column(&work.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
 
-    // The reference: no header gain, --gain 0.5.
+    // The reference: no header gain, --gain 16000 e-/unit (a 0.25 e-/ADU camera's gain on a 65535-unit scale).
     let plain = star_frames(&tmp.path().join("plain"), 2, &[]);
     let (env_a, work_a) = (Env::new(), tmp.path().join("work_a"));
-    measure(&env_a.ctx(&work_a), &c, &plain, Some(0.5), true).unwrap();
-    // The header says 2 x 0.5 = 1.0 e-/unit; --gain 0.5 must still be the gain the frames are measured with.
-    let headed = star_frames(&tmp.path().join("headed"), 2, &[real_card("EGAIN", 2.0), real_card("SLM_CSCL", 0.5)]);
+    measure(&env_a.ctx(&work_a), &c, &plain, Some(16_000.0), true).unwrap();
+    // The header says 0.5 x 65535 = 32767.5 e-/unit; --gain 16000 must still be the gain the frames are measured with.
+    let headed = star_frames(&tmp.path().join("headed"), 2, &[real_card("EGAIN", 0.5), real_card("SLM_CSCL", 65535.0)]);
     let (env_b, work_b) = (Env::new(), tmp.path().join("work_b"));
-    measure(&env_b.ctx(&work_b), &c, &headed, Some(0.5), true).unwrap();
-    assert_eq!(snr(&work_b), snr(&work_a), "--gain 0.5 over a header gain of 1.0");
-    // Without --gain the header's 1.0 is used, and the SNR is another.
+    measure(&env_b.ctx(&work_b), &c, &headed, Some(16_000.0), true).unwrap();
+    assert!(snr(&work_a).len() > 50, "the star CSV has rows: {}", snr(&work_a).len());
+    assert_eq!(snr(&work_b), snr(&work_a), "--gain 16000 over a header gain of 32767.5");
+    // Without --gain the header's is used, and the SNR is another.
     let (env_c, work_c) = (Env::new(), tmp.path().join("work_c"));
     measure(&env_c.ctx(&work_c), &c, &headed, None, true).unwrap();
     assert_ne!(snr(&work_c), snr(&work_a));
 }
 
-/// A frame of the 150-star fixture's size with only the first `n` of its stars: too few for an aperture correction.
-fn sparse_frame(path: &Path, n: usize, seed: u64) -> PathBuf {
+/// A frame of the fixture's size whose list is MEASURED (ten or more voters) but whose aperture correction has fewer than
+/// five qualifying stars: four isolated stars and eight close pairs (15 px apart, so no star of a pair is isolated), all
+/// Moffat beta 4. Its plane is at floor (i).
+fn sparse_frame(path: &Path, seed: u64) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let stars: Vec<(f64, f64, f64)> = grid_stars().into_iter().take(n).collect();
-    let mut data = starloom::test_support::gaussian_field(768, 512, &stars, 1.8, 0.08);
+    let mut stars: Vec<(f64, f64, f64)> = vec![(80.3, 90.6, 0.25), (690.4, 420.2, 0.3), (400.7, 60.1, 0.22), (90.5, 430.9, 0.28)];
+    for k in 0..8 {
+        let (x, y) = (170.0 + (k % 4) as f64 * 130.0, 160.0 + (k / 4) as f64 * 150.0);
+        stars.push((x + 0.3, y + 0.6, 0.2 + 0.02 * k as f64));
+        stars.push((x + 15.3, y + 0.2, 0.18 + 0.02 * k as f64));
+    }
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &stars, 4.24, 4.0, 0.08);
     add_noise(&mut data, 0.002, seed);
     write_f32(path, 768, 512, &data, &[])
 }
@@ -1504,7 +1457,7 @@ fn sparse_frame(path: &Path, n: usize, seed: u64) -> PathBuf {
 /// A measured group of 4 full frames and one sparse frame (last): its plane is at the fit-call floor.
 fn group_with_a_floored_plane(tmp: &Path, env: &Env, work: &Path, c: &AlgorithmConfig) -> (Vec<PathBuf>, MeasureReport) {
     let mut frames = star_frames(&tmp.join("cal"), 4, &[]);
-    frames.push(sparse_frame(&tmp.join("cal").join("c_Light_0004.fits"), 6, 99));
+    frames.push(sparse_frame(&tmp.join("cal").join("c_Light_0004.fits"), 99));
     let report = measure(&env.ctx(work), c, &frames, None, false).unwrap();
     (frames, report)
 }
@@ -1604,28 +1557,6 @@ fn frames_are_taken_in_the_order_of_their_dates_and_the_undated_go_last() {
     let (_, rows) = read_csv(&measure_dir(&work).join("measure.csv"));
     let csv_files: Vec<String> = rows.iter().map(|r| name(Path::new(&r[0]))).collect();
     assert_eq!(csv_files, expected);
-}
-
-#[test]
-fn a_moffat_4_measure_runs_one_pass_at_beta_4() {
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let work = tmp.path().join("work");
-    let frames = star_frames(&tmp.path().join("cal"), 3, &[]);
-    let mut c = cfg();
-    c.measurement.psf_model = PsfModel::Moffat4;
-    let report = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    assert_eq!(report.group_beta, None, "one pass at a fixed profile has no group beta");
-    assert_eq!(report.resolved_group_beta(), Some(4.0));
-    for f in &report.frames {
-        assert!(f.measurement.as_ref().unwrap().channels.iter().all(|c| c.beta == 4.0));
-    }
-    for frame in &frames {
-        let fits = read_fits(&athf_path(&work, frame, 0)).unwrap();
-        assert!(fits.len() > 20 && fits.iter().all(|s| s.beta == 4.0), "{} fits", fits.len());
-        assert!(!pass1_path(&work, frame).exists());
-    }
-    assert!(!measure_dir(&work).join("pass1").exists());
 }
 
 /// A measured group of 4 frames and its sources.
@@ -1789,7 +1720,8 @@ fn field_frame(path: &Path, stars: &[(f64, f64, f64)], dx: f64, dy: f64, gain: f
 fn field_frame_sky(path: &Path, stars: &[(f64, f64, f64)], dx: f64, dy: f64, gain: f64, seed: u64, cards: &[Card], sky: f64) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let moved: Vec<(f64, f64, f64)> = stars.iter().map(|&(x, y, a)| (x + dx, y + dy, a * gain)).collect();
-    let mut data = starloom::test_support::gaussian_field(768, 512, &moved, 1.8, sky as f32);
+    // Moffat stars of beta 4 (FWHM 4.24, the Gaussian's): a Gaussian star does not vote (spec 4.5) and the common set reads voters.
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &moved, 4.24, 4.0, sky as f32);
     starloom::test_support::add_noise(&mut data, 0.002, seed);
     write_f32(path, 768, 512, &data, cards)
 }
@@ -1856,6 +1788,72 @@ fn register_recovers_the_injected_shifts() {
     assert_eq!(again, report.weights);
 }
 
+/// A reference outside the frames is measured on the fly with the stack's Measure options (a feature, README): it
+/// registers with no star list of its own in the working folder, and none is written there for it.
+/// Task 13x (Task 12 review, finding 1): an outside reference that shares a stack frame's file stem is still the OUTSIDE
+/// file. `register` decides on the frame's identity (`ref_idx`), never on a list existing at the stem: the stars come
+/// from measuring the outside file, the stack frame's own list is read for that frame alone and is left as it was.
+#[test]
+fn an_outside_reference_with_a_stack_frames_stem_is_measured_not_read_from_the_frames_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
+    // The same stem as frame 0, another folder, the field one pixel away from the unshifted one.
+    let outside = field_frame(&tmp.path().join("elsewhere").join("c_Light_0000.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &[]);
+    assert_ne!(outside, frames[0]);
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let list_of_frame_0 = std::fs::read(athf_path(&work, &frames[0], 0)).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside.clone()), &c, false).unwrap();
+
+    assert_eq!(report.transforms.reference, outside);
+    let (cx, cy) = (384.0, 256.0);
+    for (k, row) in report.transforms.frames.iter().enumerate() {
+        assert!(row.ok, "{:?}", row.error);
+        let (x, y) = row.map.as_ref().unwrap().forward_exact(cx, cy);
+        // Against frame 0's own list every frame would land on frame 0's field and frame 0 on the identity.
+        let (dx, dy) = (SHIFTS[k].0 - 1.0, SHIFTS[k].1 - 1.0);
+        assert!((x - (cx - dx)).abs() < 0.05 && (y - (cy - dy)).abs() < 0.05, "frame {k}: ({x}, {y})");
+    }
+    let row0 = report.transforms.frames[0].map.as_ref().unwrap().forward_exact(cx, cy);
+    assert!(row0 != (cx, cy), "frame 0 got the identity: it was registered onto its own list");
+    assert_eq!(std::fs::read(athf_path(&work, &frames[0], 0)).unwrap(), list_of_frame_0, "the outside file wrote nothing into the frames' folder");
+}
+
+/// Task 13x (Task 12 review, nit): a pinned reference that Measure left out is told Measure's own reason, never "run
+/// measure first": measure ran. A frame with no measurement at all is refused by the pin itself with that reason; a frame
+/// measure measured but left out, whose list is gone, is told so by the missing list's error.
+#[test]
+fn a_pinned_reference_that_measure_left_out_is_told_measures_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+
+    // No measurement: the pin names the frame and Measure's reason.
+    let mut refused = measured.clone();
+    refused.frames[3].measurement = None;
+    refused.frames[3].weight = None;
+    refused.frames[3].included = false;
+    refused.frames[3].reason = Some("measure failed: boom".to_string());
+    let err = format!("{:#}", register(&env.ctx(&work), &frames, &refused, &ReferenceChoice::File(frames[3].clone()), &c, false).unwrap_err());
+    assert!(err.contains("the named reference frame") && err.contains("c_Light_0003.fits is excluded: measure failed: boom"), "{err}");
+    assert!(!err.contains("run measure first"), "{err}");
+
+    // Measured but left out, and its list is not there: the error carries the reason.
+    let mut left_out = measured.clone();
+    left_out.frames[3].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
+    let mut selective = c.clone();
+    selective.selection.min_stars = Some(10);
+    std::fs::remove_file(athf_path(&work, &frames[3], 0)).unwrap();
+    let err = format!("{:#}", register(&env.ctx(&work), &frames, &left_out, &ReferenceChoice::File(frames[3].clone()), &selective, false).unwrap_err());
+    assert!(err.contains("c_Light_0003.fits") && err.contains("measure left the frame out (2 stars below 10)"), "{err}");
+    assert!(!err.contains("run measure first"), "{err}");
+}
+
 #[test]
 fn register_accepts_a_reference_outside_the_frames() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1882,6 +1880,7 @@ fn register_accepts_a_reference_outside_the_frames() {
         assert!(!(x == cx && y == cy), "frame {k} got the identity");
     }
     assert!(!report.transforms.frames.iter().any(|t| t.file == outside));
+    assert!(!athf_path(&work, &outside, 0).exists(), "the reference's list is not written into the frames' folder");
 
     // The registered frames: one per frame, in the reference's grid, with the reference's world coordinates, never the
     // frame's own, and the stars where the reference has them.
@@ -1932,7 +1931,7 @@ fn register_auto_picks_the_best_weighted_frame_and_skips_floored_ones() {
     assert_eq!((x, y), (12.5, 40.25));
 
     // Take the brightest frame out of the selection (too few stars) and the next in weight wins.
-    measured.frames[0].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    measured.frames[0].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &selective, false).unwrap();
@@ -1995,7 +1994,7 @@ fn current_weights_refuses_a_newly_included_frame_without_a_transform() {
 
     // `register` runs under a selection that leaves frame 2 out (too few stars there).
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let report = register(&env.ctx(&work), &frames, &tampered, &ReferenceChoice::File(frames[0].clone()), &selective, false).unwrap();
@@ -2038,7 +2037,7 @@ fn a_named_reference_the_selection_cuts_is_forced_into_the_stack() {
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
     // Frame 2 has too few stars for the selection below, and is named the reference.
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
 
@@ -2101,15 +2100,15 @@ fn a_named_reference_under_the_weight_floor_stays_and_an_auto_reference_does_not
 /// Shifts every star of a frame's own `.athf` by half a pixel in x.
 fn doctor_fits(work: &Path, frame: &Path) {
     let path = athf_path(work, frame, 0);
-    let mut fits = read_fits(&path).unwrap();
-    for f in &mut fits {
+    let mut artifact = read_fits(&path).unwrap();
+    for f in &mut artifact.fits {
         f.x += 0.5;
     }
-    starloom::stacking::fits_artifact::write_fits(&path, &fits).unwrap();
+    starloom::stacking::fits_artifact::write_fits(&path, artifact.whole, &artifact.fits).unwrap();
 }
 
 #[test]
-fn registration_reads_measures_fits_for_a_one_plane_group_and_detects_for_any_other() {
+fn registration_reads_every_frames_stored_list_whatever_the_plane_count() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let work = tmp.path().join("work");
@@ -2138,19 +2137,34 @@ fn registration_reads_measures_fits_for_a_one_plane_group_and_detects_for_any_ot
     let d = moved(clean[1], ref_doctored[1]);
     assert!((0.3..0.7).contains(&d), "frame 1 moved {d} px against a doctored reference");
 
-    // One frame of the group with a second plane switches the whole group to detection (Athenaeum reuses the fits only
-    // when the group's stage-one planes are 1): the doctored fits are not read, though frame 3 is still one plane.
+    // A frame of the group with a second plane does not switch the group to anything: every frame's stars are its
+    // stored list (an OSC frame carries the one list on every plane), so the doctored lists are read as before.
     let _ = std::fs::remove_dir_all(measure_dir(&work));
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    doctor_fits(&work, &frames[3]);
     doctor_fits(&work, &frames[0]);
     let mut mixed = measured.clone();
     let extra = mixed.frames[5].measurement.as_ref().unwrap().channels[0].clone();
     mixed.frames[5].measurement.as_mut().unwrap().channels.push(extra);
-    let by_detection = centre_maps(&register(&env.ctx(&work), &frames, &mixed, &reference, &c, false).unwrap());
-    for k in 1..5 {
-        assert!(moved(clean[k], by_detection[k]) < 0.05, "frame {k} moved {} px", moved(clean[k], by_detection[k]));
-    }
+    let by_list = centre_maps(&register(&env.ctx(&work), &frames, &mixed, &reference, &c, false).unwrap());
+    let d = moved(clean[1], by_list[1]);
+    assert!((0.3..0.7).contains(&d), "frame 1 moved {d} px against a doctored reference list, a second plane or not");
+}
+
+#[test]
+fn a_frame_without_its_star_list_cannot_be_registered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"));
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let reference = ReferenceChoice::File(frames[0].clone());
+    // No detection stands in for a missing list: the frame's row says why, the reference is still registered.
+    std::fs::remove_file(athf_path(&work, &frames[3], 0)).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &reference, &c, false).unwrap();
+    let row = &report.transforms.frames[3];
+    assert!(!row.ok && row.error.as_deref().unwrap_or("").contains("no readable star list"), "{row:?}");
+    assert!(report.transforms.frames.iter().enumerate().all(|(k, t)| k == 3 || t.ok));
 }
 
 #[test]
@@ -2244,7 +2258,7 @@ fn the_reweigh_writes_the_common_set_terms_and_the_weights_of_the_members_only()
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
     // Frame 4 is out of the selection, so it is no member.
     let mut tampered = measured.clone();
-    tampered.frames[4].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[4].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = c.clone();
     selective.selection.min_stars = Some(10);
     let sources = source_facts(&Manifest::load(&work).unwrap(), &frames).unwrap();
@@ -2260,7 +2274,8 @@ fn the_reweigh_writes_the_common_set_terms_and_the_weights_of_the_members_only()
             continue;
         }
         let ch = &f.measurement.as_ref().unwrap().channels[0];
-        assert_eq!(ch.common_stars, Some(set));
+        // all the set but the stars near the frame's edge, whose ring at the pair's step leaves the plane
+        assert!(ch.common_stars.is_some_and(|n| n <= set && 10 * n > 9 * set), "{:?} of {set}", ch.common_stars);
         let (tflux, tmean) = (ch.common_tflux.unwrap(), ch.common_tmean_flux.unwrap());
         assert!(tflux > 0.0 && tmean > 0.0);
         // The PSF terms are the ones the common flux gives, in the channel's own units.
@@ -2367,7 +2382,7 @@ fn normalize_writes_one_athln_per_frame_that_reads_back() {
     assert_eq!(report.status, NormalizeStatus::Ran);
     assert_eq!(report.frames.len(), 6);
     let dir = ln_dir(&work);
-    assert!(dir.join("reference.fits").is_file() && dir.join("reference-saturation.fits").is_file() && dir.join("normalize.json").is_file());
+    assert!(dir.join("reference.fits").is_file() && dir.join("normalize.json").is_file());
     assert!(!tmp.path().join("work").join("ln.part").exists());
     assert!(report.anchor.is_some());
     // Star amplitudes carry the gains and the sky does not, so the global normalization leaves them alone and the LN
@@ -2388,14 +2403,13 @@ fn normalize_writes_one_athln_per_frame_that_reads_back() {
         assert_eq!(row.scale_source.as_deref(), Some("seeds"));
     }
     assert_eq!(report.scale_px.is_some(), true);
-    assert_eq!(report.k.len(), 1);
     // The report reads back, and the stage left its entry with every product present.
     let back = NormalizeReport::read(&dir.join("normalize.json")).unwrap();
     assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&report).unwrap());
     let manifest = Manifest::load(&work).unwrap();
     let entry = manifest.entry(Stage::Normalize).unwrap();
     assert_eq!(entry.inputs.len(), 6);
-    assert_eq!(entry.products.len(), 2 + 6 + 1);
+    assert_eq!(entry.products.len(), 1 + 6 + 1, "the reference, a grid per frame, the report");
     assert!(entry.products.iter().all(|p| p.exists()));
 }
 
@@ -2434,28 +2448,6 @@ fn normalize_runs_when_local_is_enabled_or_rejection_is_local_and_is_skipped_oth
 }
 
 #[test]
-fn normalize_with_a_moffat_beta_in_local_runs() {
-    use starloom::stacking::psf_signal::PsfModel;
-    let tmp = tempfile::tempdir().unwrap();
-    let env = Env::new();
-    let mut c = cfg();
-    let (work, frames, measured, registered) = registered_field(tmp.path(), &env, &c, &[1.0; 6], &no_cards());
-    // The wire spells it `{"moffat": 3.0}`.
-    c.normalization.local = serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 } })).unwrap();
-    assert_eq!(c.normalization.local.psf_model, PsfModel::Moffat(3.0));
-    let report = normalize(&env.ctx(&work), &frames, &measured, &registered, &c).unwrap();
-    assert_eq!(report.status, NormalizeStatus::Ran);
-    assert_eq!(report.frames.iter().filter(|f| f.status == FrameStatus::Normalized).count(), 6);
-    // The reference is fitted at the caller's β, not the group's.
-    assert_eq!(report.reference_beta, Some(3.0));
-    let group_beta = measured.resolved_group_beta().unwrap();
-    assert!((group_beta - 3.0).abs() > 1e-6, "the group beta {group_beta} must differ for the test to tell");
-    // Under `auto` it is the group's.
-    let auto = normalize(&env.ctx(&work), &frames, &measured, &registered, &cfg()).unwrap();
-    assert_eq!(auto.reference_beta.map(f64::to_bits), Some(group_beta.to_bits()));
-}
-
-#[test]
 fn normalize_records_the_ln_members_the_weights_picked() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
@@ -2472,11 +2464,6 @@ fn normalize_records_the_ln_members_the_weights_picked() {
     // Equal skies, so the sky penalty ranks by weight alone.
     assert_eq!(report.reference_members, [frames[4].clone(), frames[2].clone(), frames[5].clone()]);
     assert_eq!(report.anchor.as_ref(), Some(&frames[4]));
-    // The calibration sample is the registration reference first, then one frame per weight bin.
-    assert_eq!(report.calibration_frames.len(), 6);
-    assert_eq!(report.calibration_frames[0], frames[0]);
-    assert_eq!(report.k.len(), 1);
-    assert!(report.k[0] > 0.9 && report.k[0] < 1.1, "{:?}", report.k);
 
     // Another weight order gives other members: the stage reads the weights it is run with (P2-R21).
     let mut flipped = c.clone();
@@ -2551,7 +2538,7 @@ fn an_off_outcome_replaces_an_earlier_runs_sidecars_and_stack_then_stacks_on_the
     let off = normalize(&env.ctx(&work), &frames, &measured, &registered, &few).unwrap();
     assert_eq!(off.status, NormalizeStatus::Off);
     assert!(frames.iter().all(|f| !athln_path(&work, f).exists()), "an earlier run's sidecar is left");
-    assert!(!ln_dir(&work).join("reference.fits").exists() && !ln_dir(&work).join("reference-saturation.fits").exists());
+    assert!(!ln_dir(&work).join("reference.fits").exists());
     assert_only_the_off_report(&work);
 
     // `stack` reads the report from the folder and stacks the whole group on the global normalization, rather than
@@ -3118,7 +3105,7 @@ fn the_warnings_the_weights_send_to_progress_are_in_the_report_too() {
     // Frame 2 is cut by the selection and named the registration reference: `current_weights` keeps it, and says so to
     // the progress sink alone.
     let mut tampered = measured.clone();
-    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2;
+    tampered.frames[2].measurement.as_mut().unwrap().channels[0].stars_fitted = 2.0;
     let mut selective = ln_off(c);
     selective.selection.min_stars = Some(10);
     let registered = register(&env.ctx(&work), &frames, &tampered, &ReferenceChoice::File(frames[2].clone()), &selective, false).unwrap();
@@ -3457,28 +3444,32 @@ fn osc_cfg(bayer: bool) -> AlgorithmConfig {
 }
 
 #[test]
-fn bayer_drizzle_without_mosaics_is_refused_with_the_flag_to_use() {
+fn bayer_drizzle_without_mosaics_is_refused_naming_calibrate() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let g = [raw_group(&tmp.path().join("raw"), 4, true)];
-    // The run is made with no Bayer drizzle, so calibrate keeps no mosaic.
+    // The run is made with no Bayer drizzle; calibrate keeps the mosaics all the same (Measure reads them).
     let work = tmp.path().join("work");
     let ran = run(&env.ctx(&work), &g, &osc_cfg(false), &ReferenceChoice::Auto, &tmp.path().join("out"), OutputFormat::Fits).unwrap();
     let names = dir_entries(&calibrated_dir(&work));
-    assert!(names.iter().all(|n| n.ends_with("_d.fits")), "no mosaic was kept: {names:?}");
+    assert_eq!(names.len(), 8, "a mosaic beside each debayered frame: {names:?}");
     assert_eq!(ran.stack.drizzle.as_ref().unwrap().stats.out_width, 1536, "the plain drizzle ran");
 
-    // A stack that asks for the Bayer drizzle is refused before it reads a pixel, and names the flag.
+    // Mosaics a user deleted by hand: a stack that asks for the Bayer drizzle is refused before it reads a pixel, and
+    // names the command that writes them.
+    for n in names.iter().filter(|n| !n.ends_with("_d.fits")) {
+        std::fs::remove_file(calibrated_dir(&work).join(n)).unwrap();
+    }
     let frames: Vec<PathBuf> = ran.calibrate.frames.iter().map(|f| f.output.clone()).collect();
     let out = tmp.path().join("bayer-out");
     let err = stack_error(&env, &work, &osc_cfg(true), &frames, &ran.measure, &ran.register, None, &out);
-    assert!(err.contains("--keep-mosaic"), "{err}");
+    assert!(err.contains("starloom calibrate"), "{err}");
     assert!(!master_path(&out, OutputFormat::Fits).exists() && !out.join("master_drizzle2x.fits").exists());
     assert!(!work.join(".tmp").join("stack-rej").exists(), "no bitmap set was made");
 }
 
 #[test]
-fn run_keeps_the_mosaics_exactly_when_a_bayer_drizzle_wants_them_and_stacks_from_them() {
+fn run_keeps_the_mosaics_and_a_bayer_drizzle_stacks_from_them() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let g = [raw_group(&tmp.path().join("raw"), 4, true)];
@@ -3497,41 +3488,40 @@ fn run_keeps_the_mosaics_exactly_when_a_bayer_drizzle_wants_them_and_stacks_from
     let plain = stack(&env.ctx(&work), &osc_cfg(false), &frames, &ran.measure, &ran.register, None, &tmp.path().join("plain"), OutputFormat::Fits).unwrap();
     assert_ne!(all_planes_bits(&d.master), all_planes_bits(&plain.drizzle.unwrap().master));
 
-    // With the drizzle's Bayer option off no mosaic is kept.
+    // With the drizzle's Bayer option off the mosaics are kept all the same: Measure reads them.
     let work2 = tmp.path().join("work2");
     run(&env.ctx(&work2), &g, &osc_cfg(false), &ReferenceChoice::Auto, &tmp.path().join("out2"), OutputFormat::Fits).unwrap();
-    assert!(dir_entries(&calibrated_dir(&work2)).iter().all(|n| n.ends_with("_d.fits")));
+    assert_eq!(dir_entries(&calibrated_dir(&work2)).len(), 8);
 }
 
 #[test]
-fn a_plain_calibrate_removes_the_mosaics_an_earlier_one_kept_and_a_bayer_stack_is_refused() {
+fn a_plain_calibrate_replaces_the_mosaics_an_earlier_one_kept_with_its_own() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
     let g = [raw_group(&tmp.path().join("raw"), 4, true)];
     let work = tmp.path().join("work");
     let cal = work.join("calibrated");
     let c = osc_cfg(true);
-    let keep = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
-    calibrate(&env.ctx(&work), &c, &g, &keep, &cal, OutputFormat::Fits).unwrap();
+    let first_run = CalibratedLightOptions::default();
+    calibrate(&env.ctx(&work), &c, &g, &first_run, &cal, OutputFormat::Fits).unwrap();
     assert_eq!(dir_entries(&cal).len(), 8, "a mosaic beside each debayered frame: {:?}", dir_entries(&cal));
 
-    // The same lights calibrated again with another dark and no mosaic: the old calibration's mosaics are gone.
+    // The same lights calibrated again with another dark: the mosaics are the new calibration's, byte for byte what a
+    // clean folder gets from the second dark.
     let dark = write_f32(&tmp.path().join("dark-other.fits"), 768, 512, &(0..768 * 512).map(|i| 150.0 + 6.0 * noise(77, i)).collect::<Vec<_>>(), &[]);
     let again = [group(g[0].lights.clone(), Some(CalSource::Master(dark)), None, None)];
     let r = calibrate(&env.ctx(&work), &c, &again, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    let clean = tmp.path().join("clean");
+    calibrate(&env.ctx(&tmp.path().join("work-clean")), &c, &again, &CalibratedLightOptions::default(), &clean, OutputFormat::Fits).unwrap();
     let mut names = dir_entries(&cal);
     names.sort();
-    assert_eq!(names, ["c_Light_0000_d.fits", "c_Light_0001_d.fits", "c_Light_0002_d.fits", "c_Light_0003_d.fits"], "{names:?}");
+    assert_eq!(names.len(), 8, "{names:?}");
+    for k in 0..4 {
+        let name = format!("c_Light_{k:04}.fits");
+        let (got, want) = (bits(&read_plane(&cal.join(&name), tmp.path()).2), bits(&read_plane(&clean.join(&name), tmp.path()).2));
+        assert_eq!(got, want, "{name} is the second calibration's mosaic");
+    }
     assert!(r.warnings.iter().all(|w| !w.contains("mosaic")), "{:?}", r.warnings);
-
-    // A Bayer stack finds no mosaic for any frame (not another calibration's), and is refused naming the flag.
-    let frames: Vec<PathBuf> = r.frames.iter().map(|f| f.output.clone()).collect();
-    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
-    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
-    let out = tmp.path().join("out");
-    let err = stack_error(&env, &work, &c, &frames, &measured, &registered, None, &out);
-    assert!(err.contains("--keep-mosaic"), "{err}");
-    assert!(!out.join("master_drizzle2x.fits").exists());
 }
 
 #[test]
@@ -3544,7 +3534,7 @@ fn a_calibrate_that_keeps_mosaics_replaces_them_and_leaves_a_mosaic_of_another_n
     std::fs::create_dir_all(&cal).unwrap();
     // A file of the folder that is no mosaic of a frame this run writes stays.
     let other = write_f32(&cal.join("c_Other_0000.fits"), W, H, &vec![1.0; W * H], &[]);
-    let keep = CalibratedLightOptions { keep_mosaic: true, ..CalibratedLightOptions::default() };
+    let keep = CalibratedLightOptions::default();
     let c = osc_cfg(true);
     calibrate(&env.ctx(&work), &c, &g, &keep, &cal, OutputFormat::Fits).unwrap();
     let first = bits(&read_plane(&cal.join("c_Light_0000.fits"), tmp.path()).2);
@@ -3554,6 +3544,368 @@ fn a_calibrate_that_keeps_mosaics_replaces_them_and_leaves_a_mosaic_of_another_n
     let second = bits(&read_plane(&cal.join("c_Light_0000.fits"), tmp.path()).2);
     assert_ne!(first, second, "the mosaic is the second calibration's");
     assert!(other.is_file(), "a file that is no mosaic of this run's frames is not touched");
+}
+
+/// An empty report for the default config, written to `dir`.
+fn written_report(dir: &Path) -> PathBuf {
+    let path = dir.join("measure.json");
+    MeasureReport::new(cfg(), starloom::pipeline::versions::recorded_versions()).write(&path).unwrap();
+    path
+}
+
+/// Task 11c: `measure.json` lost its group beta, so its bytes changed and its version is 2; a 0.3.0 folder's version 1
+/// is refused with both versions named (the folder is measured again).
+#[test]
+fn a_measure_report_v1_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = written_report(tmp.path());
+    MeasureReport::read(&path).expect("a current report reads");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["version"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+    let text = format!("{:#}", MeasureReport::read(&path).unwrap_err());
+    assert!(text.contains("made by another starloom: starloom-measure version 1, this build reads 5"), "{text}");
+}
+
+/// The one yardstick has no group profile, so the report carries no such key.
+#[test]
+fn measure_report_v5_has_no_group_beta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = written_report(tmp.path());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.to_lowercase().contains("groupbeta") && !text.contains("group_beta"), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["version"], 5);
+    assert_eq!(starloom::pipeline::formats::MEASURE_REPORT_VERSION, 5);
+}
+
+#[test]
+fn the_pipeline_keeps_the_mosaic_of_every_debayered_osc_light() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 4, true)];
+    // No `keep_mosaic` and no Bayer drizzle: Measure needs the mosaic, so calibrate keeps it beside each debayered frame.
+    let cal = tmp.path().join("cal");
+    calibrate(&env.ctx(&tmp.path().join("work")), &osc_cfg(false), &g, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    let mut names = dir_entries(&cal);
+    names.sort();
+    assert_eq!(names.len(), 8, "{names:?}");
+    assert_eq!(names[..4], ["c_Light_0000.fits", "c_Light_0000_d.fits", "c_Light_0001.fits", "c_Light_0001_d.fits"], "{names:?}");
+    assert_eq!(read_frame_facts(&cal.join("c_Light_0000.fits")).unwrap().planes, Some(1));
+
+    // `run` keeps them too, with the drizzle's Bayer option off.
+    let work = tmp.path().join("work-run");
+    run(&env.ctx(&work), &g, &osc_cfg(false), &ReferenceChoice::Auto, &tmp.path().join("out"), OutputFormat::Fits).unwrap();
+    let mut names = dir_entries(&calibrated_dir(&work));
+    names.sort();
+    assert_eq!(names[..2], ["c_Light_0000.fits", "c_Light_0000_d.fits"], "{names:?}");
+
+    // With the debayer off the frame is its own mosaic: nothing more is written.
+    let off = CalibratedLightOptions { debayer_osc: false, ..CalibratedLightOptions::default() };
+    let plain = tmp.path().join("plain");
+    calibrate(&env.ctx(&tmp.path().join("work2")), &osc_cfg(false), &g, &off, &plain, OutputFormat::Fits).unwrap();
+    let mut names = dir_entries(&plain);
+    names.sort();
+    assert_eq!(names, ["c_Light_0000.fits", "c_Light_0001.fits", "c_Light_0002.fits", "c_Light_0003.fits"], "{names:?}");
+}
+
+/// A calibrated OSC frame as `calibrate` leaves it, from fixture stars: `c_<stem>.fits` (the mosaic: one plane, the CFA
+/// cards) beside `c_<stem>_d.fits` (three planes of ANOTHER star field, with no CFA card), so that a measurement tells
+/// the mosaic's list from the planes'.
+fn osc_frame_pair(dir: &Path, stem: &str, seed: u64) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let (mosaic, w, h) = starloom::test_support::moffat_fixture_field(seed, 1.0, 0.002);
+    let cfa = [str_card("BAYERPAT", "RGGB"), int_card("XBAYROFF", 0), int_card("YBAYROFF", 0)];
+    let mosaic_path = write_f32(&dir.join(format!("c_{stem}.fits")), w, h, &mosaic, &cfa);
+    let (other, _, _) = starloom::test_support::moffat_fixture_field(seed + 1000, 1.0, 0.002);
+    let planes: Vec<f32> = (0..3u64)
+        .flat_map(|p| {
+            let mut d = other.clone();
+            starloom::test_support::add_noise(&mut d, 0.002, 500 + p);
+            d
+        })
+        .collect();
+    let frame = dir.join(format!("c_{stem}_d.fits"));
+    write_fits_f32(&frame, w, h, 3, &planes, &[str_card("SLM_CDBM", "VNG")]).unwrap();
+    (frame, mosaic_path)
+}
+
+#[test]
+fn measure_reads_the_kept_mosaic_of_an_osc_frame_and_never_falls_back_without_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let dir = tmp.path().join("cal");
+    let mut frames = star_frames(&dir, 2, &[]);
+    let (osc, mosaic) = osc_frame_pair(&dir, "Light_0009", 31);
+    frames.push(osc.clone());
+    let c = cfg();
+    let report = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let measured = report.frames[2].measurement.as_ref().expect("the OSC frame is measured");
+    assert_eq!(measured.channels.len(), 3);
+
+    // Its one list is the mosaic's green sites', shared by the three channels: the module's own call on the mosaic.
+    let opts = c.measure_options();
+    let input = starloom::stacking::measure::MosaicInput { path: &mosaic, pattern: astroimage::BayerPattern::Rggb };
+    let cancel = AtomicBool::new(false);
+    let (direct, _) = starloom::stacking::measure::measure_frame_full(&osc, Some(input), &opts, None, &cancel, None).unwrap();
+    let (plane1, _) = starloom::stacking::measure::measure_frame_full(&osc, None, &opts, None, &cancel, None).unwrap();
+    for (got, want) in measured.channels.iter().zip(&direct.channels) {
+        assert_eq!(got.fwhm_px.map(f64::to_bits), want.fwhm_px.map(f64::to_bits));
+        assert_eq!(got.tflux.to_bits(), want.tflux.to_bits());
+    }
+    assert_ne!(
+        measured.channels[0].tflux.to_bits(),
+        plane1.channels[0].tflux.to_bits(),
+        "the fixture tells the mosaic's list from plane 1's"
+    );
+
+    // The mosaic gone: an error, logged and returned with the frame's reason, never a measurement of the planes.
+    std::fs::remove_file(&mosaic).unwrap();
+    let work2 = tmp.path().join("work2");
+    let report = measure(&env.ctx(&work2), &c, &frames, None, false).unwrap();
+    assert!(report.frames[2].measurement.is_none() && !report.frames[2].included);
+    let reason = report.frames[2].reason.as_deref().unwrap();
+    assert!(reason.contains("mosaic") && reason.contains("c_Light_0009.fits"), "{reason}");
+    assert!(report.frames[0].measurement.is_some(), "the mono frames are measured as before");
+}
+
+/// The channel-0 figures that come from the frame's one star list, as bits.
+fn list_figures(c: &starloom::stacking::measure::ChannelMeasurement) -> (Option<u64>, Option<u64>, u64, usize, u64, usize) {
+    (c.fwhm_px.map(f64::to_bits), c.eccentricity.map(f64::to_bits), c.tflux.to_bits(), c.stars_detected, c.stars_fitted.to_bits(), c.stars_refused)
+}
+
+/// Whether a frame is measured is decided by its own file, not its name: a mono light called `M42_d` is a mono frame.
+#[test]
+fn a_mono_light_named_d_is_measured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let dir = tmp.path().join("cal");
+    let frames: Vec<PathBuf> = (0..3).map(|k| star_frame(&dir, &format!("c_M4{k}_d.fits"), 7 + k as u64, &[])).collect();
+    let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    for f in &report.frames {
+        assert!(f.measurement.is_some() && f.included, "{}: {:?}", f.file.display(), f.reason);
+        assert_eq!(f.measurement.as_ref().unwrap().channels.len(), 1);
+    }
+}
+
+/// An OSC light calibrated with the debayer off is its own mosaic: its star list is the green sites' and the same
+/// pixels give the same list whether or not the debayer ran (one yardstick, spec 5.2).
+#[test]
+fn a_pipeline_osc_light_with_debayer_off_is_measured_on_its_green_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 4, true)];
+    let c = osc_cfg(false);
+    let (cal_d, cal_p) = (tmp.path().join("cal-d"), tmp.path().join("cal-plain"));
+    calibrate(&env.ctx(&tmp.path().join("work-a")), &c, &g, &CalibratedLightOptions::default(), &cal_d, OutputFormat::Fits).unwrap();
+    let off = CalibratedLightOptions { debayer_osc: false, ..CalibratedLightOptions::default() };
+    calibrate(&env.ctx(&tmp.path().join("work-b")), &c, &g, &off, &cal_p, OutputFormat::Fits).unwrap();
+    let debayered: Vec<PathBuf> = (0..4).map(|k| cal_d.join(format!("c_Light_{k:04}_d.fits"))).collect();
+    let plain: Vec<PathBuf> = (0..4).map(|k| cal_p.join(format!("c_Light_{k:04}.fits"))).collect();
+    let a = measure(&env.ctx(&tmp.path().join("work-a")), &c, &debayered, None, false).unwrap();
+    let b = measure(&env.ctx(&tmp.path().join("work-b")), &c, &plain, None, false).unwrap();
+    let opts = c.measure_options();
+    let cancel = AtomicBool::new(false);
+    for k in 0..4 {
+        let (fa, fb) = (a.frames[k].measurement.as_ref().expect("debayered"), b.frames[k].measurement.as_ref().expect("plain"));
+        assert_eq!(fb.channels.len(), 1);
+        assert!(fa.channels[0].stars_fitted > 0.0, "frame {k} has a list");
+        assert_eq!(list_figures(&fa.channels[0]), list_figures(&fb.channels[0]), "frame {k}: one yardstick, with the debayer on or off");
+        // Not the plane read as white mono: the green sites' list differs from the plane's.
+        let (white, _) = starloom::stacking::measure::measure_frame_full(&plain[k], None, &opts, None, &cancel, None).unwrap();
+        assert_ne!(list_figures(&fb.channels[0]), list_figures(&white.channels[0]), "frame {k} is measured on its green sites");
+    }
+}
+
+/// A calibrate with the debayer off leaves no `c_<stem>_d.fits` of an earlier debayering calibrate beside the frame it
+/// writes: Measure would pair it with the new frame as its mosaic.
+#[test]
+fn a_stale_debayered_frame_beside_a_new_plain_calibration_is_not_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 3, true)];
+    let c = osc_cfg(false);
+    let cal = tmp.path().join("cal");
+    calibrate(&env.ctx(&tmp.path().join("work")), &c, &g, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    assert_eq!(dir_entries(&cal).len(), 6);
+    // A debayered frame of a light this run does not write is no business of the run's.
+    std::fs::copy(cal.join("c_Light_0000_d.fits"), cal.join("c_Other_0000_d.fits")).unwrap();
+    let off = CalibratedLightOptions { debayer_osc: false, ..CalibratedLightOptions::default() };
+    calibrate(&env.ctx(&tmp.path().join("work")), &c, &g, &off, &cal, OutputFormat::Fits).unwrap();
+    let mut names = dir_entries(&cal);
+    names.sort();
+    assert_eq!(names, ["c_Light_0000.fits", "c_Light_0001.fits", "c_Light_0002.fits", "c_Other_0000_d.fits"], "{names:?}");
+}
+
+/// A folder calibrated before the mosaics were kept (0.3.0): every debayered frame lacks its mosaic. That is an input
+/// the user must change, a refusal (exit 2), not a failure.
+#[test]
+fn measure_of_a_folder_without_any_mosaic_is_a_refusal_naming_calibrate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let g = [raw_group(&tmp.path().join("raw"), 3, true)];
+    let cal = tmp.path().join("cal");
+    let r = calibrate(&env.ctx(&tmp.path().join("work")), &osc_cfg(false), &g, &CalibratedLightOptions::default(), &cal, OutputFormat::Fits).unwrap();
+    let frames: Vec<PathBuf> = r.frames.iter().map(|f| f.output.clone()).collect();
+    for k in 0..3 {
+        std::fs::remove_file(cal.join(format!("c_Light_{k:04}.fits"))).unwrap();
+    }
+    let err = measure(&env.ctx(&tmp.path().join("work-m")), &cfg(), &frames, None, false).unwrap_err();
+    assert!(starloom::pipeline::is_refusal(&err), "{err:#}");
+    assert!(format!("{err:#}").contains("starloom calibrate"), "{err:#}");
+}
+
+/// A six-frame OSC group calibrated, measured and registered onto its first frame under `c`: its register report.
+fn osc_group_registered(tmp: &Path, env: &Env, c: &AlgorithmConfig) -> (RegisterReport, MeasureReport) {
+    let g = [raw_group(&tmp.join("raw"), 6, true)];
+    let work = tmp.join("work");
+    let ctx = env.ctx(&work);
+    let calibrated = calibrate(&ctx, c, &g, &CalibratedLightOptions::default(), &work.join("calibrated"), OutputFormat::Fits).unwrap();
+    let frames: Vec<PathBuf> = calibrated.frames.iter().map(|f| f.output.clone()).collect();
+    let measured = measure(&ctx, c, &frames, None, false).unwrap();
+    let registered = register(&ctx, &frames, &measured, &ReferenceChoice::File(frames[0].clone()), c, false).unwrap();
+    (registered, measured)
+}
+
+/// Spec 5.4: an OSC frame has one star list, so the group has one common set per frame, not one per plane: every plane's
+/// record is the same set, and every channel of a member carries the same common flux and star count.
+#[test]
+fn an_osc_group_builds_one_common_set_per_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let (registered, _) = osc_group_registered(tmp.path(), &env, &osc_cfg(false));
+    let weights = &registered.weights;
+    assert_eq!(weights.common_stars.len(), 3, "one entry per plane for the consumers that index by plane");
+    let first = weights.common_stars[0].as_ref().expect("the set was built");
+    assert!(first.len() >= 20, "{}", first.len());
+    assert!(weights.common_stars.iter().all(|s| s.as_ref() == Some(first)), "one set, shared by the three planes");
+    for f in weights.frames.iter().filter(|f| f.included) {
+        let m = f.measurement.as_ref().unwrap();
+        assert_eq!(m.channels.len(), 3);
+        for ch in &m.channels {
+            // all the set but the stars near the frame's edge, whose ring at the pair's step leaves the plane
+            assert!(ch.common_stars.is_some_and(|n| n <= first.len() && 10 * n > 9 * first.len()), "{:?}", ch.common_stars);
+            assert_eq!(ch.common_stars, m.channels[0].common_stars);
+            assert_eq!(ch.common_tflux.map(f64::to_bits), m.channels[0].common_tflux.map(f64::to_bits));
+            assert_eq!(ch.common_tmean_flux.map(f64::to_bits), m.channels[0].common_tmean_flux.map(f64::to_bits));
+        }
+    }
+}
+
+/// Spec 5.4: the PSF-family weight is computed once per frame (on the list's own noise) and written to every channel.
+#[test]
+fn psf_signal_weight_is_equal_on_every_channel_of_an_osc_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let (registered, _) = osc_group_registered(tmp.path(), &env, &osc_cfg(false));
+    let mut checked = 0;
+    for f in registered.weights.frames.iter().filter(|f| f.included) {
+        let m = f.measurement.as_ref().unwrap();
+        let (w0, s0) = (m.channels[0].psf_signal_weight, m.channels[0].psf_snr);
+        assert!(w0 > 0.0 && s0 > 0.0, "{}", f.file.display());
+        let (tflux, tmean) = (m.channels[0].common_tflux.unwrap(), m.channels[0].common_tmean_flux.unwrap());
+        // The list's own noise, not the plane's: the weight is the estimator on it.
+        assert_eq!(w0.to_bits(), starloom::stacking::psf_signal::psf_signal_weight(tflux, tmean, m.channels[0].list_noise, m.channels[0].list_m_star).to_bits());
+        for ch in &m.channels {
+            assert_eq!(ch.psf_signal_weight.to_bits(), w0.to_bits());
+            assert_eq!(ch.psf_snr.to_bits(), s0.to_bits());
+        }
+        // The frame's weight reads those: the per-channel weights are one value.
+        let w = f.weight.as_ref().unwrap();
+        assert!(w.channels.iter().all(|v| v.to_bits() == w.channels[0].to_bits()), "{:?}", w.channels);
+        checked += 1;
+    }
+    assert!(checked >= 4, "{checked}");
+}
+
+/// Spec 5.4: the noise-family weights stay per channel: the planes' own noise differs and so do their weights.
+#[test]
+fn noise_weights_stay_per_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let mut c = osc_cfg(false);
+    c.measurement.weight_mode = WeightMode::Noise;
+    let (registered, measured) = osc_group_registered(tmp.path(), &env, &c);
+    let mut differing = 0;
+    for f in registered.weights.frames.iter().filter(|f| f.included) {
+        let w = f.weight.as_ref().unwrap();
+        assert_eq!(w.channels.len(), 3);
+        if w.channels.iter().any(|v| v.to_bits() != w.channels[0].to_bits()) {
+            differing += 1;
+        }
+        // The common set is built (for the gain) and no PSF weight was recomputed from it.
+        let m = f.measurement.as_ref().unwrap();
+        assert!(m.channels.iter().all(|ch| ch.common_tflux.is_none()));
+    }
+    assert!(differing > 0, "the planes' own noise gives them their own weights");
+    let planes_noise: Vec<f64> = measured.frames[0].measurement.as_ref().unwrap().channels.iter().map(|c| c.noise).collect();
+    assert!(planes_noise.iter().any(|n| n.to_bits() != planes_noise[0].to_bits()), "{planes_noise:?}");
+}
+
+#[test]
+fn a_pipeline_frame_under_ten_voters_is_not_measured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let mut frames = star_frames(&tmp.path().join("cal"), 3, &[]);
+    let stars: Vec<(f64, f64, f64)> = (0..5).map(|k| (100.5 + 120.0 * k as f64, 200.3 + 20.0 * k as f64, 0.3)).collect();
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &stars, 4.24, 4.0, 0.08);
+    starloom::test_support::add_noise(&mut data, 0.002, 77);
+    frames.push(write_f32(&tmp.path().join("cal").join("c_Light_0003.fits"), 768, 512, &data, &[]));
+
+    let report = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    let back = MeasureReport::read(&measure_dir(&work).join("measure.json")).unwrap();
+    let sparse = &back.frames[3];
+    let ch = &sparse.measurement.as_ref().expect("the frame was read and its stars fitted").channels[0];
+    assert!(ch.fwhm_px.is_none() && ch.eccentricity.is_none(), "figures absent in measure.json, never 0: {ch:?}");
+    // A frame under ten voters is not measured, and is never given a 0.0 FWHM that would rank it sharpest. Athenaeum issue
+    // #38: the PSF family no longer leaves it out for that: it keeps its fits' weight, stays in the stack and is no
+    // reference candidate (`measure_floored`); only a frame with no fitted star weighs 0 and leaves.
+    assert!(report.frames[3].included, "{:?}", report.frames[3].reason);
+    assert_eq!(report.frames[3].reason, None);
+    assert!(report.frames[3].measure_floored, "never the reference");
+    assert!(report.frames[3].weight.as_ref().is_some_and(|w| w.normalized_mean > 0.0), "{:?}", report.frames[3].weight);
+    assert!(report.frames[..3].iter().all(|f| f.included && !f.measure_floored), "the full frames are kept");
+    assert_eq!(back.frames[3].reason, report.frames[3].reason);
+    // measure.csv leaves the cells empty.
+    let (head, rows) = read_csv(&measure_dir(&work).join("measure.csv"));
+    for column in ["fwhm_px", "fwhm_arcsec", "eccentricity"] {
+        let cell = head.iter().position(|h| h == column).unwrap_or_else(|| panic!("no {column} column"));
+        assert_eq!(rows[3][cell], "", "{column} is empty, never 0");
+    }
+}
+
+/// Athenaeum issue #38, Codex r1: a group in which EVERY frame is under ten voters (short narrowband subs on a sparse
+/// field) has reference candidates: the not-measured frames are eligible when no measured frame is. It registers on an
+/// automatic reference among its own frames, and stacks.
+#[test]
+fn a_group_of_not_measured_frames_registers_and_stacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let c = ln_off(cfg());
+    let work = tmp.path().join("work");
+    let stars: Vec<(f64, f64, f64)> = grid_stars().into_iter().step_by(19).take(8).collect();
+    assert_eq!(stars.len(), 8);
+    let frames: Vec<PathBuf> = SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| field_frame_sky(&tmp.path().join("cal").join(format!("c_Light_{k:04}.fits")), &stars, dx, dy, 1.0, 60 + k as u64, &[], 0.08))
+        .collect();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    for f in &measured.frames {
+        let m = f.measurement.as_ref().expect("the frame was read and its stars fitted");
+        assert!(!m.is_measured(), "premise: under ten voters");
+        assert!(f.included && !f.measure_floored, "no measured frame: every frame is a candidate ({:?})", f.reason);
+        assert!(f.weight.as_ref().is_some_and(|w| w.normalized_mean > 0.0));
+    }
+    let registered = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, false).expect("the group registers");
+    assert!(frames.contains(&registered.transforms.reference), "the reference is one of the frames");
+    assert!(!registered.transforms.reference_pinned);
+    let out = tmp.path().join("out");
+    let report = stack(&env.ctx(&work), &c, &frames, &measured, &registered, None, &out, OutputFormat::Fits).expect("the group stacks");
+    assert!(report.stats.frames >= 3, "{:?}", report.stats);
 }
 
 #[test]
@@ -3612,4 +3964,105 @@ fn the_drizzle_reports_under_its_own_label_with_its_own_counter() {
     assert_eq!((drizzle[0].1, drizzle[0].2), (0, 6));
     assert_eq!(drizzle.last().map(|s| (s.1, s.2)), Some((6, 6)));
     assert!(drizzle.windows(2).all(|w| w[0].1 <= w[1].1), "the counter never goes back: {drizzle:?}");
+}
+
+#[test]
+fn an_old_local_normalization_config_with_a_psf_model_still_loads() {
+    // Task 11a removed `psfModel`: a config written before it carries the key, and a key the config does not read is
+    // ignored, never refused.
+    let local: starloom::stacking::integrate::LocalNormalizationConfig =
+        serde_json::from_value(serde_json::json!({ "psfModel": { "moffat": 3.0 }, "scale": 512 })).unwrap();
+    assert_eq!(local.scale, 512);
+}
+
+/// Athenaeum issue #82: every frame but the first lacks a different fifth of the field, so no star is on nine tenths of
+/// the frames. Each frame is still lit, by its ratio to the anchor over the stars the two share.
+#[test]
+fn register_lights_every_frame_when_no_star_is_on_all_of_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let cal = tmp.path().join("cal");
+    let gains = [1.0, 0.9, 0.8, 0.6, 1.0, 0.7];
+    let frames: Vec<PathBuf> = SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let stars: Vec<_> =
+                grid_stars().into_iter().enumerate().filter(|(n, _)| k == 0 || n % 5 != k - 1).map(|(_, s)| s).collect();
+            field_frame(&cal.join(format!("c_Light_{k:04}.fits")), &stars, dx, dy, gains[k], 40 + k as u64, &[])
+        })
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let light: Vec<f64> = report
+        .weights
+        .frames
+        .iter()
+        .map(|f| f.measurement.as_ref().unwrap().channels[0].common_tflux.expect("every frame is lit"))
+        .collect();
+    for k in 1..6 {
+        let got = light[k] / light[0];
+        assert!((got / gains[k] - 1.0).abs() < 0.04, "frame {k}: light {got} against {}", gains[k]);
+    }
+    assert!(report.weights.frames.iter().all(|f| f.included));
+}
+
+/// Athenaeum issue #82: twelve drawn frames of known light (1 down to 0.25), FWHM 2 to 5 px, two framings and a sky noise
+/// of 1 to 3 times, every star with a halo the seeing does not widen. Each frame's light against the anchor's is the drawn
+/// one within 3 %: the two frames of a pair are read in one disc.
+#[test]
+fn the_light_of_drawn_frames_with_a_halo_is_the_drawn_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let (w, h) = (768usize, 512usize);
+    // (light, FWHM px, sky noise, shift)
+    let drawn: Vec<(f64, f64, f64, (f64, f64))> = (0..12)
+        .map(|k| {
+            let light = 1.0 - 0.75 * f64::from(k) / 11.0;
+            let fwhm = [2.0, 3.0, 4.0, 5.0][(k % 4) as usize];
+            let noise = 0.0005 * f64::from(1 + k % 3);
+            let (dx, dy) = SHIFTS[(k % 6) as usize];
+            (light, fwhm, noise, if k >= 6 { (dx + 37.0, dy - 23.0) } else { (dx, dy) })
+        })
+        .collect();
+    let frames: Vec<PathBuf> = drawn
+        .iter()
+        .enumerate()
+        .map(|(k, &(light, fwhm, noise, (dx, dy)))| {
+            // the same flux at every width: a Moffat's flux goes as its peak times its width squared
+            let core: Vec<(f64, f64, f64)> = grid_stars().iter().map(|&(x, y, a)| (x + dx, y + dy, a * light * (4.0 / fwhm) * (4.0 / fwhm))).collect();
+            let mut data = starloom::test_support::moffat_stars_field(w, h, &core, fwhm, 4.0, 0.08);
+            // the halo: a Gaussian of sigma 5 px holding 20 % of the flux of a Moffat of FWHM 4 px (about 1.3 A F^2)
+            for &(x, y, a) in &grid_stars() {
+                let (x, y) = (x + dx, y + dy);
+                let peak = 0.2 * 1.3 * a * light * 16.0 / (std::f64::consts::TAU * 25.0);
+                for py in (y as i64 - 22).max(0)..(y as i64 + 23).min(h as i64) {
+                    for px in (x as i64 - 22).max(0)..(x as i64 + 23).min(w as i64) {
+                        let d2 = (px as f64 - x).powi(2) + (py as f64 - y).powi(2);
+                        data[py as usize * w + px as usize] += (peak * (-d2 / 50.0).exp()) as f32;
+                    }
+                }
+            }
+            starloom::test_support::add_noise(&mut data, noise as f32, 300 + k as u64);
+            let dir = tmp.path().join("cal");
+            std::fs::create_dir_all(&dir).unwrap();
+            write_f32(&dir.join(format!("c_Light_{k:04}.fits")), w, h, &data, &[])
+        })
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let light: Vec<f64> = report
+        .weights
+        .frames
+        .iter()
+        .map(|f| f.measurement.as_ref().unwrap().channels[0].common_tflux.expect("a light"))
+        .collect();
+    for (k, (got, d)) in light.iter().zip(&drawn).enumerate() {
+        let ratio = got / light[0];
+        assert!((ratio / d.0 - 1.0).abs() < 0.03, "frame {k} (FWHM {}): {ratio} against {}", d.1, d.0);
+    }
 }

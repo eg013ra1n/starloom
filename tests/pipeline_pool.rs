@@ -110,7 +110,7 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
     assert_eq!(report.frames.len(), 3);
     assert!(report.frames.iter().all(|f| f.hot_pixels_replaced.is_some()), "the hot-pixel pass ran from the built master dark");
 
-    // `measure` on star frames, two passes with a spilled first pass: the fits and the fan-out run on the caller's pool.
+    // `measure` on star frames, one pass, one star list per frame: the fits and the fan-out run on the caller's pool.
     // The frames are one star field moved by a few pixels, so `register` can align them.
     let stars = tmp.path().join("stars");
     std::fs::create_dir_all(&stars).unwrap();
@@ -133,11 +133,10 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
         })
         .collect();
     let report = measure(&ctx, &cfg, &frames, None, false).unwrap();
-    assert!(report.group_beta.is_some() && report.frames.iter().all(|f| f.included));
+    assert!(report.frames.iter().all(|f| f.included));
 
-    // `register` detects the reference's and the frames' stars (a single-plane frame reuses Measure's fits, so the
-    // reference outside the stack gets detection), fits the maps, warps the registered copies and reads the `.athf`
-    // files for the reweigh, all on the caller's pool.
+    // `register` measures the reference outside the stack on the fly (the frames' stars are their stored lists), fits the
+    // maps, warps the registered copies and reads the `.athf` files for the reweigh, all on the caller's pool.
     let outside = stars.join("reference.fits");
     {
         let mut data = starloom::test_support::gaussian_field(768, 512, &layout, 1.8, 0.08);
@@ -150,8 +149,8 @@ fn compressed_frames_decode_on_the_callers_pool_and_never_on_rayons_global_one()
     let in_stack = register(&ctx, &frames, &report, &ReferenceChoice::Auto, &cfg, false).unwrap();
     assert!(in_stack.transforms.frames.iter().all(|t| t.ok));
 
-    // `normalize` builds the LN reference (an integration and its saturation map), models its background, detects and fits
-    // its stars, measures the seeds calibration and normalizes every frame, all on the caller's pool.
+    // `normalize` builds the LN reference (an integration and its saturation map), models its background, measures and fits
+    // its stars once with the one fit, and normalizes every frame from its stored list, all on the caller's pool.
     let normalized = normalize(&ctx, &frames, &report, &in_stack, &cfg).unwrap();
     assert!(
         normalized.frames.iter().all(|f| f.athln.is_some()),

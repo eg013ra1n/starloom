@@ -1,22 +1,20 @@
-//! The `normalize` stage: the anchor, the LN reference, its background model, the seeds calibration and one `.athln`
-//! per frame.
+//! The `normalize` stage: the anchor, the LN reference, its background model and one `.athln` per frame.
 //!
 //! This mirrors Athenaeum's Normalize stage (`run_group_normalization`) for one group, without the catalog, the
-//! artifact cache and the project grid (P2-R3). Under `normalization.local.enabled`, or whenever the rejection
-//! normalization is `local` ([`ln_runs`]), it does what the run does:
+//! artifact cache and the project grid. Under `normalization.local.enabled`, or whenever the rejection normalization
+//! is `local` ([`ln_runs`]), it does what the run does:
 //!
-//! 1. the weights come from [`current_weights`] under the caller's config (P2-R21), and the stack's members are the
-//!    frames it includes that have a transform;
+//! 1. the weights come from [`current_weights`] under the caller's config, and the stack's members are the frames it
+//!    includes that have a transform;
 //! 2. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
-//!    square root of its sky ([`pick_ln_anchor`]); the LN reference is integrated from the best `referenceFrames`
+//!    square root of its sky ([`pick_ln_anchor_among`]); the LN reference is integrated from the best `referenceFrames`
 //!    members in that same order, with the anchor's measurement normalizing the others;
-//! 3. the reference's background model is built once per plane, its stars are detected and fitted once, at the group β
-//!    under `psfModel = auto` (Measure's fits were made at it) or at the profile's own β;
-//! 4. the seeds calibration `k` is measured over a stratified sample of the members, the registration reference first;
-//! 5. every member is normalized against the reference, with Measure's star fits as the seeds of its scale, and its
-//!    grids are written as `<work>/ln/<stem>.athln`.
+//! 3. the reference's background model is built once per plane, its stars are measured by the one path and fitted once;
+//! 4. every member is normalized against the reference, with its star list (Measure's `.p0.athf`) as the seeds of its
+//!    scale, refitted with the one fit, and its grids are written as `<work>/ln/<stem>.athln`; a frame whose list or
+//!    pairs are too few is the too-few outcome (there is no detection on the warped frame).
 //!
-//! Products, under `<work>/ln/`: `reference.fits`, `reference-saturation.fits`, `<stem>.athln` for every frame that was
+//! Products, under `<work>/ln/`: `reference.fits`, `<stem>.athln` for every frame that was
 //! normalized, and `normalize.json` ([`NormalizeReport`]). A frame whose own normalization failed is excluded when
 //! local normalization drives the output and keeps the global normalization otherwise, as in Athenaeum's run; the
 //! report says which, and `stack` reads it.
@@ -29,15 +27,14 @@
 //!
 //! The stage works from the unwarped calibrated frames and their transforms: the registered copies `register
 //! --write-registered` may have written are not read, because they hold the very pixels the warp gives and a stale
-//! copy would be used without anyone noticing (P2-R24). A frame's id inside the stage is its index among the frames it
-//! was given (the pipeline order), which stands for the catalog id Athenaeum breaks ties on (P2-R10).
+//! copy would be used without anyone noticing. A frame's id inside the stage is its index among the frames it was
+//! given (the pipeline order), which stands for the catalog id Athenaeum breaks ties on.
 //!
-//! Known divergences from Athenaeum's run: there is no project grid, so the masked reference never applies, and with it
-//! the low-overlap rule (it reads a masked reference's overlap), so this stage never writes a
+//! Known divergences from Athenaeum's run: there is no project grid, so the masked reference never applies, and with
+//! it the low-overlap rule (it reads a masked reference's overlap), so this stage never writes a
 //! [`FrameStatus::GlobalLowOverlap`] row; a group of fewer than 3 members is an error, where the run skips it; the
-//! anchor tie and the seeds calibration's tie break on the frame's index in the pipeline order, where the run breaks
-//! them on the catalog id (P2-R3, P2-R10). Everything that decodes a pixel or fits a star runs on the context's
-//! pool (SL-9).
+//! anchor tie breaks on the frame's index in the pipeline order, where the run breaks it on the catalog id.
+//! Everything that decodes a pixel or fits a star runs on the context's pool.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,31 +54,25 @@ use crate::pipeline::register::RegisterReport;
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::weights::{current_weights, subset_measure};
 use crate::pipeline::measure::athf_in;
-use crate::pipeline::{common_cards, config_hash, frame_stem, ln_runs, same_file, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage};
+use crate::pipeline::{common_cards, config_hash, frame_stem, ln_runs, source_facts, warn_user, Ctx, FrameMap, Manifest, Stage};
 use crate::resample::Interpolation;
+use crate::stacking::common_set;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::integrate::{GroupInput, StackFrame};
 use crate::stacking::ln::{
-    build_reference, build_reference_saturation, effective_scale_mode, measure_seeds_calibration, normalize_frame,
-    resolve_scale, select_calibration_frames, write_reference, write_reference_saturation, BackgroundModel, ChannelOutcome,
-    LnError, LnFrameGrids, LnFrameOutcome, LnReference, LnReferenceForDetection, LnScaleSeeds, SeedsCalibration, TileTable,
-    CLEANING, LN_MIN_OVERLAP, SEEDS_CALIBRATION_FRAMES,
+    build_reference, clipped_stars, effective_scale_mode, normalize_frame, resolve_scale, write_reference,
+    BackgroundModel, LnError, LnFrameGrids, LnReference, LnReferenceForDetection,
+    LnScaleSeeds, TileTable, CLEANING, LN_MIN_OVERLAP,
 };
-use crate::stacking::psf_signal::{PsfModel, StarFit};
-use crate::stacking::run_helpers::{pick_ln_anchor, AnchorPick};
-use crate::stacking::weights::{reference_coverage, sky_penalized_order, FrameWeight, MIN_REFERENCE_COVERAGE};
+use crate::stacking::psf_signal::StarFit;
+use crate::stacking::run_helpers::{coverage_member_mask, pick_ln_anchor_among, AnchorPick};
+use crate::stacking::weights::{defers_weight_gate, pick_eligible, reference_coverage, sky_penalized_order, star_count_ranks, FrameWeight};
 
 /// The stage's folder under the working folder.
 pub const NORMALIZE_DIR: &str = "ln";
 /// The LN reference, under [`NORMALIZE_DIR`].
 pub const LN_REFERENCE_FILE: &str = "reference.fits";
-/// The reference-frames saturation map, under [`NORMALIZE_DIR`].
-pub const LN_REFERENCE_SATURATION_FILE: &str = "reference-saturation.fits";
-/// The scratch folder the seeds calibration writes its throwaway sidecars in, inside the stage's own folder while it is
-/// being built (the measurement removes it).
-const CALIBRATION_SCRATCH_DIR: &str = "calibration";
-
 /// Planes of one channel resident while a worker normalizes a frame (Athenaeum's `LN_PLANES_RESIDENT`, measured there).
 const LN_PLANES_RESIDENT: u64 = 8;
 
@@ -96,51 +87,45 @@ pub fn athln_path(work_dir: &Path, frame: &Path) -> PathBuf {
     ln_dir(work_dir).join(format!("{}.athln", frame_stem(frame)))
 }
 
-/// The star profile the LN reference is fitted with: under `auto` the group's β (Measure's fits were made at it, so
-/// fitting the reference at anything else would bring back the β mismatch the group β removes), and any explicit
-/// profile as it is (`moffat4`, `{"moffat": β}`).
-fn reference_psf(model: PsfModel, group_beta: f64) -> PsfModel {
-    match model {
-        PsfModel::Auto => PsfModel::Fixed(group_beta),
-        other => other,
-    }
-}
-
-/// The β a profile fits at, for the report; `None` for `auto`, which [`reference_psf`] has already resolved.
-fn beta_of(model: PsfModel) -> Option<f64> {
-    match model {
-        PsfModel::Moffat4 => Some(4.0),
-        PsfModel::Fixed(beta) | PsfModel::Moffat(beta) => Some(beta),
-        PsfModel::Auto => None,
-    }
-}
-
 /// A member's measurements, as the anchor pick and the reference ranking read them (`stack` picks its anchor with it
 /// too).
 pub(crate) struct Ranking {
     weights: Vec<FrameWeight>,
+    /// Dense ranks of the unrounded weighted star counts ([`star_count_ranks`], spec 5.2).
     star_counts: Vec<usize>,
     sky: Vec<f64>,
     coverage: Vec<f64>,
+    /// Which members a pick may choose among: under the PSF family a frame that did not measure is eligible only when no
+    /// measured member is ([`pick_eligible`], issue #38).
+    eligible: Vec<bool>,
 }
 
 impl Ranking {
-    pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize) -> Ranking {
+    pub(crate) fn of(members: &[&StackFrame], ref_w: usize, ref_h: usize, psf_family: bool) -> Ranking {
         Ranking {
             weights: members.iter().map(|m| m.weight.clone()).collect(),
-            star_counts: members.iter().map(|m| m.measurement.min_stars()).collect(),
+            star_counts: star_count_ranks(members.iter().map(|m| m.measurement.min_stars_weighted())),
             sky: members.iter().map(|m| m.measurement.mean_median()).collect(),
             coverage: members
                 .iter()
                 .map(|m| reference_coverage(&m.map, m.measurement.width, m.measurement.height, ref_w, ref_h))
                 .collect(),
+            eligible: pick_eligible(&members.iter().map(|m| &m.measurement).collect::<Vec<_>>(), &vec![true; members.len()], psf_family),
         }
+    }
+
+    /// The members the LN reference's candidates are ranked among, in the order every LN path keeps (Athenaeum issue #38,
+    /// Codex r2): the eligible members ([`pick_eligible`]: a frame that did not measure is out of the ranking, and so of the
+    /// top N, while a measured member is eligible), then the coverage filter over those alone, dropped with a warning
+    /// where fewer than 3 of them pass ([`coverage_member_mask`], the anchor's own).
+    pub(crate) fn member_mask(&self) -> (Vec<bool>, Option<usize>) {
+        coverage_member_mask(&self.coverage, &self.eligible)
     }
 
     /// The anchor over these members (`pick_reference_idx` of Athenaeum's run), with the two relaxations the pick made
     /// reported through `ctx` and the log.
     pub(crate) fn anchor(&self, ctx: &Ctx<'_>) -> Option<usize> {
-        let (pick, coverage_dropped) = pick_ln_anchor(&self.weights, &self.star_counts, &self.sky, &self.coverage);
+        let (pick, coverage_dropped) = pick_ln_anchor_among(&self.weights, &self.star_counts, &self.sky, &self.coverage, &self.eligible);
         if let Some(count) = coverage_dropped {
             warn_user(ctx, &format!(
                 "reference-coverage filter dropped for normalization anchoring: only {count} member(s) cover the reference geometry (need >= 3)"
@@ -160,35 +145,30 @@ impl Ranking {
     }
 }
 
-/// A frame's own star fits, one list per plane, for the seeds of its scale. A missing file is a plane with no seeds (the
-/// scale then falls back to detection); an unreadable one is logged, at `warn` where `loud` (the calibration's frames).
-fn load_fits(fits_root: &Path, file: &Path, planes: usize, loud: bool) -> Vec<Vec<StarFit>> {
-    (0..planes)
-        .map(|plane| {
-            let path = athf_in(fits_root, frame_stem(file), plane);
-            if !path.exists() {
-                tracing::debug!(path = %path.display(), plane, "ln: no fits artifact; falling back to detection for this plane");
-                return Vec::new();
-            }
-            read_fits(&path).unwrap_or_else(|e| {
-                if loud {
-                    tracing::warn!(path = %path.display(), error = %e, "ln calibration: fits artifact unreadable; this plane contributes no stars");
-                } else {
-                    tracing::debug!(path = %path.display(), error = %e, "ln: fits artifact unreadable; falling back to detection for this plane");
-                }
-                Vec::new()
-            })
+/// A frame's own star list for the seeds of its scale: Measure's `.p0.athf` (plane 0; the one list every plane of the
+/// frame reads). A missing or unreadable list is an empty one, logged at `warn` here: the frame then takes LN's too-few
+/// outcome, never a detection on the warped frame.
+fn load_fits(fits_root: &Path, file: &Path) -> Vec<Vec<StarFit>> {
+    let path = athf_in(fits_root, frame_stem(file), 0);
+    let list = if path.exists() {
+        read_fits(&path).map(|artifact| artifact.fits).unwrap_or_else(|e| {
+            tracing::warn!(path = %path.display(), error = %e, "ln: the frame's star list is unreadable; the frame has no seeds");
+            Vec::new()
         })
-        .collect()
+    } else {
+        tracing::warn!(path = %path.display(), "ln: the frame has no star list; the frame has no seeds");
+        Vec::new()
+    };
+    vec![list]
 }
 
 /// Normalizes `frames` (calibrated plain-FITS frames `measure` has rows for and `register` has transforms for) against
 /// an LN reference built from the best of them, and writes `<work>/ln/` ([module docs](self)).
 ///
-/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed again
-/// under `cfg` ([`current_weights`], P2-R21). A frame the config includes that has no transform is an error naming it
-/// and `starloom register`; a frame with no row in `measure` is one naming `starloom measure` (P2-R24). Fewer than 3
-/// members is an error too.
+/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed
+/// again under `cfg` ([`current_weights`]). A frame the config includes that has no transform is an error naming it
+/// and `starloom register`; a frame with no row in `measure` is one naming `starloom measure`. Fewer than 3 members
+/// is an error too.
 ///
 /// When local normalization is not asked for ([`ln_runs`]) the stage does nothing: the report's status is
 /// [`NormalizeStatus::NotRequested`], no file is written and no manifest entry is left. When it is asked for and cannot
@@ -200,7 +180,7 @@ fn load_fits(fits_root: &Path, file: &Path, planes: usize, loud: bool) -> Vec<Ve
 ///
 /// The products are built in `<work>/ln.part/` and renamed into place together with the manifest entry
 /// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. Everything that decodes a
-/// pixel or fits a star runs on the context's pool (SL-9).
+/// pixel or fits a star runs on the context's pool.
 pub fn normalize(
     ctx: &Ctx<'_>,
     frames: &[PathBuf],
@@ -338,7 +318,7 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         (reader.width(), reader.height())
     };
     let frame_refs: Vec<&StackFrame> = stack_frames.iter().collect();
-    let ranking = Ranking::of(&frame_refs, ref_w, ref_h);
+    let ranking = Ranking::of(&frame_refs, ref_w, ref_h, defers_weight_gate(cfg.measurement.weight_mode));
 
     // Spec §2.3 (L-10): the one scale rule, on this group's LN geometry.
     let scale_px = resolve_scale(&ln_cfg, ref_w, ref_h);
@@ -356,17 +336,13 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
     let Some(anchor) = ranking.anchor(ctx) else {
         refuse!("no included frame can anchor the normalization");
     };
-    let coverage_mask: Vec<bool> = ranking.coverage.iter().map(|&c| c >= MIN_REFERENCE_COVERAGE).collect();
-    let admissible = coverage_mask.iter().filter(|&&ok| ok).count();
-    let included_mask = if admissible >= 3 {
-        coverage_mask
-    } else {
+    let (included_mask, coverage_dropped) = ranking.member_mask();
+    if let Some(admissible) = coverage_dropped {
         let message = format!(
             "reference-coverage filter dropped for the LN reference's member list: only {admissible} member(s) cover the reference geometry (need >= 3)"
         );
         warn_user(ctx, &message);
-        vec![true; stack_frames.len()]
-    };
+    }
     let ranked = sky_penalized_order(&ranking.weights, &included_mask, &ranking.star_counts, &ranking.sky);
     let n = (ln_cfg.reference_frames as usize).min(ranked.len());
     if n < 3 {
@@ -396,8 +372,6 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
         n,
         (ref_w, ref_h),
         scale_px,
-        sub.resolved_group_beta(),
-        reference_file,
     );
     let outcome = match built {
         Ok(outcome) => outcome,
@@ -433,15 +407,14 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
             warn_user(ctx, &message);
         } else {
             let refs: Vec<&StackFrame> = survivors.iter().map(|&k| &stack_frames[k]).collect();
-            report.anchor_after_exclusions = Ranking::of(&refs, ref_w, ref_h).anchor(ctx).map(|i| member_file(survivors[i]));
+            report.anchor_after_exclusions = Ranking::of(&refs, ref_w, ref_h, defers_weight_gate(cfg.measurement.weight_mode)).anchor(ctx).map(|i| member_file(survivors[i]));
         }
     }
 
-    let mut products = vec![final_dir.join(LN_REFERENCE_FILE), final_dir.join(LN_REFERENCE_SATURATION_FILE)];
+    let mut products = vec![final_dir.join(LN_REFERENCE_FILE)];
     products.extend(normalized.iter().map(|&k| athln_path(work, &member_file(k))));
     products.push(final_dir.join(NORMALIZE_FILE));
     report.reference = Some(final_dir.join(LN_REFERENCE_FILE));
-    report.reference_saturation = Some(final_dir.join(LN_REFERENCE_SATURATION_FILE));
     report.write(&part_dir.join(NORMALIZE_FILE)).inspect_err(|_| remove_part(&part_dir))?;
     let entry = Entry::new(Stage::Normalize, cfg, files.clone(), products);
     if let Err(e) = commit_stage(ctx.work_dir, &[(part_dir.clone(), final_dir)], entry) {
@@ -465,8 +438,7 @@ enum Built {
     Ran { report: NormalizeReport, normalized: Vec<usize> },
 }
 
-/// The LN reference, its saturation map and background models, the seeds calibration and every member's sidecar, built
-/// into `part_dir`.
+/// The LN reference, its background models and every member's sidecar, built into `part_dir`.
 #[allow(clippy::too_many_arguments)]
 fn build(
     ctx: &Ctx<'_>,
@@ -480,16 +452,15 @@ fn build(
     n: usize,
     (ref_w, ref_h): (usize, usize),
     scale_px: u32,
-    group_beta: Option<f64>,
-    registration_reference: &Path,
 ) -> Result<Built> {
     let ln_cfg = cfg.normalization.local.clone();
     let ln_drives_output = ln_cfg.enabled;
     let channels = stack_frames[anchor].measurement.channels.len();
     let interpolation: Interpolation = cfg.registration.interpolation;
     let clamping = cfg.registration.clamping_threshold;
-    let measure_opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure_opts = cfg.measure_options();
     let input = GroupInput {
+        psf_family: false,
         frames: stack_frames,
         reference: anchor,
         width: ref_w,
@@ -509,25 +480,14 @@ fn build(
     let io = io_policy(ctx);
     let cards = common_cards(&config_hash(cfg))?;
 
-    // The reference: the best `n` members, integrated; then its saturation map, written beside it.
+    // The reference: the best `n` members, integrated.
     let integration_error = |what: &str, e: IntegrationError| match e {
         IntegrationError::Cancelled => anyhow!("cancelled"),
         other => anyhow!("{what}: {other}"),
     };
-    let ln_reference: LnReference = build_reference(&input, reference_members, n, &ctx.pool, ctx.cancel, io, &|_, _| {}, false)
+    let ln_reference: LnReference = build_reference(&input, reference_members, n, &ctx.pool, ctx.cancel, io, &|_, _| {})
         .map_err(|e| integration_error("LN reference build failed", e))?;
     write_reference(&ln_reference, &part_dir.join(LN_REFERENCE_FILE), &cards)?;
-    let mut maps = build_reference_saturation(&input, &ln_reference.frames_used, &ctx.pool, ctx.cancel)
-        .map_err(|e| integration_error("LN reference saturation map failed", e))?;
-    let saturation = ln_cfg.star_selection.saturation;
-    let masks = write_reference_saturation(
-        &mut maps,
-        ln_reference.width,
-        ln_reference.height,
-        &part_dir.join(LN_REFERENCE_SATURATION_FILE),
-        &cards,
-        saturation,
-    )?;
     ctx.check_cancelled()?;
 
     // The reference's background, once per plane. A plane the model refuses makes no frame's sidecar trustworthy.
@@ -552,12 +512,16 @@ fn build(
         }
     }
 
-    // The reference's stars, detected and fitted once, at the group β under `auto`.
-    let beta = group_beta.unwrap_or(4.0);
-    let psf = reference_psf(ln_cfg.psf_model, beta);
+    // The reference's stars, measured by the one path and fitted once; those the sensor clipped in a frame the reference is
+    // made of, by that frame's own list, give no pair.
+    let clipped: Vec<(f64, f64)> = ln_reference
+        .frames_used
+        .iter()
+        .flat_map(|&k| clipped_stars(&load_fits(fits_root, &stack_frames[k].path)[0], &stack_frames[k].map))
+        .collect();
     let reference_for_detection = {
         let _span = tracing::debug_span!("ln_reference").entered();
-        LnReferenceForDetection::build(&ln_reference, psf, measure_opts.max_stars, Some(&ctx.pool), Some(masks))
+        LnReferenceForDetection::build(&ln_reference, &measure_opts, Some(&ctx.pool), &clipped)
     };
     ctx.check_cancelled()?;
 
@@ -567,54 +531,13 @@ fn build(
         .unwrap_or(usize::MAX)
         .clamp(1, ctx.pool.current_num_threads().max(1));
 
-    // The seeds calibration `k` (ruling C-14), over the registration reference and a stratified sample of the rest.
-    let reference_frame_id = stack_frames
-        .iter()
-        .find(|f| same_file(&f.path, registration_reference))
-        .map_or(-1, |f| f.frame_id);
-    let calibration_weights: Vec<(i64, f64)> = stack_frames.iter().map(|f| (f.frame_id, f.weight.normalized_mean)).collect();
-    let calibration_indices = select_calibration_frames(reference_frame_id, &calibration_weights, SEEDS_CALIBRATION_FRAMES);
-    let total_units = stack_frames.len() + calibration_indices.len();
     let done = AtomicUsize::new(0);
-    let tick = || ctx.progress.step("normalize", done.fetch_add(1, Ordering::Relaxed) + 1, total_units);
-    let seeds_calibration: Option<SeedsCalibration> = if calibration_indices.is_empty() {
-        None
-    } else {
-        let load = |i: usize| load_fits(fits_root, &stack_frames[i].path, stack_frames[i].measurement.channels.len(), true);
-        let run_jobs = |count: usize, job: &(dyn Fn(usize) -> Option<LnFrameOutcome> + Sync)| -> Vec<Option<LnFrameOutcome>> {
-            fan_out(ctx, count, concurrency, job).into_iter().map(Option::flatten).collect()
-        };
-        let on_progress = |_done: usize, _total: usize, _frame_id: i64| tick();
-        let measurement = measure_seeds_calibration(
-            &ln_reference,
-            &reference_for_detection,
-            &ref_models,
-            stack_frames,
-            &calibration_indices,
-            &load,
-            &ln_cfg,
-            scale_px,
-            &measure_opts,
-            interpolation,
-            clamping,
-            &part_dir.join(CALIBRATION_SCRATCH_DIR),
-            Some(&ctx.pool),
-            ctx.cancel,
-            &on_progress,
-            &run_jobs,
-        );
-        // A cancelled measurement returns `None` silently; the stage's own cancel check is what stops it.
-        ctx.check_cancelled()?;
-        measurement.map(|m| {
-            report_calibration(&m.channels);
-            m.calibration()
-        })
-    };
+    let tick = || ctx.progress.step("normalize", done.fetch_add(1, Ordering::Relaxed) + 1, stack_frames.len());
 
     // Every member against the reference.
     let results = fan_out(ctx, stack_frames.len(), concurrency, |k| {
         let frame = &stack_frames[k];
-        let fits = load_fits(fits_root, &frame.path, frame.measurement.channels.len(), false);
+        let fits = load_fits(fits_root, &frame.path);
         let sidecar = part_dir.join(format!("{}.athln", frame_stem(&frame.path)));
         let out = normalize_frame(
             &ln_reference,
@@ -628,7 +551,6 @@ fn build(
             interpolation,
             clamping,
             &sidecar,
-            seeds_calibration.as_ref(),
             Some(&ctx.pool),
             ctx.cancel,
         );
@@ -648,12 +570,8 @@ fn build(
         anchor: None,
         anchor_after_exclusions: None,
         reference_members: Vec::new(),
-        calibration_frames: calibration_indices.iter().map(|&i| stack_frames[i].path.clone()).collect(),
-        k: seeds_calibration.as_ref().map(|c| c.k.clone()).unwrap_or_default(),
-        reference_beta: beta_of(psf),
         scale_px: Some(scale_px),
         reference: None,
-        reference_saturation: None,
         frames: Vec::with_capacity(stack_frames.len()),
     };
     let mut normalized: Vec<usize> = Vec::new();
@@ -730,6 +648,17 @@ fn build(
         }
         report.frames.push(row);
     }
+    // A check for the log, never a gate (Athenaeum issue #82): a frame's light (the weights') and its LN scale are two
+    // readings of its transparency. `report.frames` is in `stack_frames`' order.
+    let readings: Vec<(f64, f64)> = report
+        .frames
+        .iter()
+        .zip(stack_frames.iter())
+        .filter_map(|(row, f)| Some((f.measurement.channels.first()?.common_tflux?, row.scale?)))
+        .collect();
+    if let Some(spread) = common_set::light_scale_spread(&readings) {
+        tracing::info!(count = readings.len(), light_scale_sd = spread, "ln: frame light against ln scale");
+    }
     if aperture_shortfalls > 0 {
         let message = format!(
             "{aperture_shortfalls} frame(s) were left out of local normalization because the common aperture could not measure enough stars on them; Star flux: PSF signal may keep them"
@@ -746,25 +675,6 @@ fn build(
         warn_user(ctx, &message);
     }
     Ok(Built::Ran { report, normalized })
-}
-
-/// The log lines of a seeds calibration, one per plane that has something to say (ruling C-14 item 1).
-fn report_calibration(channels: &[crate::stacking::ln::ChannelCalibration]) {
-    let short = channels.iter().filter(|c| c.outcome == ChannelOutcome::TooFewRatios).map(|c| c.samples).min();
-    if let Some(count) = short {
-        tracing::warn!(count, "ln seeds calibration: too few usable calibration frames; the seeds path runs uncalibrated for this group");
-    }
-    for (channel, c) in channels.iter().enumerate() {
-        match c.outcome {
-            ChannelOutcome::Calibrated => {
-                tracing::info!(channel, count = c.samples, ln_scale = c.k, "ln seeds calibration");
-            }
-            ChannelOutcome::OutOfBand { measured } => {
-                tracing::warn!(channel, count = c.samples, ln_scale = measured, "ln seeds calibration: the measured factor left its band; this channel runs uncalibrated");
-            }
-            ChannelOutcome::TooFewRatios => {}
-        }
-    }
 }
 
 /// Removes a folder a failed run left, when there is one.
@@ -814,5 +724,111 @@ mod tests {
             assert_eq!(fallback_warning(false, what), on[k], "on {k}");
             assert_eq!(fallback_warning(true, what), rejection_only[k], "rejection only {k}");
         }
+    }
+
+    /// Spec 5.2: the anchor's tie-break reads the unrounded star count. Equal weight, sky and coverage; counts 100.2 and
+    /// 100.4 both show 100, so a ranking on the rounded count ties and keeps the later frame whichever way round they
+    /// sit; the unrounded 100.4 frame must win in both orders.
+    #[test]
+    fn the_anchor_reads_the_unrounded_star_count() {
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+        let frame = |id: i64, stars: f64| StackFrame {
+            path: PathBuf::from(format!("f{id}.fits")),
+            map: PixelMap::linear(Linear::identity()).unwrap(),
+            measurement: FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement { stars_fitted: stars, median: 0.1, ..Default::default() }],
+                duration_ms: 0,
+            },
+            weight: FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None },
+            exposure_s: 60.0,
+            date_obs: None,
+            frame_id: id,
+            registered_path: None,
+        };
+        for (counts, expected) in [([100.4, 100.2, 50.0], 0), ([100.2, 100.4, 50.0], 1)] {
+            let frames: Vec<StackFrame> = counts.iter().enumerate().map(|(i, &c)| frame(i as i64, c)).collect();
+            assert_eq!(frames[0].measurement.min_stars(), frames[1].measurement.min_stars(), "premise: both round alike");
+            let members: Vec<&StackFrame> = frames.iter().collect();
+            let r = Ranking::of(&members, 64, 48, false);
+            let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
+            assert_eq!(pick.map(|p| p.idx), Some(expected), "counts {counts:?}");
+        }
+    }
+
+    /// Athenaeum issue #38, Codex r1: under the PSF family a not-measured frame is no anchor candidate and no LN reference
+    /// member while a measured frame is eligible, whatever its weight (a zero weight only sorts last; the frame is
+    /// filtered out before the ranking and the top N). A group with no measured frame ranks its frames as before.
+    #[test]
+    fn a_not_measured_frame_is_filtered_out_of_the_anchor_and_the_reference_members() {
+        use crate::geometry::{Linear, PixelMap};
+        use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+        let frame = |id: i64, measured: bool, weight: f64| StackFrame {
+            path: PathBuf::from(format!("f{id}.fits")),
+            map: PixelMap::linear(Linear::identity()).unwrap(),
+            measurement: FrameMeasurement {
+                width: 64,
+                height: 48,
+                channels: vec![ChannelMeasurement {
+                    stars_fitted: 50.0,
+                    median: 0.1,
+                    fwhm_px: measured.then_some(3.0),
+                    ..Default::default()
+                }],
+                duration_ms: 0,
+            },
+            weight: FrameWeight { channels: vec![weight], normalized: vec![weight], mean: weight, normalized_mean: weight, missing: None },
+            exposure_s: 60.0,
+            date_obs: None,
+            frame_id: id,
+            registered_path: None,
+        };
+        // the not-measured frame 0 has the top weight; three measured frames follow
+        let frames = vec![frame(0, false, 1.0), frame(1, true, 0.9), frame(2, true, 0.8), frame(3, true, 0.7)];
+        let members: Vec<&StackFrame> = frames.iter().collect();
+        let r = Ranking::of(&members, 64, 48, true);
+        assert_eq!(r.eligible, vec![false, true, true, true]);
+        let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
+        assert_eq!(pick.map(|p| p.idx), Some(1), "the anchor is a measured frame");
+        let ranked = sky_penalized_order(&r.weights, &r.eligible, &r.star_counts, &r.sky);
+        assert_eq!(ranked, vec![1, 2, 3], "no not-measured frame in the top N");
+        // outside the PSF family nothing is filtered
+        assert_eq!(Ranking::of(&members, 64, 48, false).eligible, vec![true; 4]);
+        // a group with no measured frame keeps its frames
+        let sparse = vec![frame(0, false, 1.0), frame(1, false, 0.5), frame(2, false, 0.4)];
+        let members: Vec<&StackFrame> = sparse.iter().collect();
+        let r = Ranking::of(&members, 64, 48, true);
+        assert_eq!(r.eligible, vec![true; 3]);
+        let (pick, _) = pick_ln_anchor_among(&r.weights, &r.star_counts, &r.sky, &r.coverage, &r.eligible);
+        assert_eq!(pick.map(|p| p.idx), Some(0));
+    }
+
+    /// Athenaeum issue #38, Codex r2: the LN reference's members are the eligible members first, then the coverage filter over
+    /// those alone. Three measured frames cover the reference at 100 %, 100 % and 95 % and a not-measured one at 100 %: the
+    /// eligible three keep all three (the filter is dropped, 2 passing) and the reference is built; a filter counted over all
+    /// four would have kept it, emptied it to two members and fallen back to the global normalization. A group of
+    /// not-measured frames alone is ranked as before.
+    #[test]
+    fn the_coverage_filter_counts_the_eligible_members_only() {
+        let frame = |weight: f64| FrameWeight { channels: vec![weight], normalized: vec![weight], mean: weight, normalized_mean: weight, missing: None };
+        let ranking = |eligible: Vec<bool>, coverage: Vec<f64>| Ranking {
+            weights: vec![frame(1.0), frame(0.9), frame(0.8), frame(0.7)],
+            star_counts: vec![0, 0, 0, 0],
+            sky: vec![0.1; 4],
+            coverage,
+            eligible,
+        };
+        let r = ranking(vec![false, true, true, true], vec![1.0, 1.0, 1.0, 0.95]);
+        let (mask, dropped) = r.member_mask();
+        assert_eq!((mask.as_slice(), dropped), ([false, true, true, true].as_slice(), Some(2)));
+        let ranked = sky_penalized_order(&r.weights, &mask, &r.star_counts, &r.sky);
+        assert_eq!(ranked.len(), 3, "the reference has its three members: {ranked:?}");
+        // the sparse frame is ranked when no measured frame is
+        let r = ranking(vec![true; 4], vec![1.0, 1.0, 1.0, 0.95]);
+        let (mask, dropped) = r.member_mask();
+        assert_eq!((mask.as_slice(), dropped), ([true, true, true, false].as_slice(), None));
+        assert_eq!(sky_penalized_order(&r.weights, &mask, &r.star_counts, &r.sky), vec![0, 1, 2]);
     }
 }

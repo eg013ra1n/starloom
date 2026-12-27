@@ -1,26 +1,17 @@
 # starloom
 
-Starloom is the astrophotography stacking kernel behind Athenaeum: geometry and resampling, FITS/XISF writing, light calibration, star measurement, registration, outlier-rejecting integration, drizzle and frame weighting, as a library that runs on the caller's rayon pool. It is built in layers, and each layer is a cargo feature, so a consumer pays only for what it uses.
+Starloom stacks astrophotography frames. It calibrates raw lights with your darks, flats and biases, measures the stars, registers the frames, evens out their backgrounds, rejects satellites and cosmic rays, and integrates what is left into one master light, with drizzle if you ask for it. It reads and writes FITS and XISF, mono and one-shot colour.
 
-| Feature | Layer | Adds | Pulls in |
-| ---- | ---- | ---- | ---- |
-| none | base | geometry, resampling, the FITS/XISF writer core, the platform memory probe, light-calibration parameter types | nothing heavy |
-| `engine` | 2 | integration, light calibration, cosmetic correction | `rustafits` |
-| `stack` | 3 | registration, measurement, rejection, drizzle, frame weighting and the algorithm config | `engine`, `solvemyastro`, `postcard` |
-| `pipeline` | 4 | the working-folder stages a command line drives (inputs, config levels, versioned folder formats, `master` to `stack`, `run`) | `stack`, `toml`, `glob` |
-| `cli` | 5 | the `starloom` command, with its logs and history | `pipeline`, `clap`, `tracing-subscriber` |
-| `ts` | — | ts-rs type derives (on by default) | `ts-rs` |
-| `test-support` | — | test hooks and fixtures that dependent crates' tests read; never in default | nothing |
+It is two things in one crate:
 
-`default = ["stack", "ts"]`. The crate is standalone: its manifest has no `[workspace]` table. Licence: Apache-2.0.
+- **a command**, `starloom`, that goes from a folder of raw frames to a master;
+- **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-**Where the methods come from.** Every algorithm in this crate was written from scratch, from the published methods listed under [References](#references) and from derivations written down in Athenaeum's design documents (the [stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md) is the main one). No code was taken or ported from any other program. Other programs were used only to compare results. A few methods have no journal paper (the PSF-signal frame weight, local normalization, the hot-pixel map, the Bayer drizzle); they follow the derivations in that reference, and the References section says which. One formula was derived for this crate itself, the tail series of the ESD test's t quantile (under Rejection). The 0.3.0 rewrite of the ESD critical values and of the linear-fit line is written up in [docs/methods-0.3.0.md](docs/methods-0.3.0.md): the methods, the measurements against the earlier routines and the literature searched.
+Coming from 0.3.0? This is a breaking release: see [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030) in the changelog.
 
-## The `starloom` command
+## Install
 
-The `cli` feature builds a program, `starloom`, that calibrates, measures, registers, normalizes and stacks FITS and XISF frames from raw files, with no catalog and no application around it. On the same frames, masters and config it writes the same bytes as Athenaeum's own run, stage by stage (checked on two real sets, one mono and one OSC). It is a do-it-yourself tool: each stage is a command, and you decide what to run and what to clean between them.
-
-### Install
+### A prebuilt binary
 
 Prebuilt binaries are on the [GitHub release page](https://github.com/eg013ra1n/starloom/releases) of each version: one archive per target, `starloom-<version>-<target>`, and a `.sha256` file beside it.
 
@@ -33,11 +24,11 @@ Prebuilt binaries are on the [GitHub release page](https://github.com/eg013ra1n/
 Each archive holds the `starloom` binary, `LICENSE`, `README.md` and `CHANGELOG.md`. Check the download against its checksum, unpack it and put `starloom` on your `PATH`:
 
 ```
-shasum -a 256 -c starloom-0.3.0-aarch64-apple-darwin.tar.gz.sha256    # macOS; `sha256sum -c` on Linux
-tar -xzf starloom-0.3.0-aarch64-apple-darwin.tar.gz
+shasum -a 256 -c starloom-*-aarch64-apple-darwin.tar.gz.sha256    # macOS; `sha256sum -c` on Linux
+tar -xzf starloom-*-aarch64-apple-darwin.tar.gz
 ```
 
-On Windows, `certutil -hashfile starloom-0.3.0-x86_64-pc-windows-msvc.zip SHA256` prints the hash to compare with the `.sha256` file, and the archive unpacks with Explorer or `tar -xf`.
+On Windows, `certutil -hashfile starloom-<version>-x86_64-pc-windows-msvc.zip SHA256` prints the hash to compare with the `.sha256` file, and the archive unpacks with Explorer or `tar -xf`.
 
 The macOS binary is not signed, so macOS marks it as downloaded from the internet and refuses to start it. Clear the mark once:
 
@@ -45,82 +36,34 @@ The macOS binary is not signed, so macOS marks it as downloaded from the interne
 xattr -d com.apple.quarantine ./starloom
 ```
 
-To build it yourself, `cargo install starloom --features cli --locked` installs it from crates.io. The binaries and that install are built with the release profile (`lto = "thin"`, `codegen-units = 4`, set in `Cargo.toml`) and the default target CPU: it is Athenaeum's release profile, and equality with Athenaeum is claimed for that profile only. Building and installing need nothing more; to run the tests of the crates.io tarball (`cargo test` in the unpacked crate), add `--features test-support`, because the self dev-dependency that enables it in a checkout is stripped when the crate is published. `starloom --version` and `starloom <command> --help` describe everything below in full.
-
-As a library, `starloom = "0.3"` takes the default layers (`stack` and `ts`); name the layers you use, for example `starloom = { version = "0.3", default-features = false, features = ["engine"] }`, with the features of the table above.
-
-### Commands
-
-| Command | What it does | Main products |
-| ---- | ---- | ---- |
-| `facts FILES` | prints the header facts of frames, one JSON object per line with `--json` | stdout only |
-| `master <bias\|dark\|flat> FILES` | integrates raw frames into a master (`--precal` or `--synthetic-bias` for flats, `--recipe`, `-o`) | `masters/<kind>.fits` |
-| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file; hot pixels, debayer of an OSC light | `calibrated/c_<stem>.fits` |
-| `measure [FRAMES]` | measures the stars of calibrated frames and weighs them (`--gain`, `--psf`, `--stars`) | `measure/measure.json`, `measure.csv`, `measure/fits/*.athf` |
-| `register [FRAMES]` | registers every frame onto one reference (`--reference <file>\|auto`, `--write-registered`), then reweighs | `register/transforms.json`, `register/weights.json` |
-| `normalize [FRAMES]` | builds the local normalization of every frame, when the config asks for it | `ln/normalize.json`, `ln/*.athln` |
-| `stack [FRAMES]` | integrates the frames with rejection, weights and local normalization (`--rejection METHOD|JSON`: a method by name takes its default parameters, `--rejection linearFitClip` is 5/3.5; `--weights`, `--drizzle`, `--format`, `-o`) | `stack/master.fits`, rejection maps, drizzle, `stack/weights.json` |
-| `run [LIGHTS]` | every stage in one go: calibrate, measure, register, normalize, stack | all of the above |
-| `config show` | prints the effective config (preset, file, `--set`) as JSON | stdout only |
-
-Global flags: `-w/--work DIR` (the working folder, `starloom-work` by default), `--preset default|fast-preview|maximum-quality`, `--config FILE` (`.toml` or `.json`; an Athenaeum stacking config works, and the keys the command does not read are named on stderr), `--set path=value` (one config value by dotted camelCase path, JSON when it parses as JSON, repeatable; `--set integration.minWeight=0.01`), `--threads N` (the one thread pool; default rayon's, which honours `RAYON_NUM_THREADS`), `--memory SIZE` and `-v`/`-vv` (more on stderr). The short flags (`--psf`, `--weights`, `--rejection`, `--drizzle`, `--no-debayer`, `--no-hot-pixels`) are each one `--set`. A glob must be quoted (`--dark 'darks/*.fits'`), so the command expands it the same way on every platform; an unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
-
-### The working folder
+### From crates.io
 
 ```
-starloom-work/
-  starloom.json          the manifest: what each command made, with its config hash and versions, and the history
-  masters/               master bias, dark, flat
-  calibrated/            c_<stem>.fits (c_<stem>_d.fits after a debayer; c_<stem>.fits stays beside it with --keep-mosaic)
-  measure/               measure.json, measure.csv, fits/<stem>.p<plane>.athf, stars/ (with --stars)
-  register/              transforms.json, weights.json, and the resampled frames with --write-registered
-  ln/                    normalize.json, <stem>.athln
-  stack/                 master.fits (or .xisf), master_rejlow.fits, master_rejhigh.fits, master_drizzle<s>x.fits, weights.json
-  logs/                  <UTC stamp>-<command>.jsonl
-  .tmp/                  scratch; the next writing command clears it
+cargo install starloom --features cli --locked
 ```
 
-A stage builds each product beside its destination and renames it into place, and writes its manifest entry last, so an interrupted stage leaves no entry and nothing named like a finished product. One command runs in a working folder at a time: nothing locks it.
+It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help` tell the rest.
 
-**Frames from the previous stage.** A command given no frames takes them from the manifest, in their recorded order: `measure` takes `calibrate`'s products, and `register`, `normalize` and `stack` take `measure`'s frames. Frames given on the command line win. `--measure FILE`, `--transforms FILE` and `--ln DIR` name the products to read instead of the ones in the working folder; a product named so is read together with its own folder (`--measure X` reads the star fits from the `fits/` folder beside X, and takes X's frames when given none; `--ln DIR` reads the `.athln` files from DIR), so a stage can run in a fresh working folder.
+### As a library
 
-**Manual mode.** The stages are not linked. The command never compares one stage's products with another's and never refuses a product as stale: if you change the config after `measure`, you decide whether to run `measure` again, and what to delete. A missing input (a frame with no measurement, transform or `.athln`) is an ordinary error that names the frame and the command that makes it. The manifest is a journal for you to read, and nothing checks it.
+```toml
+[dependencies]
+starloom = "0.4"
+```
 
-**Logs and history.** Every command except `facts` and `config show` writes `logs/<UTC stamp>-<command>.jsonl` (when it is refused, exit 2, before it wrote anything into a working folder that does not exist yet, it makes no folder, log or history row, and says the refusal on stderr alone): debug-level JSON from `starloom`, `astroimage` and `solvemyastro`, whatever `-v` says, including every `error:`, `note:` and `warning:` line with its reason and the effective config. It also appends a `history` row to the manifest (when it fails or is refused too) and ends with one line on stderr: `starloom <command>: <N> frames (<k> excluded) in <elapsed>; wrote <main product>; log <file>`. stdout carries products only. Logs are never pruned; they are your files. Exit codes: 0 done, 1 an internal or I/O failure, 2 an input you must change (a usage error, which leaves no log and no history row; a bad `--set` or config; a frame with no transform; a calibration that does not fit; fewer than three frames). There is no Ctrl-C handler: a killed command leaves only `.tmp/` and part files.
+This takes the default layers, `stack` and `ts`. See [The library](#the-library).
 
-**What Athenaeum's scanner does with these files.** The command writes two classes of file. The intermediates carry `SLM_PLV` and neither `SLM_REC` nor `SLM_MSV`: the rejection maps, the drizzle weight map, the calibrated lights, the registered copies and the local-normalization references. Athenaeum's scanner skips them, so a working folder inside a scanned folder does not fill the catalog with frames that are not yours. The masters carry `SLM_REC` (the calibration masters) or `SLM_MSV` (the master light and the drizzled master), and the scanner catalogs them.
+## Your first stack
 
-### Formats and versions
+Put the raw frames into folders, for example `lights`, `darks` and `flats`, and run:
 
-Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 1), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 1), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 3) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
+```
+starloom run lights --dark darks --flat flats -w work
+```
 
-### The cards
+The master is `work/stack/master.fits`. `--dark` and `--flat` take a folder, a quoted glob, or a master you already have. You need at least three lights, and at least three frames for each master made from raw frames.
 
-Every FITS or XISF file the command writes carries `SLM_VER` (the crate version), `SLM_CFG` (the hash of the whole algorithm config) and `SLM_PLV` (`PIPELINE_VERSION`), and never an `ATH_*` card. Masters carry `SLM_REC` (the recipe, as Athenaeum's `ATH_REJ` states it) and a flat `SLM_FNRM`, `SLM_FNR`, `SLM_FNG`, `SLM_FNB`; a master flat's constants are read back from those cards, and a flat without them is recomputed from its pixels. Calibrated lights carry an `SLM_` twin of every card Athenaeum writes there (`SLM_CDRK`, `SLM_CFLT` and `SLM_CBIA` hold the master's file name; `SLM_CSCL` the scale divisor; `SLM_LCV`; `SLM_CHPX` when the hot-pixel pass ran; `SLM_CDBM` after a debayer). Master lights carry `SLM_REF` (the registration reference) and `SLM_MSV`, `SLM_MV`, `SLM_ALV`, `SLM_LNV`, `SLM_INV` (the measure-stage, rustafits measure, align, LN-model and integrate versions); drizzle outputs add `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV`. The gain a measurement uses is `--gain`, else `EGAIN` times `SLM_CSCL`, else none (the SNR then has no shot term, and one warning names the frames and `--gain`).
-
-### Compressed raw input
-
-`facts`, `master`, `calibrate` and `run` take `.fz`, `.fits.gz` (`.fit.gz`, `.fts.gz`) and FITS with extension HDUs, besides plain FITS and XISF, by their logical header. The products are plain FITS, or XISF with `--format xisf`. Reading a gzip file's header inflates the whole file, which takes seconds per frame, and a gzip light is inflated more than once. `measure`, `register`, `normalize` and `stack` read plain FITS only, as Athenaeum's run does, and refuse an XISF or compressed frame with the reason.
-
-### The star profile
-
-`--psf auto|moffat4|moffat=<beta>` sets `measurement.psfModel` (and, with `--set normalization.local.psfModel=...`, local normalization's). `auto` measures in two passes with one group beta; `moffat4` in one pass at beta 4; `moffat=<beta>` in one pass at your beta (1.5 to 100). `moffat=4` measures bit for bit like `moffat4` but has its own hash.
-
-### Where it differs from Athenaeum
-
-On the pixel path the command mirrors Athenaeum's run step for step. It differs on purpose here:
-
-- one reference for every frame: a calibrated FITS you name (`--reference FILE`, inside or outside the frames) or `auto`, the best-weighted frame at register time. There is no two-pass reference pick, no plate-solve seed, no project grid and no `registration.geometry`; a frame Athenaeum rescues with the plate-solve seed can fail here, and a one-plane reference outside the frames gets fresh star detection instead of `measure`'s star fits;
-- with fewer than three included frames `measure` and `register` warn and go on, where Athenaeum skips the group; `stack` still refuses to integrate fewer than three;
-- an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id; so does an exact weight tie in local normalization's seed-calibration frame selection (another sample can mean another scale);
-- a Bayer drizzle needs the calibrated mosaics (`calibrate --keep-mosaic`) and is refused without them; no drizzle coverage map is written;
-- frames are ordered by DATE-OBS, then by input position; frame paths are compared as `Path`s on Linux and macOS, and on Windows without regard to letter case (the drive letter included) or to `/` against `\`: `D:\Lights\L_01.FITS` typed at one stage and `d:/lights/l_01.fits` at the next are one frame, and the manifest and the reports keep the spelling first recorded;
-- `run --reference FILE` needs the file to exist before calibration: give a calibrated frame, or use `auto`;
-- no cache, no staleness checks, no artifact reuse, no crop, no normalized-frame files, and no user-configured header rules.
-
-### Examples
-
-One `run` over a plan file. `plan.toml` (relative paths and globs resolve against the plan's own folder; a group's `dark`, `flat` and `bias` are one master file, or a folder or glob of raw frames, or a list of those; `flat_precal` is a master file or a number of DN):
+`run` subtracts nothing from the flats here. If your flats need a bias or a dark flat, use a plan file. It also holds several nights, or several sets of flats, in one stack. `plan.toml`:
 
 ```toml
 [[group]]
@@ -136,12 +79,17 @@ flat = "masters/flat_L.fits"
 ```
 
 ```
-starloom run --plan plan.toml --preset maximum-quality --psf moffat=3.5 -w work
+starloom run --plan plan.toml --preset maximum-quality -w work
 ```
 
-The same thing as a chain, where every command after `calibrate` is given no frames and finds them in the working folder:
+Relative paths and globs start at the plan's own folder. `dark`, `flat` and `bias` are each one master file, or a folder or glob of raw frames, or a list of those. `flat_precal` is a master file or a number of DN to subtract from every flat.
+
+### Step by step
+
+The same stack as separate commands. Each one finds the frames of the step before in the working folder, so you can look at the result, change an option and run a step again:
 
 ```
+starloom facts lights
 starloom master dark 'darks/*.fits' -w work
 starloom master flat 'flats/*.fits' --synthetic-bias 500 -w work
 starloom calibrate lights --dark work/masters/dark.fits --flat work/masters/flat.fits -w work
@@ -151,53 +99,189 @@ starloom normalize -w work
 starloom stack --drizzle -w work
 ```
 
-## Repository
+1. `facts` prints what the headers say: size, exposure, filter, gain. It writes nothing.
+2. `master` makes the master dark and the master flat. `--synthetic-bias 500` subtracts 500 DN from every flat; use your camera's own offset, or `--precal` with a master bias or dark flat.
+3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame.
+4. `measure` lists the stars of every frame and weighs the frames. Look into `work/measure/measure.csv`: FWHM, eccentricity, weight, and why a frame was left out.
+5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight.
+6. `normalize` works out how the background and brightness of each frame differ from a reference made of the best frames.
+7. `stack` rejects outliers and integrates. `--drizzle` also writes a 2x drizzled master, `work/stack/master_drizzle2x.fits`.
 
-- **CI** (`.github/workflows/ci.yml`): Linux runs `cargo test --locked` for every layer (none, `engine`, `stack`, `ts`, `cli`, which holds `pipeline`, and the default `stack` + `ts`), prints the stage golden rows of its platform and installs the binary and starts it; macOS and Windows run `cargo test --locked --features cli` and print their rows; Windows builds with the release binary's runtime (the Visual C++ runtime linked in, the Universal CRT from the system), so CI tests the binary that ships. `Cargo.lock` is committed, and the stage goldens are valid for the rustafits it locks.
-- **Releases** come from `main` only: `CHANGELOG.md` gets a section covering every commit since the last tag, `Cargo.toml` the version, and the tag `vX.Y.Z` must equal it. The release workflow checks that and takes the notes from the changelog.
-- **crates.io:** every dependency resolves from crates.io (rustafits and solvemyastro by version), so the crate publishes: the release workflow runs `cargo publish --locked`, and the CI job `publish-dry-run` runs `cargo publish --dry-run --locked` on every push.
-- **Athenaeum** builds starloom in its own workspace and patches rustafits and solvemyastro back to its own submodules, so it builds one copy of each.
-- **Citations.** Comments cite "spec §N", "math reference §N", ruling IDs (`R-…`), plans and tasks, and modules such as `stacking::run`: those are Athenaeum's design documents, its core and its history, where this crate was written. The two most cited: [the extraction spec](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/specs/2026-11-22-starloom-extraction-design.md) and [the stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md). The papers behind the methods are under [References](#references).
+**Do not skip `normalize`.** Local normalization of the output is off by default (`normalization.local.enabled`), but the default *rejection* compares the frames after local normalization (`normalization.rejection` is `local`), and `stack` refuses to start without it. To do without, give a config that does not ask for it to `stack`, such as `--preset fast-preview` or `--set normalization.rejection=scaleZeroOffset`.
 
-## Versions
+**Options belong to a command, not to the folder.** `--preset`, `--config` and `--set` are not remembered: give them again to every step that should use them.
 
-A stage version is a public constant. A change to a stage's output bits bumps that stage's version in the same change. The stage versions below are the ones the dependent application's tripwire test asserts (the working-folder format versions are not pinned there; the `pipeline` golden row is keyed on `PIPELINE_VERSION`); the ones marked "hash" enter a stage hash or a file header, so a bump invalidates the matching cached results.
+## Commands
 
-| Constant | Value | Layer | Enters |
+| Command | What it does | Main products |
+| ---- | ---- | ---- |
+| `facts FILES` | prints the header facts of frames, one JSON object per line with `--json` | stdout only |
+| `master <bias\|dark\|flat> FILES` | integrates raw frames into a master. Flats: `--precal FILE` or `--synthetic-bias DN`. `--recipe JSON`, `-o FILE` | `masters/<kind>.fits` |
+| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file. The bias is used only when there is no dark. `--no-debayer`, `--no-hot-pixels`, `--format fits\|xisf` | `calibrated/c_<stem>.fits` |
+| `measure [FRAMES]` | measures the stars of calibrated frames and weighs the frames. `--gain`, `--stars` | `measure/measure.json`, `measure.csv`, `measure/fits/*.athf` |
+| `register [FRAMES]` | registers every frame onto one reference, then weighs again. `--reference FILE\|auto`, `--write-registered`, `--measure` | `register/transforms.json`, `register/weights.json` |
+| `normalize [FRAMES]` | builds the local normalization of every frame, when the config asks for it (the default does). `--measure`, `--transforms` | `ln/normalize.json`, `ln/*.athln` |
+| `stack [FRAMES]` | integrates the frames. `--rejection`, `--weights`, `--drizzle`, `--format`, `-o DIR`, `--measure`, `--transforms`, `--ln` | `stack/master.fits`, `stack/weights.json`, and the drizzle and rejection maps when asked |
+| `run [LIGHTS]` | every stage in one go. Takes the calibration options (`--dark`, `--flat`, `--bias`, `--plan`), `--reference`, `--format` and `-o`; anything else by `--preset`, `--config` or `--set` | all of the above |
+| `config show` | prints the effective config (preset, file, `--set`) as JSON | stdout only |
+
+Every command takes these:
+
+| Option | Meaning |
+| ---- | ---- |
+| `-w`, `--work DIR` | the working folder, `starloom-work` by default |
+| `--preset NAME` | `default`, `fast-preview` (bilinear, sigma clipping, no local normalization) or `maximum-quality` (distortion model, rejection maps, local normalization, 2x drizzle) |
+| `--config FILE` | a `.toml` or `.json` config over the preset. A section in the file replaces the preset's section whole. An Athenaeum stacking config works; keys that are not read are named on stderr |
+| `--set PATH=VALUE` | one config value by its path in `config show`, repeatable: `--set selection.maxFwhmPx=4.5` |
+| `--threads N` | worker threads; by default every core, or `RAYON_NUM_THREADS` |
+| `--memory SIZE` | the memory a stage may plan for, such as `16GB`; by default the machine's RAM |
+| `-v`, `-vv` | more on stderr |
+
+**Rejection.** `stack --rejection` takes a method by name with its default parameters: `auto`, `none`, `percentileClip` (0.2/0.1), `sigmaClip` (4/3), `winsorizedSigma` (4/3), `linearFitClip` (5/3.5), `minMax` (1/1), `esd` (0.3/0.05/1.5), `rcr` (0.5). A JSON object sets the parameters: `--rejection '{"method":"sigmaClip","sigmaLow":3,"sigmaHigh":3}'`. `auto` picks percentile clipping under 8 frames, Winsorized sigma from 8 to 19 and ESD from 20.
+
+**Weights.** `stack --weights` takes `psfSignalWeight` (the default), `psfSnr`, `noise`, `formula`, `exposure`, `keyword` or `none`. It weighs again from the stored measurements; nothing is measured twice.
+
+**Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the SNR has no photon term, and a warning names the frames. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), which is the camera's e-/ADU times 65535 for a 16-bit camera: 0.25 e-/ADU is `--gain 16383.75`.
+
+**Quote your globs** (`--dark 'darks/*.fits'`). The command then expands them the same way on every platform. An unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
+
+## The working folder
+
+```
+starloom-work/
+  starloom.json          the manifest: what each command made, with its config hash and versions, and the history
+  masters/               master bias, dark, flat; group-<NN>-<kind>.fits when `calibrate` or `run` made it from raw frames
+  calibrated/            c_<stem>.fits (c_<stem>_d.fits after a debayer; the mosaic, which `measure` reads, stays beside it as c_<stem>.fits)
+  measure/               measure.json, measure.csv, fits/<stem>.p<plane>.athf, stars/ (with --stars)
+  register/              transforms.json, weights.json, and the resampled frames with --write-registered
+  ln/                    normalize.json, <stem>.athln, reference.fits (the reference it was measured against)
+  stack/                 master.fits (or .xisf), master_rejlow.fits, master_rejhigh.fits, master_drizzle<s>x.fits, weights.json
+  logs/                  <UTC stamp>-<command>.jsonl
+  .tmp/                  scratch; the next writing command clears it
+```
+
+A stage builds each product beside its destination and renames it into place, and writes its manifest entry last, so an interrupted stage leaves no entry and nothing named like a finished product. One command runs in a working folder at a time: nothing locks it.
+
+**Frames from the previous stage.** A command given no frames takes them from the manifest, in their recorded order: `measure` takes `calibrate`'s products, and `register`, `normalize` and `stack` take `measure`'s frames. Frames given on the command line win. `--measure FILE`, `--transforms FILE` and `--ln DIR` name the products to read instead of the ones in the working folder; a product named so is read together with its own folder (`--measure X` reads the star fits from the `fits/` folder beside X, and takes X's frames when given none; `--ln DIR` reads the `.athln` files from DIR), so a stage can run in a fresh working folder.
+
+**Manual mode.** The stages are not linked. The command never compares one stage's products with another's and never refuses a product as stale: if you change the config after `measure`, you decide whether to run `measure` again, and what to delete. A missing input (a frame with no measurement, transform or `.athln`) is an ordinary error that names the frame and the command that makes it. The manifest is a journal for you to read, and nothing checks it.
+
+**Logs and history.** Every command except `facts` and `config show` writes `logs/<UTC stamp>-<command>.jsonl` (when it is refused, exit 2, before it wrote anything into a working folder that does not exist yet, it makes no folder, log or history row, and says the refusal on stderr alone): debug-level JSON from `starloom`, `astroimage` and `solvemyastro`, whatever `-v` says, including every `error:`, `note:` and `warning:` line with its reason and the effective config. It also appends a `history` row to the manifest (when it fails or is refused too) and ends with one line on stderr: `starloom <command>: <N> frames (<k> excluded) in <elapsed>; wrote <main product>; log <file>`. stdout carries products only. Logs are never pruned; they are your files. Exit codes: 0 done, 1 an internal or I/O failure, 2 an input you must change (a usage error, which leaves no log and no history row; a bad `--set` or config; a frame with no transform; a calibration that does not fit; fewer than three frames). There is no Ctrl-C handler: a killed command leaves only `.tmp/` and part files.
+
+**Working folders and Athenaeum.** If you also use Athenaeum, its scanner tells the command's files apart. The intermediates carry `SLM_PLV` and neither `SLM_REC` nor `SLM_MSV`: the rejection maps, the drizzle weight map, the calibrated lights, the registered copies and the local-normalization references. Athenaeum's scanner skips them, so a working folder inside a scanned folder does not fill the catalog with frames that are not yours. The masters carry `SLM_REC` (the calibration masters) or `SLM_MSV` (the master light and the drizzled master), and the scanner catalogs them.
+
+## Formats and versions
+
+Each file the working folder holds is tagged with its version and refused when another version wrote it: the manifest `starloom.json` (`MANIFEST_VERSION` 1), `measure.json` (`MEASURE_REPORT_VERSION` 5), `transforms.json` (`TRANSFORMS_VERSION` 1), `weights.json` (`WEIGHTS_VERSION` 1) and `ln/normalize.json` (`NORMALIZE_REPORT_VERSION` 4; it also reads the older versions), besides the `.athf` star fits (`FITS_ARTIFACT_VERSION` 5) and the `.athln` grids (`LN_GRID_VERSION` 1) that Athenaeum writes too. A non-finite float is stored as `null`. Every manifest entry and report records all the version constants of the build by their own names (`PIPELINE_VERSION` and the stage versions below), for you to read.
+
+## Header cards
+
+Every FITS or XISF file the command writes says what made it. It carries `SLM_VER` (the crate version), `SLM_CFG` (the hash of the whole algorithm config) and `SLM_PLV` (`PIPELINE_VERSION`), and never an `ATH_*` card. Masters carry `SLM_REC` (the integration recipe) and a flat `SLM_FNRM`, `SLM_FNR`, `SLM_FNG`, `SLM_FNB`, and all of them `SLM_FULL` (the stored number that stands for 1.0). Frames of different formats within a master, and a flat's pre-calibration master, are combined in the first frame's unit; a float dark or bias that states no scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is subtracted from. A master flat's constants are read back from those cards, and a flat without them is recomputed from its pixels. Calibrated lights carry what was applied to them (`SLM_CDRK`, `SLM_CFLT` and `SLM_CBIA` hold the master's file name; `SLM_CSCL` the full scale of the light's counts (255, 65535 or 4294967295; a float light is brought to 16-bit counts); `SLM_CEIL` the camera's ceiling, when the light shows one; `EGAIN` as the camera wrote it, and `SLM_GAIN`, e- per 1.0 of the file's own values, when the raw light states a gain; `SLM_LCV`; `SLM_CHPX` when the hot-pixel pass ran; `SLM_CDBM` after a debayer). Master lights carry `SLM_REF` (the registration reference) and `SLM_MSV`, `SLM_MV`, `SLM_ALV`, `SLM_LNV`, `SLM_INV` (the measure-stage, rustafits measure, align, LN-model and integrate versions); drizzle outputs add `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV`. The gain a measurement uses is `--gain`, else `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, else none (the SNR then has no shot term, and one warning names the frames and `--gain`).
+
+## Compressed raw input
+
+`facts`, `master`, `calibrate` and `run` take `.fz`, `.fits.gz` (`.fit.gz`, `.fts.gz`) and FITS with extension HDUs, besides plain FITS and XISF, by their logical header. The products are plain FITS, or XISF with `--format xisf`. Reading a gzip file's header inflates the whole file, which takes seconds per frame, and a gzip light is inflated more than once. `measure`, `register`, `normalize` and `stack` read plain FITS only, as Athenaeum's run does, and refuse an XISF or compressed frame with the reason.
+
+## Star measurement
+
+`measure` makes one star list per frame in one pass: every star is fitted once, and every figure of the frame is read from that list: the FWHM, the eccentricity, the SNR, the weights, the stars `register` matches and the seeds of local normalization. A colour frame that `calibrate` debayered is measured on the calibrated mosaic kept beside it. The file decides that (one plane with a Bayer pattern), never its name; a debayered frame whose mosaic is missing is refused.
+
+- **A star that votes** is one the fit measured well: not clipped by the sensor and bright enough over the noise. The figures of a frame are read from the voters.
+- **A frame with fewer than ten voters is not measured.** `measure.json` holds `null` and the CSV empty cells for its FWHM and eccentricity. It is not left out for that alone: under the PSF weights it is weighed by the stars it kept, and the 5 % floor (`selection.minWeightFraction`) judges it like any frame. A frame with no fitted star weighs 0 and leaves with the reason "weight 0: no PSF signal". A cap you set on the FWHM, the eccentricity or the elongation drops it as "not measured".
+- **A grossly trailed or defocused frame is dropped**, whatever the weights: `selection.maxStreakShare` (0.40) with `selection.streakCover` (0.30), and `selection.maxRingShare` (0.5). Set `maxStreakShare` or `maxRingShare` to `null` to turn that check off.
+- **The caps** `selection.maxFwhmPx`, `maxEccentricity`, `maxElongationPx` (0.1 to 20 px) and `minStars` are off by default.
+- **The star limit** `measurement.maxStars` counts voters: 9000 by default, 10 to 1 000 000. **The detection threshold** `measurement.detectionThreshold` is in sigma: 6 by default, 2 to 20. `--set` refuses a star limit outside its range; one in a config file is clamped, with a warning.
+
+## Where it differs from Athenaeum
+
+This section is for readers who also use Athenaeum. The command follows its stacking run step for step and is built to write the same pixels from the same frames, masters and config. It differs on purpose here:
+
+- one reference for every frame: a calibrated FITS you name (`--reference FILE`, inside or outside the frames) or `auto`, the best-weighted frame at register time. There is no two-pass reference pick, no plate-solve seed, no project grid and no `registration.geometry`; a frame Athenaeum rescues with the plate-solve seed can fail here, and `register` runs no star detection of its own: every frame's stars are read from its `measure` star list (a missing list is an error), and a reference outside the frames is measured on the fly with the stack's Measure options, its list written nowhere;
+- with fewer than three included frames `measure` and `register` warn and go on, where Athenaeum skips the group; `stack` still refuses to integrate fewer than three;
+- an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id;
+- a Bayer drizzle needs the calibrated mosaics, which `calibrate` always keeps beside each debayered frame (`--keep-mosaic` is accepted and says it is implied), and is refused without them; no drizzle coverage map is written;
+- frames are ordered by DATE-OBS, then by input position; frame paths are compared as `Path`s on Linux and macOS, and on Windows without regard to letter case (the drive letter included) or to `/` against `\`: `D:\Lights\L_01.FITS` typed at one stage and `d:/lights/l_01.fits` at the next are one frame, and the manifest and the reports keep the spelling first recorded;
+- `run --reference FILE` needs the file to exist before calibration: give a calibrated frame, or use `auto`;
+- no list of frames you keep or exclude by hand: give the command the frames you want;
+- no cache, no staleness checks, no artifact reuse, no crop, no normalized-frame files, and no user-configured header rules.
+
+## The library
+
+The crate is built in layers, and each layer is a cargo feature, so you build only what you use:
+
+| Feature | Adds | Pulls in |
+| ---- | ---- | ---- |
+| none | geometry, resampling, the FITS and XISF writers, light-calibration parameter types | nothing heavy |
+| `engine` | integration, light calibration, hot-pixel correction | `rustafits` |
+| `stack` | star measurement, registration, local normalization, rejection, drizzle, weights, the config | `engine`, `solvemyastro`, `postcard` |
+| `pipeline` | the working-folder stages behind the command (`master` to `stack`, and `run`) | `stack`, `toml`, `glob` |
+| `cli` | the `starloom` command, with its logs and history | `pipeline`, `clap`, `tracing-subscriber` |
+| `ts` | TypeScript type derives | `ts-rs` |
+| `test-support` | test hooks and fixtures; not a stable interface | nothing |
+
+The default is `stack` and `ts`. To take less, or more:
+
+```toml
+starloom = { version = "0.4", default-features = false, features = ["engine"] }
+```
+
+Finding the map between two frames from their star lists:
+
+```rust
+use starloom::stacking::register::align::{align, SeedPolicy, SCALE_RANGE};
+use starloom::stacking::register::detect::Star;
+use starloom::stacking::register::RegistrationConfig;
+
+fn print_shift(subject: &[Star], reference: &[Star], size: (usize, usize)) {
+    let config = RegistrationConfig::default();
+    match align(subject, reference, size, size, &config, None, SeedPolicy::QuadFirst, SCALE_RANGE) {
+        Ok(found) => println!("shift {:?} px, rotation {:.3} deg, rms {:.2} px", found.translation, found.rotation_deg, found.rms_px),
+        Err(why) => println!("not registered: {why}"),
+    }
+}
+```
+
+The [API documentation](https://docs.rs/starloom) has a complete example, the units and the conventions. The library runs on the caller's [rayon](https://docs.rs/rayon) pool and builds none; it logs through [`tracing`](https://docs.rs/tracing) and never prints. File writers have plain forms, which write the XISF creator `starloom <version>`, and a `_full` form that takes your own.
+
+## Versions of the results
+
+A stage version is a public constant. When a change moves the output of a stage, that stage's version rises in the same change, so a program that caches results can key them on it.
+
+| Constant | Value | Layer | What it covers |
 | ---- | ---- | ---- | ---- |
-| `ALIGN_VERSION` (`stacking/register/align.rs`) | 1 | `stack` | the registration stage hash and the two-pass key (hash) |
-| `LN_MODEL_VERSION` (`stacking/ln/mod.rs`) | 5 | `stack` | the normalization stage hash and the seeds-calibration hash (hash) |
-| `SNR_GAIN_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | the group statistics and the run summary |
-| `DRIZZLE_KERNEL_VERSION` (`stacking/config.rs`) | 2 | `stack` | the run-level config hash (hash) |
-| `PASS1_ARTIFACT_VERSION` (`stacking/pass1_artifact.rs`) | 1 | `stack` | the pass-1 artifact file header and its stage hash (hash) |
-| `LN_GRID_VERSION` (`stacking/ln/grid.rs`, the `.athln` `VERSION`) | 1 | `stack` | the `.athln` sidecar header |
-| `FITS_ARTIFACT_VERSION` (`stacking/fits_artifact.rs`, the `.athf` version) | 3 | `stack` | the `.athf` file header and the measurement stage hash (`fitsArtifactVersion`) (hash) |
-| `LIGHT_CAL_VERSION` (`calibration_library/mod.rs`) | 1 | base | nothing inside starloom; the caller marks its calibrated lights with it |
-| `MEASURE_STAGE_VERSION` (`stacking/measure.rs`) | 1 | `stack` | the measurement, registration and normalization hashes when not 1 (hash); a bump also raises `PASS1_ARTIFACT_VERSION` with it, because the pass-1 header checks only rustafits' version. In Athenaeum the pass-1 artifact already misses by key without that raise (its stage hash, `pass1_hash_for`, hashes the measurement subtree, which carries the fold); the raise is for a reader of the header alone (a caller with no hash). A bump also re-points two asserts in the application's `stacking/config.rs` tests ("the shipped helper is the versioned one…" and "the shipped measurement helper is the fits-versioned one…") |
-| `INTEGRATE_VERSION` (`stacking/integrate.rs`) | 2 | `stack` | signal: enters no hash |
-| `ENGINE_VERSION` (`integration/engine.rs`) | 2 | `engine` | signal: enters no hash |
-| `PIPELINE_VERSION` (`pipeline/mod.rs`) | 1 | `pipeline` | `SLM_PLV` on every file the command writes, and the manifest |
-| `MANIFEST_VERSION`, `MEASURE_REPORT_VERSION`, `TRANSFORMS_VERSION`, `WEIGHTS_VERSION`, `NORMALIZE_REPORT_VERSION` (`pipeline/formats/`) | 1 each | `pipeline` | the tag of the working-folder file each names; a file by another version is refused |
-| `MEASURE_VERSION` | 8 | lives in `rustafits` | star measurement; unchanged by starloom |
+| `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
+| `MEASURE_STAGE_VERSION` | 11 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
+| `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
+| `LN_MODEL_VERSION` | 11 | `stack` | local normalization; `SLM_LNV` |
+| `INTEGRATE_VERSION` | 5 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
+| `SNR_GAIN_VERSION` | 5 | `stack` | how much the SNR of the master beats that of the best frame |
+| `DRIZZLE_KERNEL_VERSION` | 2 | `stack` | drizzle; `SLM_DZV` |
+| `ENGINE_VERSION` | 2 | `engine` | the per-pixel combine, for calibration masters and master lights |
+| `FITS_ARTIFACT_VERSION` | 5 | `stack` | the `.athf` star list file |
+| `LN_GRID_VERSION` | 1 | `stack` | the `.athln` normalization file |
+| `PIPELINE_VERSION` | 1 | `pipeline` | the command's stages; `SLM_PLV` |
+| `MEASURE_VERSION` | 16 | `rustafits` | the star fit itself; `SLM_MV` |
 
-A change that moves a stage's bytes bumps the stage's version in the same change; the stage goldens below are what notices when it does not.
+## Developing starloom
 
-## Stage goldens
+- **Tests.** `cargo test --features cli` runs everything; `cargo test --no-default-features --features <layer>` one layer. To run the tests of the crates.io tarball, add `--features test-support`.
+- **CI** runs every layer on Linux and the `cli` layer on macOS and Windows. Windows builds as the release does, so CI tests the binary that ships. `Cargo.lock` is committed, and the stage goldens hold for the rustafits it locks.
+- **Releases** come from `main`. The tag `vX.Y.Z` equals the version in `Cargo.toml`, and the release notes are the changelog's section.
+- **Comments in the source** cite "spec §N", "math reference §N", rulings (`R-…`), plans, tasks and issues. Those are Athenaeum's design documents and history, where this crate was first written. The two most cited are public: [the extraction spec](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/specs/2026-11-22-starloom-extraction-design.md) and [the stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md).
 
-`tests/stage_goldens.rs` runs every stage (measure, pass-1 artifact, register, warp, normalization model, `.athln` and `.athf` formats, integrate, SNR gain, drizzle, master bias, master flat, the linear-fit and ESD masters (each with a second stack: a line whose minimiser is not unique, a 78-frame ESD), light calibration, cosmetic correction, and with the `pipeline` feature the whole `run` chain with its drizzle) on a fixed synthetic input on a 2-thread pool and checksums its output. A change that moves a stage's bytes while its version stays is red, and so is a version bump with no new row.
+### Stage goldens
 
-- **A row is keyed by** the stage name, the platform and the versions it was recorded at: the stage's own version first, then the upstream versions its hash folds (for example the registration row also carries `MEASURE_STAGE_VERSION` and rustafits' `MEASURE_VERSION`).
+`tests/stage_goldens.rs` runs every stage (measure, register, warp, normalization model, `.athln` and `.athf` formats, integrate, SNR gain, drizzle, master bias, master flat, the linear-fit and ESD masters (each with a second stack: a line whose minimiser is not unique, a 78-frame ESD), light calibration, cosmetic correction, and with the `pipeline` feature the whole `run` chain with its drizzle) on a fixed synthetic input on a 2-thread pool and checksums its output. A change that moves a stage's bytes while its version stays is red, and so is a version bump with no new row.
+
+- **A row is keyed by** the stage name, the platform and the versions it was recorded at: the stage's own version first, then the upstream versions its hash folds (the registration row also carries `MEASURE_STAGE_VERSION` and rustafits' `MEASURE_VERSION`).
 - **The platform key** is `<arch>-<os>`, because `exp` and `powf` round one ulp differently from one system math library to the next. Float rows exist for `aarch64-macos`, `x86_64-linux` and `x86_64-windows`; the OS image and the rustafits version each set was recorded with are in the comment above it. A platform outside those three checks determinism only (two runs agree) and prints the rows it would record. The one float-free stage, the `.athln` format, has the platform `"*"` and holds everywhere. A red float row when neither starloom nor rustafits changed points at the system math library first.
-- **The build profile.** The float rows hold for the dev profile at opt-level 2, Athenaeum's (its root `Cargo.toml`) and this crate's own standalone (`[profile.dev]` here). At opt-level 0 one measured FWHM rounds one ulp apart and the measure and pass-1 rows go red; never re-record rows from an opt-level 0 build.
+- **The build profile.** The float rows hold for the dev profile at opt-level 2, Athenaeum's (its root `Cargo.toml`) and this crate's own standalone (`[profile.dev]` here). At opt-level 0 one measured FWHM rounds one ulp apart and the measure rows go red; never re-record rows from an opt-level 0 build.
 - **How a row is recorded.** Nothing writes the table. Run `cargo test -p starloom --features cli --test stage_goldens -- --nocapture` (the `cli` feature also computes the `pipeline` row), copy the literal the failure message prints into the table by hand, and do it in the same change as the version bump. A change that moves no number records its row with the reason in its commit message. The rows of another platform come from its CI log: the `Stage golden rows of this platform` step of the Linux `cli`, macOS and Windows jobs runs the test with `--nocapture`, so the literals of a platform with no rows are in that step's output (copy them from there, never from another machine).
-- **The rustafits note.** A row is valid for the rustafits revision `Cargo.lock` locks (Athenaeum's workspace lock inside Athenaeum): the measure, pass-1, register, normalization and integrate stages run rustafits' star fit. A red row right after a rustafits bump means rustafits moved numbers; if its `MEASURE_VERSION` rose, record new rows, and if not, stop the bump.
-- **The pass-1 hook.** To make a stored first pass byte-identical between runs, the test-only `FramePass1::fix_stamp_and_zero_timings` zeroes every wall-clock field it stores; the two inside each rustafits `PlanePrep` go through rustafits' own test hook `PlanePrep::zero_timings` (in the locked rustafits 1.10.0, feature `test-support`, which starloom's `test-support` forwards). Fields the artifact does not store stay as measured.
-
-## Writers
-
-Every writer family that reaches the XISF `CreatorApplication` has plain forms with defaults, which write the default creator `starloom <version>`, and one `_full` form that takes every parameter, the creator string last (`write_image_f32_full`, `write_xisf_f32_full`, `write_xisf_f32_to_full`).
+- **The rustafits note.** A row is valid for the rustafits revision `Cargo.lock` locks (Athenaeum's workspace lock inside Athenaeum): the measure, register, normalization and integrate stages run rustafits' star fit. A red row right after a rustafits bump means rustafits moved numbers; if its `MEASURE_VERSION` rose, record new rows, and if not, stop the bump.
 
 ## References
+
+Every algorithm in this crate was written from scratch, from the published methods listed under [References](#references) and from derivations written down in Athenaeum's design documents (the [stacking math reference](https://github.com/eg013ra1n/athenaeum/blob/ff25561c/docs/superpowers/research/2026-09-08-stacking-math-reference.md) is the main one). No code was taken or ported from any other program. Other programs were used only to compare results. A few methods have no journal paper (the PSF-signal frame weight, local normalization, the hot-pixel map, the Bayer drizzle); they follow the derivations in that reference, and the References section says which. One formula was derived for this crate itself, the tail series of the ESD test's t quantile (under Rejection). The 0.3.0 rewrite of the ESD critical values and of the linear-fit line is written up in [docs/methods-0.3.0.md](docs/methods-0.3.0.md): the methods, the measurements against the earlier routines and the literature searched.
 
 The papers the methods come from, by stage. Each was checked against its publisher's record (DOI) or, for the two without a DOI, the NASA ADS and Caltech library records. Starloom's own code implements the methods under calibration (hot pixels), registration, resampling, normalization, rejection, weighting and drizzle. Star measurement, the debayer and the noise and scale estimators are called from `rustafits`, and the quad hashing from `solvemyastro`; the code of those methods lives in those crates, and the lines say so ("through `rustafits`", "through `solvemyastro`").
 
@@ -217,14 +301,25 @@ The hot-pixel map (a threshold of `median + k · 1.4826 · MAD` over a master da
 | The damped least-squares step of the profile fit | Levenberg, K. (1944). A method for the solution of certain non-linear problems in least squares. Quarterly of Applied Mathematics 2, 164. [doi:10.1090/qam/10666](https://doi.org/10.1090/qam/10666) |
 | The same method, in the form that is implemented | Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. Journal of the Society for Industrial and Applied Mathematics 11, 431. [doi:10.1137/0111030](https://doi.org/10.1137/0111030) |
 | The frame noise from the multiresolution support (an iterated 3-sigma cut on the wavelet layers) | Starck, J.-L., Murtagh, F. (1998). Automatic Noise Estimation from the Multiresolution Support. Publications of the Astronomical Society of the Pacific 110, 193. [doi:10.1086/316124](https://doi.org/10.1086/316124) |
+| The design weights of the star limit's sample, which the frame's sums and the gross trail bar's streak share read | Horvitz, D. G., Thompson, D. J. (1952). A Generalization of Sampling Without Replacement From a Finite Universe. Journal of the American Statistical Association 47, 663. [doi:10.1080/01621459.1952.10483446](https://doi.org/10.1080/01621459.1952.10483446) |
+| The ring census (a star far out of focus is the pupil's image, a ring with a dark core), which the gross defocus bar reads | Tokovinin, A., Heathcote, S. (2006). DONUT: Measuring Optical Aberrations from a Single Extrafocal Image. Publications of the Astronomical Society of the Pacific 118, 1165. [doi:10.1086/506972](https://doi.org/10.1086/506972) |
 
-The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow math reference §1, and the weight reads the frame-common star set described in `src/stacking/common_set.rs`.
+The PSF-signal frame weight and the PSF SNR (the star flux and its mean over the fitted stars, against the frame's noise and sky level) have no paper; they follow the math reference, §1, and the weight reads each frame's flux against one anchor frame (`src/stacking/common_set.rs`), by the methods of the next table.
+
+| What it gives us | Paper |
+| ---- | ---- |
+| A frame's scale as the median flux ratio of its reference stars | Annis, J., Soares-Santos, M., Strauss, M. A., Becker, A. C., Dodelson, S., Fan, X., Gunn, J. E., Hao, J., Ivezic, Z., Jester, S., Jiang, L., Johnston, D. E., Kubo, J. M., Lampeitl, H., Lin, H., Lupton, R. H., Miknaitis, G., Seo, H.-J., Simet, M., Yanny, B. (2014). The Sloan Digital Sky Survey Coadd: 275 deg2 of deep SDSS imaging on Stripe 82. The Astrophysical Journal 794, 120. [doi:10.1088/0004-637X/794/2/120](https://doi.org/10.1088/0004-637X/794/2/120) |
+| Weighing a frame by its flux scale, noise and star size; the flux in an aperture that holds the star | Zackay, B., Ofek, E. O. (2017). How to COAAD images. I. Optimal source detection and photometry of point sources using ensembles of images. The Astrophysical Journal 836, 187. [doi:10.3847/1538-4357/836/2/187](https://doi.org/10.3847/1538-4357/836/2/187) |
+| Why a star counts by its predicted light, never by its own noisy one | Hogg, D. W., Turner, E. L. (1998). A maximum likelihood method to improve faint-source flux and color estimates. Publications of the Astronomical Society of the Pacific 110, 727. [doi:10.1086/316173](https://doi.org/10.1086/316173) |
+
+The gross trail bar's cover (the share of the field's 8 × 8 cells in which the streaks are the majority, so a satellite or a comet's tail does not make a frame trailed) has no paper; it is a count over equal areas, and the published test for streaks on one line, the Hough transform (Duda, R. O., Hart, P. E. (1972). Use of the Hough transformation to detect lines and curves in pictures. Communications of the ACM 15, 11. [doi:10.1145/361237.361242](https://doi.org/10.1145/361237.361242)), was not needed by the data.
 
 ### Registration and resampling
 
 | What it gives us | Paper |
 | ---- | ---- |
 | The quad hash of four stars (ratios of their six distances), which seeds the alignment (through `solvemyastro`) | Lang, D., Hogg, D. W., Mierle, K., Blanton, M., Roweis, S. (2010). Astrometry.net: Blind astrometric calibration of arbitrary astronomical images. The Astronomical Journal 139, 1782. [doi:10.1088/0004-6256/139/5/1782](https://doi.org/10.1088/0004-6256/139/5/1782), [arXiv:0910.2233](https://arxiv.org/abs/0910.2233) |
+| The retry of the quad seed on the brightest stars of each list, in equal numbers, when the whole lists give no seed | Valdes, F. G., Campusano, L. E., Velásquez, J. D., Stetson, P. B. (1995). FOCAS Automatic Catalog Matching Algorithms. Publications of the Astronomical Society of the Pacific 107, 1119. [doi:10.1086/133667](https://doi.org/10.1086/133667) |
 | The random-sample consensus loop that fits a linear model to star pairs with outliers | Fischler, M. A., Bolles, R. C. (1981). Random sample consensus: a paradigm for model fitting with applications to image analysis and automated cartography. Communications of the ACM 24, 381. [doi:10.1145/358669.358692](https://doi.org/10.1145/358669.358692) |
 | The normalized direct linear transform for the homography (points shifted to their centroid and scaled to mean distance square root of 2) | Hartley, R. I. (1997). In defense of the eight-point algorithm. IEEE Transactions on Pattern Analysis and Machine Intelligence 19, 580. [doi:10.1109/34.601246](https://doi.org/10.1109/34.601246) |
 | The thin-plate spline (radial basis `r² ln r` with an affine part) of the distortion layer and of the local scale model | Bookstein, F. L. (1989). Principal warps: thin-plate splines and the decomposition of deformations. IEEE Transactions on Pattern Analysis and Machine Intelligence 11, 567. [doi:10.1109/34.24792](https://doi.org/10.1109/34.24792) |
@@ -245,7 +340,7 @@ Local normalization (a per-pixel scale and offset on a coarse grid, a robust bac
 
 | What it gives us | Paper |
 | ---- | ---- |
-| The generalized extreme studentized deviate rejection | Rosner, B. (1983). Percentage Points for a Generalized ESD Many-Outlier Procedure. Technometrics 25, 165. [doi:10.1080/00401706.1983.10487848](https://doi.org/10.1080/00401706.1983.10487848) |
+| ESD rejection: Rosner's statistic and critical values, with a stop of starloom's own (below) | Rosner, B. (1983). Percentage Points for a Generalized ESD Many-Outlier Procedure. Technometrics 25, 165. [doi:10.1080/00401706.1983.10487848](https://doi.org/10.1080/00401706.1983.10487848) |
 | Robust Chauvenet rejection, and the robust location used for the flux ratios of local normalization | Maples, M. P., Reichart, D. E., Konz, N. C., Berger, T. A., Trotter, A. S., Martin, J. R., Dutton, D. A., Paggen, M. L., Joyner, R. E., Salemi, C. P. (2018). Robust Chauvenet Outlier Rejection. The Astrophysical Journal Supplement Series 238, 2. [doi:10.3847/1538-4365/aad23d](https://doi.org/10.3847/1538-4365/aad23d), [arXiv:1807.05276](https://arxiv.org/abs/1807.05276) |
 | Winsorizing (clamping the tails to a cut-off) in the winsorized sigma clip | Huber, P. J. (1981). Robust Statistics. Wiley. [doi:10.1002/0471725250](https://doi.org/10.1002/0471725250) |
 | The inverse error function behind the Chauvenet quantiles | Giles, M. (2012). Approximating the erfinv Function. In: GPU Computing Gems Jade Edition, 109. Elsevier. [doi:10.1016/B978-0-12-385963-1.00010-1](https://doi.org/10.1016/B978-0-12-385963-1.00010-1) |
@@ -254,6 +349,8 @@ Local normalization (a per-pixel scale and offset on a coarse grid, a robust bac
 | The best line through one point of the least-absolute-deviation fit (a weighted median of the slopes from it) | Karst, O. J. (1958). Linear Curve Fitting Using Least Deviations. Journal of the American Statistical Association 53, 118. [doi:10.1080/01621459.1958.10501430](https://doi.org/10.1080/01621459.1958.10501430) |
 | The descent from one such line to the next | Wesolowsky, G. O. (1981). A new descent algorithm for the least absolute value regression problem. Communications in Statistics – Simulation and Computation 10, 479. [doi:10.1080/03610918108812224](https://doi.org/10.1080/03610918108812224) |
 | Both, and the exact methods of least absolute deviations in general | Bloomfield, P., Steiger, W. L. (1983). Algorithms for LAD. In: Least Absolute Deviations: Theory, Applications, and Algorithms. Birkhäuser. [doi:10.1007/978-1-4684-8574-5_7](https://doi.org/10.1007/978-1-4684-8574-5_7) |
+
+**ESD is not Rosner's generalized ESD.** It stops at the first test that fails; the paper takes the largest test that passes. What the stop buys: on long stacks the star cores of the sharpest frames stay whole (on 92 mono frames the median core peak is 1.00 of the unrejected stack; Rosner's rule 0.80, the linear fit 0.94). On 24 colour frames of mixed seeing it cuts a few more cores than the linear fit does. What it costs: equal outliers mask each other. They are removed up to about one frame in ten to twelve (2 of 24, 3 of 30, 8 of 92, 13 of 160) and stay above that, where the linear fit still removes most of 13 of 92, so a hot pixel that falls on one spot in many undithered frames stays. `auto` takes it from 20 frames; `linearFitClip` stays a choice.
 
 The ESD critical value is read from the sine of the t quantile's angle, `λ = (m−1)·sin θ/√m`, so it needs no cap on `t`, and the t tail is the series `S = (2/ν)·₂F₁(1−ν/2, 1; ν/2+1; −w)`, `w = (1 − sin θ)/(1 + sin θ)`: finite and positive for even `ν`, free of cancellation in both tails. That series was derived for this crate; we did not find it in the literature we searched (which is not a claim that it is new; the search is listed in [docs/methods-0.3.0.md](docs/methods-0.3.0.md)). The quantile is the root of the series by Halley's method in `ln t`. The least-absolute-deviation line of the linear-fit clip is a standard exact method (the two papers above); our own parts are its integer first-order test at a vertex with more than two points on the line, and the rule that picks one canonical line (the midpoint of the optimal slopes, then of the optimal intercepts) when the minimum is not unique, so the answer does not depend on where the search starts.
 
@@ -279,3 +376,7 @@ The inverse-mapping form (one source pixel at a time, clipped to the output pixe
 ### Statistics
 
 The median, the median absolute deviation (scaled by 1.4826 to a standard deviation) and the average deviation are textbook estimators and have no citation. The scale estimators of the previous sections are the ones that do.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).

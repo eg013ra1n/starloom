@@ -1,10 +1,10 @@
 //! The `stack` stage: integration with rejection, weights and local normalization, and the master light.
 //!
 //! This mirrors Athenaeum's Output stage (`process_group_output`) for one group, up to the master write, without the
-//! catalog, the project grid, the crop and the artifact cache (P2-R3):
+//! catalog, the project grid, the crop and the artifact cache:
 //!
 //! 1. the weights and the selection come from [`current_weights`] under the caller's config, over the stored
-//!    measurements and transforms (P2-R21); fewer than 3 included frames is refused, as Athenaeum skips such a group;
+//!    measurements and transforms; fewer than 3 included frames is refused, as Athenaeum skips such a group;
 //! 2. the members are the included, measured, registered frames, in frame order; with local normalization on
 //!    ([`ln_runs`]) each member's grids come from its `.athln` (`<work>/ln/<stem>.athln`) by the status `normalize`
 //!    gave it in `ln/normalize.json`: a frame `normalize` excluded is left out, one it kept on the global normalization
@@ -13,14 +13,14 @@
 //! 3. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
 //!    square root of its sky ([`pick_ln_anchor`](crate::stacking::run_helpers::pick_ln_anchor)), picked over the
 //!    members that are left;
-//! 4. the group is integrated ([`integrate_group`]) in the registration reference's grid with the frame-common star
-//!    set the reweigh found, the rejection-bitmap set Athenaeum creates for large-scale rejection (and for drizzle), and
+//! 4. the group is integrated ([`integrate_group`]) in the registration reference's grid with the anchor's stars
+//!    the reweigh found, the rejection-bitmap set Athenaeum creates for large-scale rejection (and for drizzle), and
 //!    the rejection maps when `integration.writeRejectionMaps` is set and they fit a quarter of the machine's memory;
 //! 5. the master light is written with the standard cards of Athenaeum's `build_master_light_cards` (the anchor's
 //!    copy-through cards, `NCOMBINE`, the weighted `EXPTIME`, `DATE-OBS`/`DATE-END`), the registration reference's
-//!    world-coordinate cards, and starloom's own in place of every `ATH_*` card (P2-R6): `SLM_VER`, `SLM_CFG`,
-//!    `SLM_PLV`, `SLM_REF` (the registration reference's file name) and the versions `SLM_MSV`, `SLM_MV`, `SLM_ALV`,
-//!    `SLM_LNV`, `SLM_INV`.
+//!    world-coordinate cards, and starloom's own in place of every `ATH_*` card: `SLM_VER`, `SLM_CFG`, `SLM_PLV`,
+//!    `SLM_REF` (the registration reference's file name) and the versions `SLM_MSV`, `SLM_MV`, `SLM_ALV`, `SLM_LNV`,
+//!    `SLM_INV`.
 //!
 //! 6. with `drizzle.enabled`, the drizzle runs on the integrated frames while the rejection bitmaps exist and writes
 //!    the drizzled master (and its weight map); see [`drizzle`]. It never fails the stack: a skip or a failure is a
@@ -33,11 +33,11 @@
 //!
 //! **Before any pixel is read**, every included frame must have its transform and, with local normalization on, its
 //! `.athln`; a missing one is an error naming the frame and the command that makes it (`starloom register`, `starloom
-//! normalize`). Nothing compares the products with one another (P2-R24): a `normalize` run under another config is used
-//! as it is. A frame is warped on the fly through its transform: the registered copies `register --write-registered`
-//! may have written hold the same pixels and are not read. A frame's id inside the stage is its index among the frames
-//! it was given, which stands for the catalog id Athenaeum breaks ties on (P2-R10). Everything that decodes a pixel,
-//! warps or integrates runs on the context's pool (SL-9).
+//! normalize`). Nothing compares the products with one another: a `normalize` run under another config is used as it
+//! is. A frame is warped on the fly through its transform: the registered copies `register --write-registered` may
+//! have written hold the same pixels and are not read. A frame's id inside the stage is its index among the frames it
+//! was given, which stands for the catalog id Athenaeum breaks ties on. Everything that decodes a pixel, warps or
+//! integrates runs on the context's pool.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -73,7 +73,7 @@ use crate::stacking::integrate::{
 };
 use crate::stacking::ln::LnFrameGrids;
 use crate::stacking::rej::RejBitmapSet;
-use crate::stacking::weights::FrameWeight;
+use crate::stacking::weights::{defers_weight_gate, FrameWeight};
 
 /// The stage's folder under the working folder: `weights.json` lives there.
 pub const STACK_DIR: &str = "stack";
@@ -90,7 +90,7 @@ const MASTER_COPY_THROUGH: [&str; 26] = [
     "SITELONG", "SITEELEV", "OBSERVER", "ROWORDER",
 ];
 
-/// The version cards a master light carries after the common ones and `SLM_REF` (P2-R6), each one of
+/// The version cards a master light carries after the common ones and `SLM_REF`, each one of
 /// [`VERSION_CARDS`](crate::pipeline::VERSION_CARDS).
 pub const MASTER_VERSION_CARDS: [&str; 5] = ["SLM_MSV", "SLM_MV", "SLM_ALV", "SLM_LNV", "SLM_INV"];
 
@@ -136,7 +136,7 @@ pub struct StackReport {
     /// (the rejection bitmaps were unavailable) or failed (a warning says which): the master stands either way.
     pub drizzle: Option<DrizzleReport>,
     /// Set when the weights were made under other weight settings (mode, formula, keyword, selection) than the ones
-    /// `measure` ran with: the stage re-weighed from the stored measurements and says so (P2-R21).
+    /// `measure` ran with: the stage re-weighed from the stored measurements and says so.
     pub reweighed: Option<String>,
     /// Everything the stage sent to the context's [`Progress`] as a warning, in order: its own and the ones the weights
     /// and the anchor pick raise.
@@ -146,18 +146,19 @@ pub struct StackReport {
 /// Integrates `frames` (calibrated plain-FITS frames `measure` has rows for and `register` has transforms for) into one
 /// master light in `out_dir`, and writes `<work>/stack/weights.json` ([module docs](self)).
 ///
-/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed again
-/// under `cfg` ([`current_weights`], P2-R21). Under [`ln_runs`], `normalize` is the report of the `normalize` run to
-/// stack with (`None` reads `<work>/ln/normalize.json`): a frame it excluded is left out, a frame it kept on the global
-/// normalization stacks without grids, every other member's `.athln` is read, and a report whose status is
-/// [`NormalizeStatus::Off`] stacks the whole group on the global normalization, as Athenaeum's run falls back. Without
-/// local normalization `normalize` is not read.
+/// `measure` holds the stored measurements, `register` the transforms; the weights and the selection are computed
+/// again under `cfg` ([`current_weights`]). Under [`ln_runs`], `normalize` is the report of the `normalize` run to
+/// stack with (`None` reads `<work>/ln/normalize.json`): a frame it excluded is left out, a frame it kept on the
+/// global normalization stacks without grids, every other member's `.athln` is read, and a report whose status is
+/// [`NormalizeStatus::Off`] stacks the whole group on the global normalization, as Athenaeum's run falls back.
+/// Without local normalization `normalize` is not read.
 ///
 /// Refused before any pixel is read: a frame with no row in `measure` (naming `starloom measure`), an included frame
 /// with no transform (naming `starloom register`), with local normalization on no normalize report or an included
-/// frame with no `.athln` (naming `starloom normalize`), and fewer than 3 included frames. The products are built beside their destinations and
-/// renamed into place with the manifest entry ([`commit_stage`]), so a failure or a cancel leaves no entry and no
-/// half-written product. Everything that decodes, warps or integrates runs on the context's pool (SL-9).
+/// frame with no `.athln` (naming `starloom normalize`), and fewer than 3 included frames. The products are built
+/// beside their destinations and renamed into place with the manifest entry ([`commit_stage`]), so a failure or a
+/// cancel leaves no entry and no half-written product. Everything that decodes, warps or integrates runs on the
+/// context's pool.
 #[allow(clippy::too_many_arguments)]
 pub fn stack(
     ctx: &Ctx<'_>,
@@ -362,7 +363,7 @@ fn run(
     };
     let anchor = {
         let refs: Vec<&StackFrame> = members.iter().collect();
-        Ranking::of(&refs, width, height).anchor(ctx).ok_or_else(|| anyhow!("no included frame to anchor normalization"))?
+        Ranking::of(&refs, width, height, defers_weight_gate(cfg.measurement.weight_mode)).anchor(ctx).ok_or_else(|| anyhow!("no included frame to anchor normalization"))?
     };
     let channels = members[anchor].measurement.channels.len();
 
@@ -373,7 +374,7 @@ fn run(
         if sources.iter().all(Option::is_none) {
             refuse!(
                 "Bayer drizzle needs each frame's calibrated CFA mosaic, and none of the {} frames has one beside it; \
-                 run `starloom calibrate --keep-mosaic` on the raw lights (with the debayer on), or turn drizzle.bayer off",
+                 run `starloom calibrate` on the raw lights (with the debayer on, it keeps the mosaic of every frame it debayers), or turn drizzle.bayer off",
                 members.len()
             );
         }
@@ -425,10 +426,11 @@ fn run(
         }
     }
 
-    // The integration, plane by plane, with the frame-common star set the reweigh found.
+    // The integration, plane by plane, with the anchor star set the reweigh found.
     let common_stars: Option<&[Option<Vec<(f64, f64)>>]> =
         (!weights.common_stars.is_empty()).then_some(weights.common_stars.as_slice());
     let input = GroupInput {
+        psf_family: defers_weight_gate(cfg.measurement.weight_mode),
         frames: &members,
         reference: anchor,
         width,
@@ -450,7 +452,7 @@ fn run(
     let on_band = |_band: usize, _bands: usize, _done: u64, _total: u64| {};
     let on_combine = |_rows: usize, _rows_total: usize, _done: u64, _total: u64| {};
     let progress = GroupProgress { on_plane: &on_plane, engine: EngineProgress { on_band: &on_band, on_combine: &on_combine } };
-    let measure_opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure_opts = cfg.measure_options();
     let output: GroupOutput = {
         let _span = tracing::debug_span!("integrate_group").entered();
         integrate_group(&input, &measure_opts, &ctx.pool, ctx.cancel, &progress, io_policy(ctx).with_local_prefetch())

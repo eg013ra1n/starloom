@@ -1,10 +1,10 @@
 //! The config levels and the hashes recorded from them.
 //!
 //! A command's effective config is built in three levels, each over the one before: a built-in preset, a config file,
-//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the `fitStars`
-//! canonicalisation, the LN scale-mode rule and the scale snap) runs last, so a value runs and hashes as it would in
-//! Athenaeum. The hashes ([`stage_hash`], [`config_hash`]) are written into the manifest and the `SLM_CFG` card for
-//! the user to read; nothing compares them (P2-R24).
+//! then `--set` overrides. Athenaeum's algorithm resolution ([`resolve_algorithm`]: the clamps, the LN scale-mode
+//! rule and the scale snap) runs last, so a value runs and hashes as it would in Athenaeum. The hashes
+//! ([`stage_hash`], [`config_hash`]) are written into the manifest and the `SLM_CFG` card for the user to read;
+//! nothing compares them.
 
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::integration::stats::RejectionNormalization;
 use crate::pipeline::Stage;
 use crate::stacking::config::{
-    algorithm_preset, calibration_subtree, measurement_subtree, normalization_subtree, registration_subtree,
+    algorithm_preset, calibration_subtree, check_star_limit, measurement_subtree, normalization_subtree, registration_subtree,
     resolve_algorithm, AlgorithmConfig, StackingPreset,
 };
 
@@ -29,9 +29,17 @@ const SECTIONS: [&str; 7] = [
     "drizzle",
 ];
 
+/// Keys the config no longer has but still reads from a stored document under their old name (`seedThreshold` is the
+/// detection threshold that ran), so a file holding them is not told they were ignored: `(the section's path, the key)`.
+const READ_UNDER_AN_OLD_NAME: [(&str, &str); 1] = [("measurement", "seedThreshold")];
+
 /// Keys that exist but are left out of the serialized config while unset, so a `--set` may still name them and a
 /// file may hold them without their being reported as ignored: `(the section's path, the key)`.
-const ABSENT_WHILE_UNSET: [(&str, &str); 1] = [("measurement", "fitStars")];
+const ABSENT_WHILE_UNSET: [(&str, &str); 0] = [];
+
+fn read_under_an_old_name(at: &str, key: &str) -> bool {
+    READ_UNDER_AN_OLD_NAME.iter().any(|(section, old)| *section == at && *old == key)
+}
 
 fn xxh3_hex(bytes: &[u8]) -> String {
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
@@ -39,9 +47,9 @@ fn xxh3_hex(bytes: &[u8]) -> String {
 
 /// The hash of one stage's config subtree: xxh3-64 of `serde_json::to_string` of the subtree the moved builders
 /// ([`calibration_subtree`], [`measurement_subtree`], [`registration_subtree`], [`normalization_subtree`]) write, as
-/// 16 lowercase hex digits (P2-R9). Athenaeum pins the same value per preset, so a stage hash here changes exactly when
-/// Athenaeum's subtree does. (Athenaeum's stored stage hashes also fold upstream hashes and sources; the two are never
-/// compared, only their subtrees.) A manifest entry records it; nothing compares it.
+/// 16 lowercase hex digits. Athenaeum pins the same value per preset, so a stage hash here changes exactly when
+/// Athenaeum's subtree does. (Athenaeum's stored stage hashes also fold upstream hashes and sources; the two are
+/// never compared, only their subtrees.) A manifest entry records it; nothing compares it.
 ///
 /// [`Stage::Stack`] has no Athenaeum subtree of its own: its hash covers what the stack stage reads and no other stage
 /// does, the `integration`, `drizzle` and `selection` sections and the weight settings.
@@ -149,7 +157,7 @@ fn unread_paths(doc: &Value, norm: &Value, at: &str, out: &mut Vec<String>) {
                 let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
                 match n.get(key) {
                     Some(read) => unread_paths(value, read, &path, out),
-                    None if value.is_null() || absent_while_unset(at, key) => {}
+                    None if value.is_null() || absent_while_unset(at, key) || read_under_an_old_name(at, key) => {}
                     None => out.push(path),
                 }
             }
@@ -170,7 +178,8 @@ fn unread_paths(doc: &Value, norm: &Value, at: &str, out: &mut Vec<String>) {
 ///    algorithm sections are read, and each **replaces** the preset's section whole, as Athenaeum's whole-config rule
 ///    has a stored config replace the default (a section the file leaves out keeps the preset's; a field a section
 ///    leaves out takes the field's default, not the preset's). Every key the config does not read is returned as a
-///    sorted dotted camelCase path (`grouping`, `integration.minWeigth`, …), for the command to name on stderr;
+///    sorted dotted camelCase path (`grouping`, `integration.minWeigth`, …), for the command to name on stderr (a key the
+///    config still reads under its old name, `measurement.seedThreshold`, is not one of them);
 /// 3. `sets`: `(dotted camelCase path, value)` pairs, applied in order to the whole config (so a key the file's section
 ///    left out can be set, and a key the file misspelt cannot). A value that parses as JSON is that value (`0.2`,
 ///    `true`, `{"moffat":8}`); a bare word is a JSON string (`moffat4`). A path naming no key is an error that lists
@@ -203,7 +212,16 @@ pub fn effective_config(
         ignored.sort();
     }
     for (path, raw) in sets {
-        set_path(&mut value, path, parse_set_value(raw)).with_context(|| format!("--set {path}={raw}"))?;
+        let parsed = parse_set_value(raw);
+        // A star limit a user types is input, not a stored document: outside its range it is refused with its error
+        // (a stored document's limit is clamped when the config decodes). Anything that is not a whole number is left to
+        // the decode, which logs and refuses it.
+        if path == "measurement.maxStars" {
+            if let Some(n) = parsed.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                check_star_limit(n).map_err(anyhow::Error::from).with_context(|| format!("--set {path}={raw}"))?;
+            }
+        }
+        set_path(&mut value, path, parsed).with_context(|| format!("--set {path}={raw}"))?;
     }
     let mut cfg: AlgorithmConfig =
         serde_json::from_value(value).context("the effective config is not a valid config")?;
@@ -221,7 +239,6 @@ pub fn effective_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stacking::config::MIN_FIT_STARS;
 
     fn every_preset() -> [(&'static str, StackingPreset); 3] {
         [
@@ -233,13 +250,22 @@ mod tests {
 
     /// Task 6's pins (`every_preset_stage_subtree_is_pinned` in Athenaeum's core), copied: calibration, measurement,
     /// registration, normalization. A change to a subtree moves Athenaeum's hashes, so it moves these too (the
-    /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5, which the subtree folds).
+    /// normalization pins moved with `LN_MODEL_VERSION` 4 → 5 again 5 → 6 (Task 14) and again 7 → 8 (issue #50) and 8 → 9 (issue #77) and 9 → 10, with `starSelection.saturation` gone (issue #80), which the subtree folds; the registration pins with
+    /// `ALIGN_VERSION` 1 → 2, issue #4; every pin moved with `MEASURE_STAGE_VERSION` 2, and the measurement pin again with
+    /// the one yardstick's measurement section: the six removed fields leave the subtree, the key is `detectionThreshold` and
+    /// defaults to 6, Task 11b, fix round 11bx; the measurement, registration and normalization pins again with rustafits'
+    /// `MEASURE_VERSION` 11, issue #35, and again with `MEASURE_STAGE_VERSION` 3, issue #35: all three; the registration pins alone with `ALIGN_VERSION` 2 → 3, issue #37: the measurement and normalization pins stand, the block's floor key is absent at N 9000 and B 2000; and again with `MEASURE_STAGE_VERSION` 4, issue #37 round F1: the measurement, registration and normalization pins all move, the calibration one stands; and again with the floor at every positive budget, issue #37 round F2: the block's floor key is folded at N 9000 and B 2000 too, so the measurement and normalization pins move, the registration and calibration ones stand; and again with `MEASURE_STAGE_VERSION` 5, issue #29: the measurement, registration and normalization pins all move with the version they fold, the calibration one stands, and no subtree reads `selection`, whose gross bars are hashed only where selection is: the stack stage hash and the config hash); and again with `MEASURE_STAGE_VERSION` 6, issue #29 part 2: the measurement, registration and normalization pins all move with the version they fold (was b0403ceaaec1c22a / 22e899b241314f2f / f69d82df6ccde941 for the Default measurement, registration, normalization), the calibration one stands, and `selection` (now with `maxElongationPx`) is still read by no subtree; and again with `MEASURE_STAGE_VERSION` 7 and rustafits' `MEASURE_VERSION` 12, issue #42: the measurement, registration and normalization pins all move with the versions they fold (was db821530fa485015 / 0d18507e484b55b5 / a0f38633d4822815 for the Default measurement, registration, normalization), the calibration one stands; and again with `MEASURE_STAGE_VERSION` 9, `MEASURE_VERSION` 14 and `LIGHT_CAL_VERSION` 2, Athenaeum issue #70: all four move, the calibration one too (was 0f3177998fbce0da / d7948798bcdb0089 / cfa3d9943cf439a2 / 9c38abbb6423d20e for Default); and the normalization pins alone with `LN_MODEL_VERSION` 7, Athenaeum issue #72 (was fba554322f18752c for Default). With rustafits' `MEASURE_VERSION` 15, Athenaeum issue #57: the measurement, registration and normalization pins all move with the version they fold (was 476aa49cba1a9808 / 6c46b130a9f867aa / 4d311ea7f901adf7 for Default), the calibration one stands.
+    /// Issue #83, `MEASURE_VERSION` 16: the measurement, registration and normalization pins move with the version they
+    /// fold; the calibration one stands. Issue #82, `MEASURE_STAGE_VERSION` 10 and `.athf` 5: the same three move.
+    /// Issue #86, `MEASURE_STAGE_VERSION` 11 and `ALIGN_VERSION` 4, and `maxEccentricity` out of `registration.detection` and
+    /// of the block's key: the same three move, the calibration one stands.
+    /// Issue #129, `LN_MODEL_VERSION` 11: the normalization pins move alone.
     #[test]
     fn the_stage_hash_of_every_preset_equals_the_pinned_subtree() {
         let expected = [
-            ("Default", "0f3177998fbce0da", "3e6550bbf1c99012", "0a4a72469833a578", "384661a9762b9367"),
-            ("FastPreview", "0f3177998fbce0da", "3e6550bbf1c99012", "e8bf9794120c4ab5", "fedefb0a9bcdf90f"),
-            ("MaximumQuality", "0f3177998fbce0da", "3e6550bbf1c99012", "dd272ff14698a2da", "1f60474b65cd8ae2"),
+            ("Default", "f4aaa9659b9f1dc9", "fbb01601229f743c", "3b8f2d189ed61d9b", "85ff190c6988a52f"),
+            ("FastPreview", "f4aaa9659b9f1dc9", "fbb01601229f743c", "ac82c3f37f4d6118", "425e3a89c1109690"),
+            ("MaximumQuality", "f4aaa9659b9f1dc9", "fbb01601229f743c", "aef8466ea1f750af", "e9896c9af4368762"),
         ];
         for ((name, p), (pinned_name, cal, mea, reg, nrm)) in every_preset().into_iter().zip(expected) {
             assert_eq!(name, pinned_name);
@@ -355,23 +381,62 @@ mod tests {
         // A set wins over the file; a bare word is a string, anything else is JSON.
         let sets = vec![
             ("integration.minWeight".to_string(), "0.2".to_string()),
-            ("measurement.psfModel".to_string(), "moffat4".to_string()),
+            ("measurement.weightMode".to_string(), "psfSnr".to_string()),
             ("normalization.local.enabled".to_string(), "true".to_string()),
         ];
         let (cfg, _) = effective_config(Some(StackingPreset::FastPreview), Some(&toml_path), &sets).unwrap();
         assert_eq!(cfg.integration.min_weight, 0.2);
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!("moffat4"));
+        assert_eq!(cfg.measurement.weight_mode, crate::stacking::weights::WeightMode::PsfSnr);
         assert!(cfg.normalization.local.enabled);
         let (cfg, _) = effective_config(
             None,
             None,
-            &[("measurement.psfModel".to_string(), "{\"moffat\":8.0}".to_string())],
+            &[("measurement.maxStars".to_string(), "5000".to_string())],
         )
         .unwrap();
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!({"moffat": 8.0}));
-        // The key an unset option leaves out of the serialized config can still be set.
-        let (cfg, _) = effective_config(None, None, &[("measurement.fitStars".to_string(), "4000".to_string())]).unwrap();
-        assert_eq!(cfg.measurement.fit_stars, Some(4000));
+        assert_eq!(cfg.measurement.max_stars, 5000);
+        // A star limit outside 10 to 1 000 000 is refused with its error, never clamped.
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.maxStars".to_string(), "9".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("maxStars 9") && err.contains("10 to 1000000"), "{err}");
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.maxStars".to_string(), "2000000".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("maxStars 2000000") && err.contains("10 to 1000000"), "{err}");
+
+        // A stored config file is not input: its star limit clamps with a warning, whole, and decodes.
+        let stored = dir.path().join("stored.json");
+        std::fs::write(&stored, "{\"measurement\":{\"maxStars\":5,\"detectionSigma\":20,\"seedThreshold\":4.5}}").unwrap();
+        let (cfg, ignored) = effective_config(None, Some(&stored), &[]).unwrap();
+        assert_eq!((cfg.measurement.max_stars, cfg.measurement.detection_threshold), (10, 4.5));
+        // `seedThreshold` is read (it is the threshold that ran), so the file is not told it was ignored; the removed peak
+        // level is.
+        assert_eq!(ignored, ["measurement.detectionSigma"]);
+        // The removed peak level is no key to set any more.
+        let err = format!(
+            "{:#}",
+            effective_config(None, None, &[("measurement.detectionSigma".to_string(), "20".to_string())]).unwrap_err()
+        );
+        assert!(err.contains("unknown key `detectionSigma`") && err.contains("detectionThreshold"), "{err}");
+
+        // Registration's cut on a star's shape is gone (Athenaeum issue #86): a stored file that holds it reads as one that
+        // does not and is told so, whatever the value, and it is no key to set; the selection's own cap is another key.
+        let (plain, _) = effective_config(None, None, &[]).unwrap();
+        let shaped = dir.path().join("shaped.json");
+        for cut in ["0.8", "0.5"] {
+            std::fs::write(&shaped, format!("{{\"registration\":{{\"detection\":{{\"minSnr\":10,\"maxEccentricity\":{cut}}}}}}}")).unwrap();
+            let (cfg, ignored) = effective_config(None, Some(&shaped), &[]).unwrap();
+            assert_eq!(cfg, plain, "{cut}");
+            assert_eq!(config_hash(&cfg), config_hash(&plain), "{cut}");
+            assert_eq!(ignored, ["registration.detection.maxEccentricity"]);
+        }
+        let set = |path: &str| effective_config(None, None, &[(path.to_string(), "0.9".to_string())]);
+        let err = format!("{:#}", set("registration.detection.maxEccentricity").unwrap_err());
+        assert!(err.contains("unknown key `maxEccentricity`") && err.contains("minSnr"), "{err}");
+        assert_eq!(set("selection.maxEccentricity").unwrap().0.selection.max_eccentricity, Some(0.9));
 
         // A JSON file works the same.
         let json_path = dir.path().join("c.json");
@@ -399,14 +464,9 @@ mod tests {
     #[test]
     fn a_set_value_is_resolved_as_athenaeum_resolves_it() {
         let set = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
-        // fitStars under the floor max(MIN_FIT_STARS, registration.maxStars) is clamped up to it.
-        let (cfg, _) = effective_config(None, None, &set("measurement.fitStars", "50")).unwrap();
-        let floor = MIN_FIT_STARS.max(cfg.registration.max_stars as u32);
-        assert_eq!(cfg.measurement.fit_stars, Some(floor));
-        // At or above measurement.maxStars it means all, stored as None, so the hash is the default's.
-        let (cfg, _) = effective_config(None, None, &set("measurement.fitStars", "100000")).unwrap();
-        assert_eq!(cfg.measurement.fit_stars, None);
-        assert_eq!(config_hash(&cfg), config_hash(&AlgorithmConfig::default()));
+        // The detection threshold is brought into the matched filter's range (2 to 20).
+        let (cfg, _) = effective_config(None, None, &set("measurement.detectionThreshold", "50")).unwrap();
+        assert_eq!(cfg.measurement.detection_threshold, crate::stacking::config::MAX_DETECTION_THRESHOLD);
         // A fixed LN scale snaps to a supported size; a clamp brings a value into its range.
         let (cfg, _) = effective_config(
             None,
@@ -420,6 +480,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.normalization.local.scale, 768);
         assert_eq!(cfg.registration.tps_smoothing, crate::stacking::config::MAX_TPS_SMOOTHING);
+        // Athenaeum #29 part 2, review r1: the selection's ranges, as every Athenaeum entry point resolves them.
+        let (cfg, _) = effective_config(None, None, &set("selection.maxElongationPx", "0")).unwrap();
+        assert_eq!(cfg.selection.max_elongation_px, Some(crate::stacking::config::ELONGATION_PX_RANGE.0));
     }
 
     /// Recommendation A: every key the config does not read is named, as a dotted path; a whole Athenaeum config
@@ -435,14 +498,18 @@ mod tests {
         let path = dir.path().join("c.json");
         std::fs::write(
             &path,
-            "{\"measurement\":{\"fitStars\":null,\"psfModel\":{\"moffat4\":null},\"nope\":{\"deep\":1}},\
+            "{\"measurement\":{\"fitStars\":4000,\"seedSource\":\"peak\",\"psfModel\":{\"moffat4\":null},\"nope\":{\"deep\":1}},\
               \"integration\":{\"minWeigth\":0.1}}",
         )
         .unwrap();
         let (cfg, ignored) = effective_config(None, Some(&path), &[]).unwrap();
-        assert_eq!(ignored, ["integration.minWeigth", "measurement.nope"]);
-        assert_eq!(cfg.measurement.fit_stars, None);
-        assert_eq!(serde_json::to_value(&cfg.measurement.psf_model).unwrap(), serde_json::json!("moffat4"));
+        // A config written before the one yardstick still loads: the removed keys are read as keys the config does not
+        // read (and reported as such), not refused.
+        assert_eq!(
+            ignored,
+            ["integration.minWeigth", "measurement.fitStars", "measurement.nope", "measurement.psfModel", "measurement.seedSource"]
+        );
+        assert_eq!(cfg.measurement, crate::stacking::config::MeasurementConfig::default());
     }
 
     #[test]

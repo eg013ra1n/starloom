@@ -1,5 +1,5 @@
 //! Drizzle inside `stack`: Athenaeum's drizzle block of the Output stage, for one group, without the catalog, the
-//! project grid and the crop (P2-R3).
+//! project grid and the crop.
 //!
 //! `stack` runs it after the integration, while the rejection bitmaps still exist (`<work>/.tmp/stack-rej/`, removed
 //! when `stack` returns), when `drizzle.enabled` is set. What it does, as Athenaeum's block does:
@@ -18,21 +18,21 @@
 //! - It reports its progress under its own label, `drizzle`, with its own counter (the integration's ends at 100%
 //!   under `stack` first).
 //! - Bayer drizzle (`drizzle.bayer`, three planes, the debayer on) deposits each colour from the frame's calibrated CFA
-//!   mosaic, `c_<stem>.fits` beside the debayered `c_<stem>_d.fits` that `calibrate --keep-mosaic` writes (a plain
-//!   `calibrate` into the same folder removes the mosaics of the frames it writes, so none outlives its calibration; a
-//!   frame not named `c_…_d` has none; `mosaic_sources`). A frame with no mosaic is deposited from its debayered planes, with a warning; **a stack in
-//!   which no frame has one is refused before any pixel is read**, naming the flag (Athenaeum falls back for every frame
-//!   in that case: its calibration stage always keeps the mosaics, and a CLI user may not have asked it to).
+//!   mosaic, `c_<stem>.fits` beside the debayered `c_<stem>_d.fits`: `calibrate` keeps the mosaic of every frame it
+//!   debayers, a Bayer drizzle or not (`mosaic_sources`; a frame not named `c_…_d` has none). A frame with no mosaic is
+//!   deposited from its debayered planes, with a warning; **a stack in which no frame has one is refused before any
+//!   pixel is read**, naming `starloom calibrate`, which writes them (Athenaeum falls back for every frame in that case;
+//!   a folder calibrated before the mosaics were kept has none).
 //!
 //! Products: `<out>/master_drizzle<s>x.fits` (or `.xisf`, as the master), and with `drizzle.writeWeightMap`
 //! `<out>/master_drizzle<s>x_weight.fits` (the master's container too, as Athenaeum writes it). Their cards are the
-//! master's with the world-coordinate block scaled by the drizzle factor (`CRPIX`, `CD`, `CDELT` and the SIP terms, as
-//! Athenaeum's `scale_plate_solve` scales the solve) and `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV` (P2-R6) in place
-//! of `ATH_DRZ`, `ATH_DRZP` and `ATH_DRZK`; `A_DMAX` and `B_DMAX` (SIP distortion extents in source pixels, which Athenaeum
-//! neither scales nor writes) are not carried. A drizzle coverage map is not written: the pipeline has no coverage-map
-//! setting, and the master has none.
+//! master's with the world-coordinate block scaled by the drizzle factor (`CRPIX`, `CD`, `CDELT` and the SIP terms,
+//! as Athenaeum's `scale_plate_solve` scales the solve) and `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV` in place
+//! of `ATH_DRZ`, `ATH_DRZP` and `ATH_DRZK`; `A_DMAX` and `B_DMAX` (SIP distortion extents in source pixels, which
+//! Athenaeum neither scales nor writes) are not carried. A drizzle coverage map is not written: the pipeline has no
+//! coverage-map setting, and the master has none.
 //!
-//! Everything that decodes, deposits or writes runs on the context's pool (SL-9): `stack` calls this inside it.
+//! Everything that decodes, deposits or writes runs on the context's pool: `stack` calls this inside it.
 
 use std::path::{Path, PathBuf};
 
@@ -380,7 +380,7 @@ pub(crate) fn drizzle(ctx: &Ctx<'_>, input: &Inputs<'_>) -> std::result::Result<
         })
         .collect();
 
-    let measure = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
+    let measure = cfg.measure_options();
     let drizzle_input = DrizzleInput {
         frames: &frames,
         width: input.width,
@@ -398,7 +398,7 @@ pub(crate) fn drizzle(ctx: &Ctx<'_>, input: &Inputs<'_>) -> std::result::Result<
         write_weight_map: drizzle_cfg.write_weight_map,
         write_coverage: false,
         stats_on_covered: false,
-        stats_rect: None,
+        stats_area: None,
         measure: &measure,
         ram_total_bytes: None,
         force_exact_overlap_for_measurement: false,

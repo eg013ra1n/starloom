@@ -20,7 +20,6 @@
   },
   "measurement": {
     "weightMode": "psfSignalWeight",
-    "psfModel": "auto",
     "maxStars": 9000,
     "formula": {
       "fwhm": 15.0,
@@ -30,18 +29,18 @@
       "pedestal": 50.0
     },
     "keyword": "SSWEIGHT",
-    "detectionSigma": 20.0,
-    "seedPrefilter": "none",
-    "seedDetector": "peak",
-    "seedSource": "matchedFilter",
-    "seedThreshold": 6.0
+    "detectionThreshold": 6.0
   },
   "selection": {
     "minWeightFraction": 0.05,
     "maxFwhmPx": null,
     "maxEccentricity": null,
     "minStars": null,
-    "excludeOnRegistrationFailure": true
+    "maxElongationPx": null,
+    "excludeOnRegistrationFailure": true,
+    "maxStreakShare": 0.4,
+    "streakCover": 0.3,
+    "maxRingShare": 0.5
   },
   "reference": {
     "mode": "auto",
@@ -61,8 +60,7 @@
     "maxRmsPx": 2.0,
     "failOnMaxRms": false,
     "detection": {
-      "minSnr": 10.0,
-      "maxEccentricity": 0.8
+      "minSnr": 10.0
     },
     "writeRegisteredFrames": false
   },
@@ -76,12 +74,10 @@
       "scaleMode": "auto",
       "gridSize": 4,
       "referenceFrames": 20,
-      "psfModel": "auto",
       "localScale": false,
       "starSelection": {
         "minPeakSnr": 40.0,
-        "maxStars": 500,
-        "saturation": 0.75
+        "maxStars": 500
       },
       "fluxEstimator": "commonAperture",
       "aperture": "growthCurve"
@@ -93,7 +89,7 @@
       "method": "auto"
     },
     "minWeight": 0.005,
-    "rangeLow": 0.0,
+    "rangeLow": null,
     "rangeHigh": null,
     "writeRejectionMaps": false,
     "largeScale": {

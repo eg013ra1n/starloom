@@ -8,11 +8,9 @@ pub const ROW_ORDER_TOP_DOWN: &str = "TOP-DOWN";
 /// The spelling of a bottom-up row order (row 0 is the bottom row of the sky image), the `ROWORDER` card value.
 pub const ROW_ORDER_BOTTOM_UP: &str = "BOTTOM-UP";
 
-/// The row-order rule over an already-read `ROWORDER` value — the ONE
-/// place the table in the module docs is encoded (M4d Task 2 fix round 1,
-/// ruling R-T2-1: the XISF writer and the stacking run both need this
-/// answer over a card they already hold, and a second copy of the rule is
-/// exactly how a 180° flip goes unnoticed).
+/// The row-order rule over an already-read `ROWORDER` value — the ONE place the table in the module docs is encoded
+/// (the XISF writer and the stacking run both need this answer over a card they already hold, and a second copy of
+/// the rule is exactly how a 180° flip goes unnoticed).
 ///
 /// `TOP-DOWN` → `false`; `BOTTOM-UP`, an unrecognized explicit value, and a
 /// missing card → `true`, the astronomical default. Case-insensitive, and

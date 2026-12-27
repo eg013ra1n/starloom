@@ -1,4 +1,4 @@
-//! The command's stdout and stderr (P2-R13): the one place in starloom that writes to either.
+//! The command's stdout and stderr: the one place in starloom that writes to either.
 //!
 //! stdout carries command products only (`facts`, `config show`); progress, warnings, notes and the summary line go to
 //! stderr. Both go through `std::io::Write` handles, and a closed pipe is not an error (`starloom facts | head`).

@@ -1,43 +1,41 @@
 //! The `calibrate` stage: raw lights to calibrated frames, and the checks that refuse a mismatch before any pixel is
 //! read.
 //!
-//! This mirrors Athenaeum's calibrated-light generation (`resolve_generation_mapped` and `execute_generation`) without
-//! the catalog. For each group: a dark, flat or bias given as raw frames is first built into a master under
-//! `<work>/masters/` ([`build_master`]); then each light is calibrated (dark, else bias; then flat), its hot pixels are
-//! replaced by the master dark's map, an OSC light is debayered, and the frame is written beside the others in the
-//! output folder as plain FITS (or XISF when asked). The lights and the calibration frames may be compressed
-//! (P2-R22).
+//! This mirrors Athenaeum's calibrated-light generation (`resolve_generation_mapped` and `execute_generation`)
+//! without the catalog. For each group: a dark, flat or bias given as raw frames is first built into a master under
+//! `<work>/masters/` ([`build_master`]); then each light is calibrated (dark, else bias; then flat), its hot pixels
+//! are replaced by the master dark's map, an OSC light is debayered, and the frame is written beside the others in
+//! the output folder as plain FITS (or XISF when asked). The lights and the calibration frames may be compressed.
 //!
 //! The header of a calibrated light is Athenaeum's (`build_light_cal_cards`, then the debayer and hot-pixel cards
 //! `execute_generation` appends) with `SLM_*` cards in place of every `ATH_*` card but `ATH_CSRC`: `IMAGETYP`,
 //! `CALSTAT`, the light's copy-through cards ([`COPY_THROUGH_KEYWORDS`]), the three common cards, then `SLM_CSRN`
 //! (the light's file name), `SLM_CDRK` / `SLM_CFLT` / `SLM_CBIA` (the file name of the master applied, no catalog
 //! id), `SLM_CSCL`, `SLM_CFNM`, `SLM_CPED`, `SLM_LCV`, the per-channel flat cards and `SLM_CTRM` when they apply, and
-//! last `SLM_CDBM` and `SLM_CHPX`. No card of Athenaeum's own is read or written (SL-8).
+//! last `SLM_CDBM` and `SLM_CHPX`. No card of Athenaeum's own is read or written.
 //!
-//! [`preflight`] is the whole of the checking, from headers alone (SL-20): a size mismatch, a frame with more than
-//! one plane and a raw calibration set too small for a master are refused, another sub-frame origin and a flat of
-//! another CFA phase are warned about, and a group whose lights cannot be calibrated at all (no master, or a bias
-//! alone with the fallback off) has them excluded with Athenaeum's reason, as its run excludes them. [`calibrate`]
-//! runs it first, so a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that
-//! decodes a pixel runs on the context's pool (SL-9).
+//! [`preflight`] is the whole of the checking, from headers alone: a size mismatch, a frame with more than one plane
+//! and a raw calibration set too small for a master are refused, another sub-frame origin and a flat of another CFA
+//! phase are warned about, and a group whose lights cannot be calibrated at all (no master, or a bias alone with the
+//! fallback off) has them excluded with Athenaeum's reason, as its run excludes them. [`calibrate`] runs it first, so
+//! a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that decodes a pixel
+//! runs on the context's pool.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use astroimage::header::{header_key_map, header_text, FrameFacts, HeaderFormat};
+use astroimage::header::{header_key_map, header_text, FrameFacts};
 use rayon::prelude::*;
 
 use crate::calibration_library::cosmetic::{apply_hot_pixel_correction, hot_pixel_map_from_dark, HotPixelMapOutcome};
 use crate::calibration_library::debayer::{compute_calstat, debayer_plane, drop_mosaic_cards};
-use crate::calibration_library::flat_cards::{has_compressed_name, SlmFlatCards, SLM_CSCL};
+use crate::calibration_library::flat_cards::{SlmFlatCards, SLM_CSCL};
 use crate::calibration_library::light_cal::{
     calibrate_light_compute_resolved, calibrate_light_compute_with_cards, preload_master_plane,
-    resolve_flat_norm_divisor_with, scale_divisor_for_bitpix, BiasFallback, FlatNormDivisor, LightCalInputs,
+    resolve_flat_norm_divisor_with, BiasFallback, FlatNormDivisor, LightCalInputs,
     PreloadedMasters,
 };
 use crate::calibration_library::options::CalibratedLightOptions;
@@ -46,7 +44,6 @@ use crate::calibration_library::COPY_THROUGH_KEYWORDS;
 use crate::fits_writer::{
     write_fits_f32_with, write_image_f32_with, Card, CardValue, Durability, OutputFormat, XisfBounds,
 };
-use crate::integration::banded::probe_bitpix;
 use crate::integration::cfa::CfaGeometry;
 use crate::pipeline::cards::{
     common_cards, version_card, SLM_CBIA, SLM_CCFA, SLM_CDBM, SLM_CDRK, SLM_CFLT, SLM_CFNB, SLM_CFNG, SLM_CFNM, SLM_CFNR,
@@ -61,6 +58,7 @@ use crate::pipeline::master::{
 };
 use crate::pipeline::{warn_user, Ctx, FrameKey, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
+use crate::stacking::run_helpers::keeps_mosaic_for_measure;
 
 /// What one calibrated frame came from and what was done to it.
 #[derive(Debug, Clone)]
@@ -86,7 +84,7 @@ pub struct CalibratedFrameReport {
 /// What a `calibrate` run did.
 #[derive(Debug, Clone, Default)]
 pub struct CalibrateReport {
-    /// The calibrated frames, in the order every later stage keeps (P2-R10: `DATE-OBS`, then input position).
+    /// The calibrated frames, in the order every later stage keeps (`DATE-OBS`, then input position).
     pub frames: Vec<CalibratedFrameReport>,
     /// The masters built from raw calibration frames, under `<work>/masters/`.
     pub masters: Vec<MasterReport>,
@@ -308,8 +306,8 @@ fn check(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Result<Checked> 
     Ok(Checked { warnings, facts: cache, excluded })
 }
 
-/// Checks every group's lights and calibration frames against each other from their headers alone, before any pixel is
-/// read (SL-20), and returns the warnings; [`preflight_with`] with the default options.
+/// Checks every group's lights and calibration frames against each other from their headers alone, before any pixel
+/// is read, and returns the warnings; [`preflight_with`] with the default options.
 pub fn preflight(groups: &[CalGroup]) -> Result<Vec<String>> {
     preflight_with(groups, &CalibratedLightOptions::default())
 }
@@ -339,7 +337,7 @@ pub fn preflight(groups: &[CalGroup]) -> Result<Vec<String>> {
 ///
 /// Exposure, temperature, filter and gain are not checked. Only the bias a light is calibrated with (none when there
 /// is a dark) is checked. A compressed frame is read for its logical header, so its size is the image's; a gzip file
-/// is inflated to find it, which takes seconds per frame (P2-R22), and a truncated one fails here, naming it.
+/// is inflated to find it, which takes seconds per frame, and a truncated one fails here, naming it.
 pub fn preflight_with(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Result<Vec<String>> {
     check(groups, opts).map(|c| c.warnings)
 }
@@ -404,39 +402,6 @@ pub(crate) fn encode_ident(s: &str) -> String {
 /// The file name of a path, as the identity cards carry it.
 pub(crate) fn file_name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
-}
-
-/// Whether the logical header of a light says what its depth is, not the physical one the direct reader probes: a
-/// compressed light (`.fz`, gzip by name or by its first bytes) or one whose image sits in an extension behind an empty
-/// primary (`NAXIS = 0`).
-fn depth_is_logical(path: &Path) -> bool {
-    if has_compressed_name(path) {
-        return true;
-    }
-    let mut block = [0u8; 2880];
-    let read = std::fs::File::open(path).and_then(|mut f| f.read(&mut block)).unwrap_or(0);
-    if read >= 2 && block[0] == 0x1f && block[1] == 0x8b {
-        return true;
-    }
-    block[..read].chunks(80).take_while(|card| !card.starts_with(b"END")).any(|card| {
-        card.starts_with(b"NAXIS   =")
-            && std::str::from_utf8(&card[9..]).ok().and_then(|v| v.split('/').next()).and_then(|v| v.trim().parse::<i64>().ok()) == Some(0)
-    })
-}
-
-/// The divisor a light's pixels are scaled by (`SLM_CSCL`). Athenaeum's rule (`light_bitpix`, then
-/// `scale_divisor_for_bitpix`): the depth `probe_bitpix` reads off a plain 2-D primary HDU, and the historic 65535 for
-/// everything it cannot read (a 3-D one-plane file, a header over 64 blocks, an XISF) whatever the real depth. A
-/// compressed or extension-HDU light is not a file Athenaeum catalogues and the direct reader cannot probe it; it
-/// takes the depth `probe_bitpix` would give the same image stored plain, its logical `BITPIX` (P2-R22).
-fn scale_divisor_of(light: &Path, facts: &FrameFacts) -> f64 {
-    let bitpix = probe_bitpix(light).or_else(|| {
-        (facts.format == HeaderFormat::Fits && depth_is_logical(light))
-            .then_some(facts.bitpix)
-            .flatten()
-            .and_then(|b| i32::try_from(b).ok())
-    });
-    scale_divisor_for_bitpix(bitpix)
 }
 
 /// What the header of one calibrated light says about how it was made.
@@ -631,7 +596,6 @@ fn calibrate_one(
     hot_maps: &HashMap<FrameKey, Arc<HotPixelMapOutcome>>,
 ) -> Result<Done> {
     let name = |e: &dyn std::fmt::Display| anyhow!("{}: {e}", job.light.display());
-    let scale_divisor = scale_divisor_of(job.light, job.facts);
 
     let dark_applied = masters.dark.is_some();
     let bias_applied = !dark_applied && masters.bias.is_some();
@@ -647,7 +611,6 @@ fn calibrate_one(
         flat_norm_mode: opts.flat_norm_mode,
         cfa_geometry: job.cfa,
         params: opts.params,
-        scale_divisor,
         output_path: PathBuf::new(),
         cards: Vec::new(),
         scratch_dir: scratch.to_path_buf(),
@@ -670,7 +633,7 @@ fn calibrate_one(
     ctx.check_cancelled()?;
 
     // The header up to the debayer: the same cards head the mosaic and the debayered frame.
-    let base = light_cards(&LightCardInputs {
+    let mut base = light_cards(&LightCardInputs {
         light: job.light,
         facts: job.facts,
         cfg_hash,
@@ -678,13 +641,14 @@ fn calibrate_one(
         dark: if dark_applied { masters.dark.as_deref() } else { None },
         flat: masters.flat.as_deref(),
         bias: if bias_applied { masters.bias.as_deref() } else { None },
-        scale_divisor,
+        scale_divisor: outcome.scale_divisor,
         flat_norm_divisor: outcome.flat_norm_divisor,
         flat_channel_divisors: outcome.flat_channel_divisors,
         pedestal_dn: opts.params.pedestal_dn,
         trim_fraction: (masters.flat.is_some() && opts.flat_norm && opts.flat_norm_mode == FlatNormMode::TrimmedMeanWhole)
             .then_some(opts.params.trim_fraction),
     })?;
+    outcome.apply_to_cards(&mut base)?;
     let hot_card = match hot_pixels_replaced {
         Some(n) => Some(Card::new(SLM_CHPX, CardValue::Integer(n as i64))?.with_comment("hot pixels replaced")),
         None => None,
@@ -761,21 +725,21 @@ fn remove_parts(parts: impl IntoIterator<Item = PathBuf>) {
 /// bias; a bias alone with [`BiasFallback::SkipFrame`]) are excluded with its reason as a warning each and nothing is
 /// written for them; when no light is left the run fails. The products are built beside their destinations and moved
 /// into place together with the entry ([`commit_stage`]), so a failure (a truncated gzip light, a cancel) leaves no
-/// product and no entry. The entry's products are the calibrated frames in the frame order of P2-R10 (`DATE-OBS`, then
-/// input position, across the calibrated lights of all groups), and its `sources` hold each raw light's facts, keyed by
-/// the product.
+/// product and no entry. The entry's products are the calibrated frames in the frame order (`DATE-OBS`, then input
+/// position, across the calibrated lights of all groups), and its `sources` hold each raw light's facts, keyed by the
+/// product.
 ///
-/// With `opts.keep_mosaic`, an OSC light that is debayered also leaves its calibrated, hot-pixel-corrected CFA mosaic
-/// beside it as `c_<name>.fits` (the mono spelling of the same name, always plain FITS, the mosaic's cards, no
-/// `SLM_CDBM`), as Athenaeum's `execute_generation` does for a Bayer drizzle; the mosaic is no product of the entry.
-/// Without `keep_mosaic`, a `c_<name>.fits` an earlier calibrate left beside a debayered frame this call wrote is
-/// removed once the stage is committed: the Bayer drizzle ties a mosaic to its frame by file name, and that mosaic
-/// belongs to another calibration (the same command removes its own stale product, P2-R24).
+/// An OSC light that is debayered always leaves its calibrated, hot-pixel-corrected CFA mosaic beside it as
+/// `c_<name>.fits` ([`keeps_mosaic_for_measure`]: the mono spelling of the same name, always plain FITS, the mosaic's
+/// cards, no `SLM_CDBM`): Measure measures the frame's one star list on it, and a Bayer drizzle deposits from it. The
+/// mosaic is no product of the entry, and `opts.keep_mosaic` no longer decides (it was the drizzle's want, a subset of
+/// this one). A mosaic of an earlier calibration is replaced with the frame it belongs to; none is ever left beside a
+/// frame it does not describe, because the calibrate that writes a frame writes its mosaic.
 ///
 /// Lights are calibrated on the context's pool, as many at once as its memory budget allows; everything that decodes
-/// a pixel runs there (SL-9). A hot-pixel map is measured once per master dark and a flat-normalization divisor
-/// resolved once per (flat, mosaic phase) for the whole run. The command clears the scratch folder (`<work>/.tmp/`)
-/// when it starts ([`begin_writing`](crate::pipeline::begin_writing)).
+/// a pixel runs there. A hot-pixel map is measured once per master dark and a flat-normalization divisor resolved
+/// once per (flat, mosaic phase) for the whole run. The command clears the scratch folder (`<work>/.tmp/`) when it
+/// starts ([`begin_writing`](crate::pipeline::begin_writing)).
 pub fn calibrate(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
@@ -820,8 +784,11 @@ pub fn calibrate(
         let debayer = opts.debayer_osc && cfa_of(&all_facts[i]).is_some();
         let stem = frame_stem(light);
         let file = format!("c_{stem}{}.{ext}", if debayer { "_d" } else { "" });
-        // The mosaic is the same stem under the mono spelling, always FITS; no other product may take its name.
-        let mosaic = (opts.keep_mosaic && debayer).then(|| format!("c_{stem}.{}", OutputFormat::Fits.extension()));
+        // The mosaic is the same stem under the mono spelling, always FITS; no other product may take its name. An OSC light
+        // being debayered always keeps it: Measure measures the frame's one star list on it (`opts.keep_mosaic` no longer
+        // decides, the Bayer drizzle's want is a subset of this one).
+        let mosaic = keeps_mosaic_for_measure(cfa_of(&all_facts[i]).is_some(), opts.debayer_osc)
+            .then(|| format!("c_{stem}.{}", OutputFormat::Fits.extension()));
         for name in std::iter::once(&file).chain(mosaic.as_ref()) {
             if let Some(first) = seen.insert(name.to_lowercase(), i) {
                 refuse!(
@@ -1021,33 +988,36 @@ pub fn calibrate(
         remove_parts(moves.iter().map(|(part, _)| part.clone()));
         return Err(e);
     }
-    // A mosaic an earlier calibrate left beside a debayered frame this run wrote describes another calibration: a Bayer
-    // drizzle would deposit its pixels next to this run's frame by file name alone. The command that writes the frame
-    // removes the product it no longer makes, as `stack` does for its own outputs (P2-R24).
-    for (i, dest) in dests.iter().enumerate() {
-        let debayered = opts.debayer_osc && cfa_of(&all_facts[i]).is_some();
-        if !debayered || mosaics[i].is_some() {
-            continue;
+    remove_stale_debayered(&all_paths, &dests, &mosaics, &out_dir, &mut report.warnings);
+    tracing::info!(frames = total, masters = report.masters.len(), "calibrate stage written");
+    Ok(report)
+}
+
+/// Removes the debayered frame an earlier calibration left beside a frame this one wrote WITHOUT a debayer
+/// (`c_<stem>_d.<ext>` beside the new `c_<stem>.fits`): Measure pairs a debayered frame with the `c_<stem>.fits` beside
+/// it as its mosaic, and this one is the new calibration's own frame, not that debayered frame's mosaic. Only a file that
+/// is a debayered frame (it carries `SLM_CDBM`) and that this run does not write itself is removed; a failure to remove
+/// is logged and warned about, and the run goes on (the mirror of the mosaics a debayering calibrate replaces).
+fn remove_stale_debayered(lights: &[PathBuf], dests: &[PathBuf], mosaics: &[Option<PathBuf>], out_dir: &Path, warnings: &mut Vec<String>) {
+    let written: std::collections::HashSet<String> =
+        dests.iter().filter_map(|d| d.file_name()).map(|n| n.to_string_lossy().to_lowercase()).collect();
+    for (light, mosaic) in lights.iter().zip(mosaics) {
+        if mosaic.is_some() {
+            continue; // this frame was debayered: its mosaic replaced the earlier one
         }
-        let stale = out_dir.join(format!("c_{}.{}", frame_stem(&all_paths[i]), OutputFormat::Fits.extension()));
-        // A name another product of this run took is that product, not a stale mosaic.
-        let is_product = dests.iter().any(|d| d.to_string_lossy().to_lowercase() == stale.to_string_lossy().to_lowercase());
-        if is_product || !stale.is_file() {
-            continue;
-        }
-        match std::fs::remove_file(&stale) {
-            Ok(()) => tracing::info!(path = %stale.display(), frame = %dest.display(), "stale cfa mosaic removed"),
-            Err(e) => {
-                let message = format!(
-                    "{} is a calibrated CFA mosaic of an earlier calibration and could not be removed ({e}); a Bayer drizzle would deposit it beside {}",
-                    stale.display(),
-                    dest.display()
-                );
-                warn_user(ctx, &message);
-                report.warnings.push(message);
+        for ext in [OutputFormat::Fits.extension(), OutputFormat::Xisf.extension()] {
+            let stale = format!("c_{}_d.{ext}", frame_stem(light));
+            let path = out_dir.join(&stale);
+            if written.contains(&stale.to_lowercase()) || !path.is_file() || !crate::pipeline::measure::is_debayered(&path) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "calibrate: removed a debayered frame of an earlier calibration"),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "calibrate: cannot remove a debayered frame of an earlier calibration");
+                    warnings.push(format!("{}: an earlier calibration's debayered frame could not be removed ({e})", path.display()));
+                }
             }
         }
     }
-    tracing::info!(frames = total, masters = report.masters.len(), "calibrate stage written");
-    Ok(report)
 }

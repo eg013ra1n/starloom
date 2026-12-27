@@ -1,12 +1,9 @@
-//! `LnGrid`: one channel's local-normalization model on a coarse stride
-//! grid in the reference geometry (spec §5.2, math §4.1/§4.4), evaluated
-//! per output row by the cubic B-spline over the grid nodes — the same
-//! kernel [`crate::resample::kernels::Interpolation::BicubicBSpline`] uses
-//! for image resampling, reused here rather than re-derived. `LnFrameGrids`
-//! is one frame's grids (one per channel) and the `.athln` binary sidecar
-//! they round-trip through.
-//! The extension `.athln` and the `ATHLN` magic are historical names, kept so
-//! that sidecars already on disk keep reading.
+//! `LnGrid`: one channel's local-normalization model on a coarse stride grid in the reference geometry, evaluated per
+//! output row by the cubic B-spline over the grid nodes — the same kernel
+//! [`crate::resample::kernels::Interpolation::BicubicBSpline`] uses for image resampling, reused here rather than
+//! re-derived. `LnFrameGrids` is one frame's grids (one per channel) and the `.athln` binary sidecar they round-trip
+//! through. The extension `.athln` and the `ATHLN` magic are historical names, kept so that sidecars already on disk
+//! keep reading.
 //!
 //! Boundary handling: a tap that falls outside `[0, gw-1]`/`[0, gh-1]` is
 //! NOT the last real node's value repeated — it is linearly extrapolated
@@ -18,25 +15,16 @@
 //! pixel, which is what `linear_ramp_is_reproduced_by_the_spline_between_nodes`
 //! below pins.
 //!
-//! **Kernel semantics — read before touching `evaluate_row`.**
-//! `BicubicBSpline` is the SMOOTHING cubic B-spline, applied directly to the
-//! node values with no interpolating prefilter. That means the evaluated
-//! surface does **not** pass through the node values: a node surrounded by
-//! zeros evaluates to `2/3` at its own pixel (`cubic_bspline(0.0) == 2/3`,
-//! `resample::kernels`), not `1.0`, and a quadratic sampled onto the nodes
-//! carries a constant bias of `stride²·f″/6` wherever it is evaluated. What
-//! it DOES reproduce exactly is an affine (constant or linear) function of
-//! the node values, which is the property the tests below pin and the one
-//! the math reference (§4.1/§4.4) relies on. **Controller ruling**: this is
-//! the chosen behaviour, not a defect — at stride 128 the resulting bias on
-//! the `B` surface is ≈0.26% of the field amplitude, this is the same
-//! kernel the M1 resampler already uses elsewhere in the pipeline, and the
-//! background model this feeds is smooth by construction, so the missing
-//! prefilter costs nothing in practice. An interpolating prefilter (making
-//! the surface pass through the node values exactly) is an M4 option, only
-//! if the acceptance re-run ever shows a visible mesh imprint. Later tasks
-//! must not expect `evaluate_row`/`evaluate_row_into` to reproduce `a`/`b`
-//! at a node's own pixel.
+//! **Kernel semantics — read before touching `evaluate_row`.** `BicubicBSpline` is the SMOOTHING cubic B-spline,
+//! applied directly to the node values with no interpolating prefilter. That means the evaluated surface does **not**
+//! pass through the node values: a node surrounded by zeros evaluates to `2/3` at its own pixel (`cubic_bspline(0.0)
+//! == 2/3`, `resample::kernels`), not `1.0`, and a quadratic sampled onto the nodes carries a constant bias of
+//! `stride²·f″/6` wherever it is evaluated. What it DOES reproduce exactly is an affine (constant or linear) function
+//! of the node values, which is the property the tests below pin and the one the math reference relies on. This is
+//! the chosen behaviour, not a defect: at stride 128 the resulting bias on the `B` surface is ≈0.26% of the field
+//! amplitude, this is the same kernel the resampler offers, and the background model this feeds is smooth by
+//! construction, so the missing prefilter costs nothing in practice.Do not expect `evaluate_row`/`evaluate_row_into`
+//! to reproduce `a`/`b` at a node's own pixel.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -69,11 +57,9 @@ const CHANNEL_HEADER_LEN: usize = 4 + 4 + 8 * 4;
 /// interprets as a size until after the hash already matched.
 const MAX_CHANNELS: u32 = 8;
 
-/// One channel's local-normalization model on the stride grid (spec §5.2,
-/// math §4.1/§4.4). Evaluated with the SMOOTHING cubic B-spline (no
-/// interpolating prefilter) — see the module doc's "Kernel semantics"
-/// section before assuming `evaluate_row` reproduces `a`/`b` at a node's
-/// own pixel; it does not, by design.
+/// One channel's local-normalization model on the stride grid. Evaluated with the SMOOTHING cubic B-spline (no
+/// interpolating prefilter) — see the module doc's "Kernel semantics" section before assuming `evaluate_row`
+/// reproduces `a`/`b` at a node's own pixel; it does not, by design.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LnGrid {
     /// Width of the reference plane the grid covers, in pixels.
@@ -190,14 +176,11 @@ impl LnGrid {
         }
     }
 
-    /// Evaluates A and B along output row `y` (reference coordinates) into
-    /// `a_row`/`b_row` (length `ref_width`) with the SMOOTHING bicubic
-    /// B-spline over the grid (see the module doc's "Kernel semantics" —
-    /// this does not reproduce `a`/`b` exactly at a node's own pixel, only
-    /// affine functions of them); node `(i, j)` sits at `(i·stride,
-    /// j·stride)`. Allocates a fresh [`LnScratch`] per call — prefer
-    /// [`Self::evaluate_row_into`] with a scratch reused across rows in a
-    /// loop (Task 6's band loop does).
+    /// Evaluates A and B along output row `y` (reference coordinates) into `a_row`/`b_row` (length `ref_width`) with
+    /// the SMOOTHING bicubic B-spline over the grid (see the module doc's "Kernel semantics" — this does not
+    /// reproduce `a`/`b` exactly at a node's own pixel, only affine functions of them); node `(i, j)` sits at
+    /// `(i·stride, j·stride)`. Allocates a fresh [`LnScratch`] per call — prefer [`Self::evaluate_row_into`] with a
+    /// scratch reused across rows in a loop.
     pub fn evaluate_row(&self, y: usize, a_row: &mut [f32], b_row: &mut [f32]) {
         let mut scratch = LnScratch::for_grid(self);
         self.evaluate_row_into(y, a_row, b_row, &mut scratch);
@@ -305,16 +288,13 @@ impl LnGrid {
     }
 }
 
-/// Reusable scratch buffers for [`LnGrid::evaluate_row_into`] — two rows of
-/// length `gw`, avoiding a pair of heap allocations on every call when a
-/// caller (Task 6's band loop) evaluates many rows against the same grid.
-/// Fields are private: the only way to build one is [`Self::for_grid`],
-/// which sizes it correctly for the grid it will be used with.
+/// Reusable scratch buffers for [`LnGrid::evaluate_row_into`] — two rows of length `gw`, avoiding a pair of heap
+/// allocations on every call when a caller evaluates many rows against the same grid. Fields are private: the only
+/// way to build one is [`Self::for_grid`], which sizes it correctly for the grid it will be used with.
 ///
-/// `wx_table` (M4a Task 5) is the per-column 4-tap `BicubicBSpline` weight
-/// set for every `fx` value `evaluate_row_into`'s x-loop can ever see —
-/// `stride` entries, indexed by `x % stride` — built once here instead of
-/// recomputed on every one of a row's `ref_width` pixels.
+/// `wx_table` is the per-column 4-tap `BicubicBSpline` weight set for every `fx` value `evaluate_row_into`'s x-loop
+/// can ever see — `stride` entries, indexed by `x % stride` — built once here instead of recomputed on every one of a
+/// row's `ref_width` pixels.
 pub struct LnScratch {
     a: Vec<f32>,
     b: Vec<f32>,

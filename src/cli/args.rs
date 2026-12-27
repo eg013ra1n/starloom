@@ -1,7 +1,7 @@
 //! The command line's grammar: one struct per command, the global flags, and the short flags that are sugar for a
 //! `--set`.
 //!
-//! Every short flag that changes the algorithm is one `--set path=value` ([`sugar`](MeasureArgs::sugar) on each
+//! Every short flag that changes the algorithm is one `--set path=value` (the `sugar` method on each
 //! command), and the command's log file holds the effective config at debug level, so what a flag did is on record. A
 //! flag that is not a config value (a file to read, a place to write, `--gain`) is not sugar.
 //!
@@ -62,7 +62,8 @@ impl Cli {
 #[derive(Debug, Clone, Default, Args)]
 pub struct Levels {
     /// Sets one config value over the file, by dotted camelCase path: `--set integration.minWeight=0.01`. A value is
-    /// JSON when it parses as JSON (`0.2`, `true`, `{"moffat":8}`), else a bare word (`moffat4`). Repeatable.
+    /// JSON when it parses as JSON (`0.2`, `true`, `{"method":"rcr","limit":0.5}`), else a bare
+    /// word (`noise`). Repeatable.
     #[arg(long = "set", value_name = "PATH=VALUE")]
     pub set: Vec<String>,
     /// More on stderr: `-v` adds the info level, `-vv` the debug level. The log file always holds debug.
@@ -295,8 +296,9 @@ pub struct CalibrateArgs {
     /// A calibration plan (`.toml` or `.json`) with `[[group]]`s, in place of LIGHTS and the flags above.
     #[arg(long, value_name = "FILE")]
     pub plan: Option<PathBuf>,
-    /// Keep the calibrated CFA mosaic beside each debayered frame (what a Bayer drizzle reads).
-    #[arg(long)]
+    /// Accepted and implied: the calibrated CFA mosaic is always kept beside each debayered frame (what Measure and a
+    /// Bayer drizzle read).
+    #[arg(long, hide = true)]
     pub keep_mosaic: bool,
     /// Leave an OSC light as a mosaic (`--set calibration.debayerOsc=false`).
     #[arg(long)]
@@ -332,47 +334,13 @@ pub struct MeasureArgs {
     /// Calibrated frames, folders or globs; default: the products of `calibrate`.
     #[arg(value_name = "FRAMES")]
     pub frames: Vec<OsString>,
-    /// The camera gain in e-/ADU, when the headers do not say.
-    #[arg(long, value_name = "E/ADU")]
+    /// The gain in electrons per unit of the measured file's samples, when the headers do not say: per ADU for an
+    /// integer-sample file, per calibrated unit for a float file.
+    #[arg(long, value_name = "E_PER_UNIT")]
     pub gain: Option<f64>,
-    /// The star profile: `auto`, `moffat4` or `moffat=<beta>` (`--set measurement.psfModel=...`).
-    #[arg(long, value_name = "MODEL")]
-    pub psf: Option<String>,
     /// Also write the stars: `measure/stars/<frame>.p<plane>.csv`, one row per measured star.
     #[arg(long)]
     pub stars: bool,
-}
-
-impl MeasureArgs {
-    /// The `--set`s the short flags stand for.
-    pub fn sugar(&self) -> Result<Vec<Set>> {
-        psf_sugar(self.psf.as_deref())
-    }
-}
-
-/// `--psf` as a `--set`, spelled as the config wire spells the model (P2-R18): `auto`, `moffat4`, `{"moffat":<beta>}`.
-/// The bounds on beta are the config's: a value outside them is refused by the config's own decoder.
-pub fn psf_sugar(psf: Option<&str>) -> Result<Vec<Set>> {
-    let Some(raw) = psf else {
-        return Ok(Vec::new());
-    };
-    let value = match raw {
-        "auto" | "moffat4" => raw.to_string(),
-        _ => match raw.strip_prefix("moffat=") {
-            Some(beta) => {
-                let beta: f64 = beta
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("--psf moffat=<beta>: `{beta}` is not a number"))?;
-                if !beta.is_finite() {
-                    bail!("--psf moffat=<beta>: beta must be a finite number, got {beta}");
-                }
-                serde_json::json!({ "moffat": beta }).to_string()
-            }
-            None => bail!("--psf must be `auto`, `moffat4` or `moffat=<beta>`, got `{raw}`"),
-        },
-    };
-    Ok(vec![("measurement.psfModel".to_string(), value)])
 }
 
 /// `starloom register`.
@@ -498,22 +466,12 @@ pub struct RunArgs {
     /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame).
     #[arg(long, value_name = "FILE|auto", default_value = "auto")]
     pub reference: String,
-    /// The star profile: `auto`, `moffat4` or `moffat=<beta>`.
-    #[arg(long, value_name = "MODEL")]
-    pub psf: Option<String>,
     /// The folder of the master light; default `<work>/stack`.
     #[arg(short = 'o', long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// The container of the master.
     #[arg(long, value_enum, default_value = "fits")]
     pub format: FormatArg,
-}
-
-impl RunArgs {
-    /// The `--set`s the short flags stand for.
-    pub fn sugar(&self) -> Result<Vec<Set>> {
-        psf_sugar(self.psf.as_deref())
-    }
 }
 
 /// Splits `--set path=value` at the first `=`.
@@ -550,19 +508,6 @@ pub fn parse_memory(raw: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn psf_is_spelled_as_the_config_wire_spells_it() {
-        let one = |p: &str| psf_sugar(Some(p)).unwrap().remove(0);
-        assert_eq!(one("auto").1, "auto");
-        assert_eq!(one("moffat4").1, "moffat4");
-        assert_eq!(one("moffat=8").1, r#"{"moffat":8.0}"#);
-        assert_eq!(one("moffat=4").1, r#"{"moffat":4.0}"#);
-        assert_eq!(one("moffat=2.5").1, r#"{"moffat":2.5}"#);
-        assert!(psf_sugar(Some("moffat=abc")).is_err());
-        assert!(psf_sugar(Some("gauss")).is_err());
-        assert!(psf_sugar(None).unwrap().is_empty());
-    }
 
     #[test]
     fn a_set_splits_at_the_first_equals_and_keeps_json_whole() {

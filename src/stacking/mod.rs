@@ -6,8 +6,7 @@
 //! files live and when a stage runs, and passes the results in as parameters.
 //!
 //! Persisted file names keep their historical `ath` prefix so that files already on disk keep reading: `.athf` (a
-//! frame's star fits), `.athm` and its `ATHM` magic (a frame's first-pass measurement) and `.athln`
-//! (local-normalization grids). They are not renamed.
+//! frame's star fits) and `.athln` (local-normalization grids). They are not renamed.
 
 pub mod common_set;
 pub mod config;
@@ -18,8 +17,6 @@ pub mod groups;
 pub mod integrate;
 pub mod ln;
 pub mod measure;
-pub mod pass1_artifact;
-pub mod prefilter;
 pub mod psf_signal;
 pub mod register;
 pub mod rej;
@@ -29,5 +26,4 @@ pub mod run_helpers;
 pub use crate::star_measure::robust;
 #[cfg(test)]
 mod star_measure_identity;
-pub mod structure;
 pub mod weights;

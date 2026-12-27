@@ -1,26 +1,17 @@
-//! Drizzle stage (M3, spec §7). `geom` is the pure geometry the stage
-//! driver calls per source pixel: the reference ↔ output-grid coordinate
-//! map, a source pixel's shrunk "drop" corners, forward-mapping those
-//! corners subject → reference → output grid through a frame's `PixelMap`,
-//! exact convex-quad ∩ unit-pixel clipping (rulings R-M3-1/R-M3-2), and the
-//! 16×16 tabulated-kernel micro-drop table for the `circle`/`gaussian`
-//! kernels (R-M3-3).
+//! Drizzle stage. `geom` is the pure geometry the stage driver calls per source pixel: the reference ↔ output-grid
+//! coordinate map, a source pixel's shrunk "drop" corners, forward-mapping those corners subject → reference → output
+//! grid through a frame's `PixelMap`, exact convex-quad ∩ unit-pixel clipping, and the 16×16 tabulated-kernel
+//! micro-drop table for the `circle`/`gaussian` kernels.
 //!
-//! [`drizzle_group`] (M3 Task 3) is the stage driver itself: per plane, per
-//! included frame, it reads the whole calibrated plane once, and — for
-//! every finite non-zero, non-rejected source sample — deposits its
-//! (possibly locally-normalized) value onto the scaled output grid through
-//! the configured kernel, banded over [`DRIZZLE_BAND_ROWS`] output rows in
-//! parallel (ruling R-M3-6). `I / W` where `W > 0` is level-preserving
-//! (ruling R-M3-2); `W / max(W)` is the weight map when
+//! [`drizzle_group`] is the stage driver itself: per plane, per included frame, it reads the whole calibrated plane
+//! once, and — for every finite non-zero, non-rejected source sample — deposits its (possibly locally-normalized)
+//! value onto the scaled output grid through the configured kernel, banded over [`DRIZZLE_BAND_ROWS`] output rows in
+//! parallel. `I / W` where `W > 0` is level-preserving; `W / max(W)` is the weight map when
 //! [`DrizzleInput::write_weight_map`] is on.
 //!
-//! M4d Task 1 (ruling R-M4d-2) adds Bayer drizzle: with a
-//! [`DrizzleFrame::cfa`] source, every output plane is deposited from the
-//! frame's ONE calibrated CFA mosaic and a source pixel only reaches the
-//! plane of its own colour ([`geom::cfa_plane_of`]) — registration,
-//! weights, rejection and LN are untouched, all still the debayered run's
-//! in reference geometry.
+//! Bayer drizzle: with a [`DrizzleFrame::cfa`] source, every output plane is deposited from the frame's ONE
+//! calibrated CFA mosaic and a source pixel only reaches the plane of its own colour ([`geom::cfa_plane_of`]) —
+//! registration, weights, rejection and LN are untouched, all still the debayered run's in reference geometry.
 
 pub mod geom;
 pub mod phase_table;
@@ -43,36 +34,31 @@ use crate::stacking::drizzle::phase_table::PhaseTable;
 use crate::stacking::integrate::MIN_STATS_RECT_PX;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::LnFrameGrids;
-use crate::stacking::measure::{measure_planes_diagnosed, MeasureOptions, SeedOverride};
+use crate::stacking::measure::{measure_planes_covered, MeasureOptions};
 use crate::stacking::rej::RejBitmap;
 
 pub use crate::stacking::config::DrizzleKernel;
 
-/// Output rows processed per parallel band (ruling R-M3-6). The last band
-/// of a group is shorter when `out_height` is not a multiple of this.
+/// Output rows processed per parallel band. The last band of a group is shorter when `out_height` is not a multiple
+/// of this.
 pub const DRIZZLE_BAND_ROWS: usize = 512;
 
-/// One included frame's plane data, weights and per-frame normalization —
-/// everything [`drizzle_group`] needs to deposit it, already resolved by
-/// the caller (`stacking::run`, a later task).
+/// One included frame's plane data, weights and per-frame normalization — everything [`drizzle_group`] needs to
+/// deposit it, already resolved by the caller (`stacking::run`).
 pub struct DrizzleFrame<'a> {
-    /// The calibrated frame on disk (f32, 1 or 3 planes) — its OWN native
-    /// geometry, read from the file itself (B1, M3 final fix wave): since
-    /// the 2026-09-10 owner decision grouping is camera-agnostic, a group's
-    /// members may differ in native geometry from the run's reference (and
-    /// from each other) — `drizzle_group` only requires `channels` to
-    /// match `DrizzleInput::channels`; `map` (subject → reference) carries
-    /// every frame correctly onto the shared output grid regardless of its
-    /// own width/height.
+    /// The calibrated frame on disk (f32, 1 or 3 planes) — its OWN native geometry, read from the file itself:
+    /// grouping does not look at the camera, so a group's members may differ in native geometry from the run's
+    /// reference (and from each other) — `drizzle_group` only requires `channels` to match `DrizzleInput::channels`;
+    /// `map` (subject → reference) carries every frame correctly onto the shared output grid regardless of its own
+    /// width/height.
     pub path: &'a Path,
     /// Subject → reference mapping (registration v2's `PixelMap`).
     pub map: &'a PixelMap,
     /// Per-plane normalized weight; ignored (treated as `1.0`) when
     /// [`DrizzleInput::use_weights`] is `false`.
     pub weight: &'a [f64],
-    /// Per-plane global OUTPUT normalization pair — the fallback ruling
-    /// R-M3-5 uses whenever local normalization is off, unavailable for
-    /// this run, or this frame has no LN grids.
+    /// Per-plane global OUTPUT normalization pair — the fallback used whenever local normalization is off,
+    /// unavailable for this run, or this frame has no LN grids.
     pub output_pair: &'a [NormalizationPair],
     /// Per-channel local-normalization grids in reference geometry, when
     /// LN ran for this frame (`None` otherwise — a frame with no sidecar
@@ -83,27 +69,20 @@ pub struct DrizzleFrame<'a> {
     pub rej: Option<&'a Path>,
     /// The calibrated CFA mosaic this frame deposits from under Bayer drizzle, when set.
     ///
-    /// M4d Task 1 (ruling R-M4d-2): Bayer drizzle. When set, EVERY output
-    /// plane is deposited from this ONE single-plane calibrated CFA mosaic
-    /// instead of from `path`'s interpolated planes, and a source pixel
-    /// only reaches the plane of its own colour
-    /// ([`geom::cfa_plane_of`]). Requires a 3-channel group; `None` is the
-    /// debayered deposit M1–M4c always did.
+    /// Bayer drizzle. When set, EVERY output plane is deposited from this ONE single-plane calibrated CFA mosaic
+    /// instead of from `path`'s interpolated planes, and a source pixel only reaches the plane of its own colour
+    /// ([`geom::cfa_plane_of`]). Requires a 3-channel group; `None` is the debayered deposit.
     ///
-    /// Everything else stays the DEBAYERED run's, in reference geometry:
-    /// the `map`, the weights, the `.rej` lookup and the LN grids (math
-    /// §6.4 — "alignment data still come from the registration of the
-    /// debayered frame"). The mosaic and the debayered frame share one
-    /// geometry by construction (the debayer runs at native resolution),
-    /// so the same `map` carries both.
+    /// Everything else stays the DEBAYERED run's, in reference geometry: the `map`, the weights, the `.rej` lookup
+    /// and the LN grids ("alignment data still come from the registration of the debayered frame"). The mosaic and
+    /// the debayered frame share one geometry by construction (the debayer runs at native resolution), so the same
+    /// `map` carries both.
     pub cfa: Option<CfaSource<'a>>,
 }
 
-/// The calibrated CFA mosaic one frame deposits from under Bayer drizzle
-/// (M4d Task 1, ruling R-M4d-2): the `calibrated_mosaic` artifact's path
-/// and the mosaic's phase-corrected pattern (the same value the debayer
-/// itself was given, so the two can never disagree about which pixel is
-/// red).
+/// The calibrated CFA mosaic one frame deposits from under Bayer drizzle: the `calibrated_mosaic` artifact's path and
+/// the mosaic's phase-corrected pattern (the same value the debayer itself was given, so the two can never disagree
+/// about which pixel is red).
 #[derive(Debug, Clone, Copy)]
 pub struct CfaSource<'a> {
     /// Path of the calibrated CFA mosaic file (single plane).
@@ -117,19 +96,16 @@ pub struct DrizzleInput<'a> {
     /// Included frames only, in the engine's own order — no min-weight
     /// filtering happens here, the caller already did it.
     pub frames: &'a [DrizzleFrame<'a>],
-    /// Reference geometry (the group's un-scaled width/height/channels):
-    /// the output grid is this, scaled by `scale`; the `.rej` rejection
-    /// bitmaps and the LN grids are in this geometry too. B1 (M3 final fix
-    /// wave): a frame in `frames` no longer needs to match this — only its
-    /// own `channels` must match `channels` below; its own native geometry
-    /// is read from the file (see [`DrizzleFrame::path`]'s doc).
+    /// Reference geometry (the group's un-scaled width/height/channels): the output grid is this, scaled by `scale`;
+    /// the `.rej` rejection bitmaps and the LN grids are in this geometry too. A frame in `frames` no longer needs to
+    /// match this — only its own `channels` must match `channels` below; its own native geometry is read from the
+    /// file (see [`DrizzleFrame::path`]'s doc).
     pub width: usize,
     /// Reference height in pixels.
     pub height: usize,
     /// Number of planes (1 mono, 3 colour).
     pub channels: usize,
-    /// Output-grid multiplier (ruling R-M3-10: 1, 2 or 3 — not enforced
-    /// here, the plan gate is the range check).
+    /// Output-grid multiplier (1, 2 or 3 — not enforced here, the plan gate is the range check).
     pub scale: u32,
     /// The drop's side as a fraction of an input pixel (the drizzle `pixfrac`; dimensionless).
     pub drop_shrink: f64,
@@ -149,53 +125,39 @@ pub struct DrizzleInput<'a> {
     pub write_weight_map: bool,
     /// Whether to count, per output pixel and plane, the frames that contributed there.
     ///
-    /// Plan 6b-3 D9 (spec §5.8): count, per output pixel and plane, the
-    /// frames whose deposit raised `W` there, into [`DrizzleOutput::coverage`].
-    /// Counted by comparing each band's `W` before and after the frame's
-    /// deposit, so `deposit_band` is untouched; a drop whose weight is below
-    /// `W`'s f32 resolution at that pixel is not counted.
+    /// Count, per output pixel and plane, the frames whose deposit raised `W` there, into
+    /// [`DrizzleOutput::coverage`]. Counted by comparing each band's `W` before and after the frame's deposit, so
+    /// `deposit_band` is untouched; a drop whose weight is below `W`'s f32 resolution at that pixel is not counted.
     pub write_coverage: bool,
-    /// Whether the master's statistics are measured on the covered rectangle only (a grid drizzle) instead of
-    /// the whole plane.
+    /// Whether the statistics are measured on the master's own covered area (a grid drizzle) instead of every pixel
+    /// a drop reached.
     ///
-    /// Plan 6b-3 ruling (b), fix round 1: a grid drizzle. When set, every
-    /// plane's [`DrizzleStats`] fwhm/eccentricity/noise are measured on
-    /// [`Self::stats_rect`] scaled by the drizzle factor (the master's own,
-    /// already-validated covered rectangle: the same sky as the master's
-    /// statistics, `CropRect::scaled`'s lattice model). Set with no
-    /// `stats_rect` it is the DEFENSIVE arm — unreachable on a grid once the
-    /// master passed its own floor — and fails with
-    /// [`DrizzleError::BadInput`] (the caller keeps the master). Off:
-    /// whole-plane statistics, as ever (a frame set).
+    /// A grid drizzle. When set, every plane's [`DrizzleStats`] fwhm/eccentricity/noise are measured on
+    /// [`Self::stats_area`] scaled by the drizzle factor (the master's own, already-validated covered area: the same
+    /// sky as the master's statistics, `CropRect::scaled`'s lattice model). Set with no `stats_area` it is the
+    /// DEFENSIVE arm — unreachable on a grid once the master passed its own floor — and fails with
+    /// [`DrizzleError::BadInput`] (the caller keeps the master). Off: the whole plane (a frame set). Either way a
+    /// pixel no drop reached holds 0 for want of data and is never read.
     pub stats_on_covered: bool,
-    /// The master's covered rectangle in MASTER pixels
-    /// ([`crate::stacking::integrate::GroupOutput::measure_rect`]); read only
+    /// The master's covered area in MASTER pixels
+    /// ([`crate::stacking::integrate::GroupOutput::measure_area`]); read only
     /// when [`Self::stats_on_covered`] is set.
-    pub stats_rect: Option<crate::stacking::crop::CropRect>,
+    pub stats_area: Option<&'a crate::stacking::crop::CoveredArea>,
     /// How the drizzled master's FWHM, eccentricity and noise are measured.
     pub measure: &'a MeasureOptions,
-    /// Injected total system RAM, in bytes, for the memory refusal (ruling R-M3-7,
-    /// ruling R-M3-12): `None` probes
-    /// [`crate::integration::band_budget::total_ram_bytes`] — the run
-    /// always passes `None`; tests inject a small value to exercise the
-    /// refusal without needing a huge geometry. The run is allowed half of the
-    /// total; when the total is unknown (the probe returns `None` too) it is
-    /// allowed a flat 4 GiB (4,294,967,296 bytes).
+    /// Injected total system RAM, in bytes, for the memory refusal: `None` probes
+    /// [`crate::integration::band_budget::total_ram_bytes`] — the run always passes `None`; tests inject a small
+    /// value to exercise the refusal without needing a huge geometry. The run is allowed half of the total; when the
+    /// total is unknown (the probe returns `None` too) it is allowed a flat 4 GiB (4,294,967,296 bytes).
     pub ram_total_bytes: Option<u64>,
-    /// Forces the exact per-pixel clip everywhere, even where Tier C item
-    /// C2's phase table would apply (ruling C-3). **The run never sets
-    /// this** — `stacking::run` passes `false` and there is no config key
-    /// for it. It exists so the `drizzle_probe` can time the two overlap
-    /// arms against each other INTERLEAVED in one process (ruling R-TA-9:
-    /// only interleaved before/after brackets are comparable on a machine
-    /// that drifts 10-15 % across a session), rather than through two
-    /// binaries or an environment variable nothing type-checks.
+    /// Forces the exact per-pixel clip everywhere, even where Tier C item C2's phase table would apply. **The run
+    /// never sets this** — `stacking::run` passes `false` and there is no config key for it. It exists so a benchmark
+    /// can time the two overlap arms in one process.
     pub force_exact_overlap_for_measurement: bool,
 }
 
-/// Per-group drizzle statistics — the `stacking_run_groups` / provenance
-/// facing summary (a later task writes this into the run's persisted
-/// record; `ts_export.rs` registration is that task's, not this one's).
+/// Per-group drizzle statistics — the `stacking_run_groups` / provenance facing summary (the caller writes this into
+/// the run's persisted record; `ts_export.rs` registration is that task's, not this one's).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -221,18 +183,19 @@ pub struct DrizzleStats {
     /// Of `frames`, how many actually had their LN grids applied (`0` when
     /// local normalization was off for the run).
     pub ln_frames: usize,
-    /// Per plane, measured on the drizzled (output-grid) planes.
-    pub fwhm_px: Vec<f64>,
-    /// Per plane, the eccentricity of the drizzled planes' stars (0 round, toward 1 elongated; unitless).
-    pub eccentricity: Vec<f64>,
+    /// Per plane, measured on the drizzled (output-grid) planes; `None` = the drizzled master is not measured (serialized
+    /// `null`; a stored document with numbers reads as `Some`).
+    pub fwhm_px: Vec<Option<f64>>,
+    /// Per plane, the eccentricity of the drizzled planes' stars (0 round, toward 1 elongated; unitless); `None` = not
+    /// measured.
+    pub eccentricity: Vec<Option<f64>>,
     /// Per plane, the noise sigma of the drizzled plane, in normalized units.
     pub noise: Vec<f64>,
     /// Per plane, the fraction of output pixels with `W > 0`.
     pub coverage: Vec<f64>,
-    /// Time the deposit loop WAITED for a frame's input (source plane and
-    /// rejection bitmap). Task 13c L2: the next frame is read by a helper
-    /// thread while the current one deposits, so this is the part of the
-    /// read the overlap did not hide, not the read's full duration.
+    /// Time the deposit loop WAITED for a frame's input (source plane and rejection bitmap). The next frame is read
+    /// by a helper thread while the current one deposits, so this is the part of the read the overlap did not hide,
+    /// not the read's full duration.
     pub read_ms: u64,
     /// Time spent depositing frames into the output grid, in milliseconds.
     pub deposit_ms: u64,
@@ -278,10 +241,8 @@ pub enum DrizzleError {
     Cancelled,
     /// The pass would need more memory than it is allowed.
     ///
-    /// Ruling R-M3-7: `need` bytes estimated, `have` the refusal threshold
-    /// (half of a probed total, or the 4 GiB floor when the total is
-    /// unknown) — the caller (a later task) formats the user-facing
-    /// message and leaves the group's `master_path` alone.
+    /// `need` bytes estimated, `have` the refusal threshold (half of a probed total, or the 4 GiB floor when the
+    /// total is unknown) — the caller formats the user-facing message and leaves the group's `master_path` alone.
     Memory {
         /// Bytes the pass estimates it needs.
         need: u64,
@@ -318,44 +279,32 @@ impl From<IntegrationError> for DrizzleError {
             IntegrationError::Io(io) => DrizzleError::Io(io.to_string()),
             IntegrationError::BadInput(m) => DrizzleError::BadInput(m),
             IntegrationError::Decode(m) => DrizzleError::BadInput(m),
+            other @ IntegrationError::Scale { .. } => DrizzleError::BadInput(other.to_string()),
         }
     }
 }
 
-/// Peak RAM [`drizzle_group`] needs — ruling R-M3-7, AMENDED by ruling
-/// R-M3-16 (was R-M3-15 through fix round 1; renumbered B5, M3 final fix
-/// wave, which folds in two more allocations the review found still
-/// unaccounted: the single-pass star detector's own working copy inside
-/// `measure_plane`'s `detect_fast_data` call — a `lum` buffer the same size
-/// as `measure_plane`'s own scaled copy, always made (mono `channels == 1`
-/// call) regardless of seed source — and one frame's `RejBitmap` held in RAM
-/// while `deposit_band` reads it (`channels * height * ceil(width / 64) * 8`
-/// bytes; at most one is ever live at a time — a fresh frame's bitmap
-/// replaces the last). Fix round 1's own amendment (originally R-M3-15)
-/// after review found the ORIGINAL formula under-counted real peak by up to
-/// ~75%, omitting two allocations the driver actually makes: the
-/// weight-map planes (real peak when `write_weight_map` is on — the shipped
-/// default) and `measure_plane`'s own ADU-scaled copy of the plane it is
-/// currently measuring, alive at the same time as `data`/`weight_all`/the
-/// last `i_buf`/`w_buf`. The full accounting: the `channels` output-data
-/// planes plus the one `I`/`W` accumulator pair alive at a time
-/// (`(channels + 2) * out_w * out_h * 4` bytes); the `channels` weight-map
-/// planes when `write_weight_map` is set (`channels * out_w * out_h * 4`);
-/// `measure_plane`'s scaled copy (`out_w * out_h * 4`); the detector's own
-/// `lum` copy of that same plane (`out_w * out_h * 4`); one full-resolution
-/// source plane in RAM (`width * height * 4`); when `ln` is set, two more
-/// reference-geometry planes for the per-frame `A`/`B` grids
-/// (`2 * width * height * 4`); and, when `use_rejection` is set, one
-/// reference-geometry `RejBitmap`, two of them under the same prefetch
-/// (`2 * channels * height * ceil(width / 64) * 8`); and, when `write_coverage`
-/// is set, `(channels + 1)` count planes (`(channels + 1) * out_w * out_h * 4`:
-/// the kept planes plus the one being counted).
+/// Peak RAM [`drizzle_group`] needs. It counts a second plane-sized working copy inside `measure_plane` (written for
+/// the single-pass detector's `lum` buffer, which no longer exists; the allowance is kept), and one frame's
+/// `RejBitmap` held in RAM while `deposit_band` reads it (`channels * height * ceil(width / 64) * 8` bytes; at most
+/// one is ever live at a time — a fresh frame's bitmap replaces the last); the weight-map planes (the real peak when
+/// `write_weight_map` is on, the default); and `measure_plane`'s own ADU-scaled copy of the plane it is currently
+/// measuring, alive at the same time as `data`/`weight_all`/the last `i_buf`/`w_buf`. The full accounting: the
+/// `channels` output-data planes plus the one `I`/`W` accumulator pair alive at a time (`(channels + 2) * out_w *
+/// out_h * 4` bytes); the `channels` weight-map planes when `write_weight_map` is set (`channels * out_w * out_h *
+/// 4`); `measure_plane`'s scaled copy (`out_w * out_h * 4`); the detector's own `lum` copy of that same plane
+/// (`out_w * out_h * 4`); one full-resolution source plane in RAM (`width * height * 4`); when `ln` is set, two more
+/// reference-geometry planes for the per-frame `A`/`B` grids (`2 * width * height * 4`); and, when `use_rejection` is
+/// set, one reference-geometry `RejBitmap`, two of them under the same prefetch (`2 * channels * height * ceil(width
+/// / 64) * 8`); and, when `write_coverage` is set, `(channels + 1)` count planes (`(channels + 1) * out_w * out_h *
+/// 4`: the kept planes plus the one being counted).
 ///
-/// Not counted (plan 6b-3, in the C-22 manner): the crop copy a grid drizzle
-/// makes while measuring a plane on the covered rectangle (at most one
-/// `out_w * out_h * 4` plane, alive only inside `measure_plane`, which
-/// already holds two such copies), and the coverage-on band snapshots (one
-/// `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread).
+/// Not counted (in the C-22 manner): the crop copy a grid drizzle makes while measuring a plane on the covered
+/// rectangle (at most one `out_w * out_h * 4` plane, alive only inside `measure_plane`, which already holds two such
+/// copies), and the coverage-on band snapshots (one `DRIZZLE_BAND_ROWS * out_w * 4` buffer per worker thread). Nor
+/// are the masks of the reached pixels (one byte per output pixel and plane) and the masked copy the noise is read
+/// from: the copy lives while the planes are measured, when the `I`/`W` pair counted above is gone, and an earlier
+/// plane's mask is an eighth of one plane's pair.
 pub fn estimate_memory_bytes(
     width: usize,
     height: usize,
@@ -373,7 +322,7 @@ pub fn estimate_memory_bytes(
         need += channels as u64 * out_w * out_h * 4;
     }
     need += out_w * out_h * 4; // measure_plane's own ADU-scaled copy
-    need += out_w * out_h * 4; // B5: detect_fast_data's own `lum` working copy
+    need += out_w * out_h * 4; // B5: a second plane-sized working copy (the retired detector's `lum`; allowance kept)
                                // Task 13c L2: TWO source planes live at once — the one being deposited
                                // and the next frame's, which the prefetch helper has read (or is
                                // reading) meanwhile.
@@ -696,13 +645,10 @@ fn deposit_tabulated(
     }
 }
 
-/// Per plane, per included frame, banded forward deposition (rulings
-/// R-M3-1..R-M3-7): allocates the `I`/`W` output-geometry accumulators,
-/// reads each frame's plane once, resolves its rejection bitmap and/or LN
-/// grids, and deposits every source pixel's drop through
-/// `deposit_band` — banded over [`DRIZZLE_BAND_ROWS`] output rows in
-/// parallel on `pool`. Refuses up front (ruling R-M3-7) before any
-/// output-geometry allocation happens.
+/// Per plane, per included frame, banded forward deposition: allocates the `I`/`W` output-geometry accumulators,
+/// reads each frame's plane once, resolves its rejection bitmap and/or LN grids, and deposits every source pixel's
+/// drop through `deposit_band` — banded over [`DRIZZLE_BAND_ROWS`] output rows in parallel on `pool`. Refuses up
+/// front before any output-geometry allocation happens.
 pub fn drizzle_group(
     input: &DrizzleInput<'_>,
     pool: &rayon::ThreadPool,
@@ -983,6 +929,8 @@ fn drizzle_group_impl(
     let mut eccentricity = Vec::with_capacity(input.channels);
     let mut noise = Vec::with_capacity(input.channels);
     let mut coverage = Vec::with_capacity(input.channels);
+    // Per plane, the output pixels a drop reached; `None` = all of them.
+    let mut reached: Vec<Option<Vec<bool>>> = Vec::with_capacity(input.channels);
 
     // Minor 12 (fix round 1): accumulate `Duration`s, not per-frame
     // `as_millis() as u64` truncations — summing already-truncated
@@ -1278,6 +1226,7 @@ fn drizzle_group_impl(
         }
         let covered = w_buf.iter().filter(|&&v| v > 0.0).count();
         coverage.push(covered as f64 / plane_out_pixels as f64);
+        reached.push((covered < plane_out_pixels).then(|| w_buf.iter().map(|&v| v > 0.0).collect()));
 
         // Minor 14 (fix round 1): `duration_ms` covers this plane's whole
         // pass — every frame's deposit (the master measurement runs after
@@ -1304,12 +1253,12 @@ fn drizzle_group_impl(
     // (b), fix round 1: the master's own covered rectangle (already past
     // `MIN_STATS_RECT_PX`) scaled to the drizzle grid, for every plane.
     let crop = if input.stats_on_covered {
-        let Some(master_rect) = input.stats_rect else {
+        let Some(master_area) = input.stats_area else {
             return Err(DrizzleError::BadInput(
                 "a grid drizzle was given no covered rectangle for its statistics".to_string(),
             ));
         };
-        let r = master_rect.scaled(input.scale);
+        let r = master_area.rect.scaled(input.scale);
         if r.width < MIN_STATS_RECT_PX
             || r.height < MIN_STATS_RECT_PX
             || r.x0 + r.width > out_w
@@ -1326,25 +1275,40 @@ fn drizzle_group_impl(
             crop_y0 = r.y0,
             crop_width = r.width,
             crop_height = r.height,
-            "drizzle statistics on the master's covered rectangle"
+            "drizzle statistics on the master's covered area"
         );
         (!r.is_full(out_w, out_h)).then_some(r)
     } else {
         None
     };
     let (measure_w, measure_h) = crop.map_or((out_w, out_h), |r| (r.width, r.height));
+    // The pixels measured, per plane: a drop reached them and, on a grid, they lie in the master's covered area.
+    let master_area = input.stats_area.filter(|_| input.stats_on_covered);
+    let s = input.scale as usize;
+    let present: Vec<Option<Vec<bool>>> = reached
+        .into_iter()
+        .map(|reached| {
+            if reached.is_none() && master_area.is_none_or(|a| a.present.is_none()) {
+                return None;
+            }
+            crate::stacking::crop::present_mask(
+                crop.unwrap_or(crate::stacking::crop::CropRect::full(out_w, out_h)),
+                |i| {
+                    reached.as_ref().is_none_or(|m| m[i])
+                        && master_area.is_none_or(|a| a.holds(i % out_w / s, i / out_w / s))
+                },
+                out_w,
+            )
+        })
+        .collect();
     let measured = pool.install(|| {
-        measure_planes_diagnosed(
+        measure_planes_covered(
             input.channels,
             measure_w,
             measure_h,
             input.measure,
             None,
-            SeedOverride::Fast,
-            false,
-            // A master is integrated / drizzled: its pixels are mixed (ruling C-10).
-            crate::star_measure::PixelNoise::Mixed,
-            None,
+            |c| present[c].as_deref(),
             |c| {
                 // The run's cancel, as integrate's master measurement checks it: before each plane's read.
                 if cancel.load(Ordering::Relaxed) {
@@ -1361,6 +1325,7 @@ fn drizzle_group_impl(
     })?;
     for m in &measured {
         let cm = &m.measurement.channel;
+        // A figure the drizzled master did not measure is stored as absent, never as 0.
         fwhm_px.push(cm.fwhm_px);
         eccentricity.push(cm.eccentricity);
         noise.push(cm.noise);
@@ -1789,11 +1754,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::stacking::measure::measure_planes_diagnosed;
     use crate::fits_writer::write_fits_f32;
     use crate::geometry::{Linear, LinearKind};
     use crate::integration::source::RejectionBitSink;
     use crate::stacking::ln::grid::LnGrid;
-    use crate::stacking::measure::measure_plane;
     use crate::stacking::rej::RejBitmapSet;
     use crate::test_support::gaussian_field;
 
@@ -1951,7 +1916,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -2003,7 +1968,7 @@ mod tests {
             frame(&p0, &m0, &weight, &pair),
             frame(&p1, &m1, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         crate::geometry::pixel_map::grid_counters::reset();
@@ -2048,7 +2013,7 @@ mod tests {
             frame(&p1, &map, &weight, &pair),
             frame(&p2, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = scale;
         input.drop_shrink = drop_shrink;
@@ -2109,7 +2074,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0;
@@ -2177,7 +2142,7 @@ mod tests {
         let w1 = [0.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &w0, &pair), frame(&p1, &map, &w1, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_weights = true;
 
@@ -2243,7 +2208,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f0, f1];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_rejection = true;
 
@@ -2259,21 +2224,102 @@ mod tests {
         assert!((v - 0.4).abs() < 1e-6, "use_rejection=false v={v}");
     }
 
+    #[test]
+    fn samples_below_zero_reach_the_drizzle_through_the_engine_bitmaps() {
+        use crate::integration::banded::BandSource;
+        use crate::integration::combine::{IntegrationRecipe, Rejection};
+        use crate::integration::engine::{integrate_stack, EngineProgress, StackParams};
+        use crate::integration::io_policy::IoPolicy;
+        use crate::integration::stats::NormalizationPair;
+        use crate::storage_class::StorageClass;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = write_mono(dir.path(), "f0.fits", W, H, &uniform(W, H, -0.002));
+        let p1 = write_mono(dir.path(), "f1.fits", W, H, &uniform(W, H, -0.004));
+        let stems = vec!["f0".to_string(), "f1".to_string()];
+        let set = RejBitmapSet::create(&dir.path().join("rej"), &stems, W, H, 1).unwrap();
+
+        // The engine's own bits, at the shipped range settings.
+        let shipped = crate::stacking::integrate::IntegrationConfig::default();
+        let source = BandSource::open(&[p0.clone(), p1.clone()], dir.path(), 1).unwrap();
+        let pairs = [NormalizationPair::IDENTITY; 2];
+        let sink = set.plane_sink(0);
+        let params = StackParams {
+            rejection: &pairs,
+            output: &pairs,
+            weights: &[1.0, 1.0],
+            range_low: shipped.range_low.map(|v| v as f32),
+            range_high: shipped.range_high.map(|v| v as f32),
+            rejection_maps: false,
+            local: None,
+            local_for_rejection: false,
+            local_for_output: false,
+            rejection_bits: Some(&sink),
+            forced_rejection: None,
+            coverage: false,
+            empty_as_nan: false,
+        };
+        let stack = integrate_stack(
+            &source,
+            &params,
+            IntegrationRecipe::average(Rejection::None),
+            &pool(),
+            &AtomicBool::new(false),
+            EngineProgress { on_band: &|_, _, _, _| {}, on_combine: &|_, _, _, _| {} },
+            IoPolicy {
+                band_budget_bytes: 1 << 20,
+                read_concurrency: 1,
+                storage: StorageClass::Local,
+                prefetch_local: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(stack.rejected_low, 0);
+
+        let map = identity_map();
+        let weight = [1.0f64];
+        let pair = identity_pair();
+        let (rej0, rej1) = (set.path(0).to_path_buf(), set.path(1).to_path_buf());
+        let frame = |path, rej| DrizzleFrame {
+            path,
+            map: &map,
+            weight: &weight,
+            output_pair: &pair,
+            ln: None,
+            rej: Some(rej),
+            cfa: None,
+        };
+        let frames = [frame(&p0, &rej0), frame(&p1, &rej1)];
+        let measure = MeasureOptions::for_test(9_000);
+        let mut input = base_input(&frames, &measure);
+        input.use_rejection = true;
+        let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
+        let v = out.data[(H * input.scale as usize / 2) * W * input.scale as usize + W * input.scale as usize / 2];
+        assert!((v + 0.003).abs() < 1e-6, "v={v}");
+    }
+
     // ── (e) sharpening: sub-pixel-dithered drizzle with a small drop
     // recovers a sharper (lower FWHM) star than the coarse drop_shrink=1.0
     // "shift-and-add" case, on the same output grid. ──
 
     fn dithered_fwhm(sigma: f64, drop_shrink: f64) -> f64 {
+        const SW: usize = 192;
+        const SH: usize = 144;
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         let mut maps = Vec::new();
         for j in 0..3usize {
             for i in 0..3usize {
-                let cx = 20.0 + i as f64 / 3.0;
-                let cy = 20.0 + j as f64 / 3.0;
-                let data = gaussian_field(W, H, &[(cx, cy, 0.5)], sigma, 0.01);
+                // Twelve identical stars (the one path measures a frame from ten voters), each dithered by (i/3, j/3).
+                let stars: Vec<(f64, f64, f64)> = (0..3usize)
+                    .flat_map(|b| (0..4usize).map(move |a| (30.0 + 40.0 * a as f64 + i as f64 / 3.0, 30.0 + 40.0 * b as f64 + j as f64 / 3.0, 0.3)))
+                    .collect();
+                // Moffat beta 4 of the Gaussian's FWHM: a Gaussian does not vote (spec 4.5), a real star has wings.
+                let mut data = crate::test_support::moffat_stars_field(SW, SH, &stars, 2.354_820_045_030_949_3 * sigma, 4.0, 0.01);
+                // A noiseless plane has no noise to detect against: a little, seeded per frame.
+                crate::test_support::add_noise(&mut data, 0.002, 7_000 + (3 * j + i) as u64);
                 let name = format!("f{i}{j}.fits");
-                paths.push(write_mono(dir.path(), &name, W, H, &data));
+                paths.push(write_mono(dir.path(), &name, SW, SH, &data));
                 // `translation_map(dx, dy)` maps subject x to reference x − dx (its
                 // matrix carries −dx), so (i/3, j/3) brings this frame's star at
                 // (20 + i/3, 20 + j/3) to reference (20, 20). The call used to pass
@@ -2291,40 +2337,18 @@ mod tests {
             .zip(maps.iter())
             .map(|(p, m)| frame(p, m, &weight, &pair))
             .collect();
-        // Plan A Task 7 (R-OSP-2): the product default seed source is the matched filter, which seeds nothing on a
-        // plane with no noise estimate by design (`star_measure::seeds::detect`); this fixture's registered output
-        // is noiseless (sigma 0, measured), so the test names the peak detector its readings below were made with.
-        let measure = MeasureOptions {
-            seed_source: crate::stacking::config::SeedSource::Peak,
-            ..MeasureOptions::default()
-        };
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = drop_shrink;
         input.write_weight_map = false;
+        input.width = SW;
+        input.height = SH;
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
-        // Plan A Task 8 (F-3, ruling R-OSP-5): this fixture's lone star is its plane's brightest, so its saturation
-        // verdict fit tops the plane's range and it is flagged by design (spec §2.1's false positive); the frame
-        // statistic `stats.fwhm_px` reads the unflagged fits only and is 0.0 here. The test is about the drizzled
-        // star's width, so it reads that star's own accepted fit on the same output plane: the number `stats.fwhm_px`
-        // read before Task 8 (the fit did not move; the four widths read 3.2782, 3.3921, 2.2538, 2.3562 as round 3's).
-        assert_eq!(
-            out.stats.fwhm_px[0], 0.0,
-            "the lone, flagged star is out of the frame statistic"
-        );
-        let n = out.width * out.height;
-        let (pm, _) = crate::stacking::measure::measure_plane_detailed(
-            &out.data[..n],
-            out.width,
-            out.height,
-            &measure,
-            None,
-            crate::stacking::measure::SeedOverride::Fast,
-        );
-        assert_eq!(pm.fits.len(), 1, "the drizzled star is fitted");
-        assert!(pm.fits[0].flags.saturated(), "and flagged");
-        pm.fits[0].fwhm()
+        // The frame figure of the drizzled plane: twelve stars of one width (Plan A Task 6b's single star is no longer
+        // a measured frame: the one path measures one from ten voters).
+        out.stats.fwhm_px[0].expect("twelve voting stars: the drizzled plane is measured")
     }
 
     // R-M3-14 (fix round 1, review-confirmed): `measure_plane` runs on the
@@ -2341,10 +2365,7 @@ mod tests {
         let fwhm_07_10 = dithered_fwhm(0.7, 1.0);
         let ratio_07 = fwhm_07_06 / fwhm_07_10;
 
-        // The undersampled variant: the drop's own blur is a LARGER
-        // fraction of an undersampled star's total width, so the coarser
-        // drop_shrink=1.0 deposit should hurt it more — ratio(0.45) should
-        // sit below ratio(0.7).
+        // The undersampled variant (its bound is stated below).
         let fwhm_045_06 = dithered_fwhm(0.45, 0.6);
         let fwhm_045_10 = dithered_fwhm(0.45, 1.0);
         let ratio_045 = fwhm_045_06 / fwhm_045_10;
@@ -2363,46 +2384,26 @@ mod tests {
             "sigma=0.45: fwhm must be > 0 (star must be detected)"
         );
 
-        // Plan A Task 6b round 1 (ruling R1; reported to the controller): the star measurement's width start became
-        // the star's own half-maximum width, which on a drizzled drop_shrink-0.6 output reads the pixel spike of nine
-        // dithered noiseless frames (2.08 output px against a fitted FWHM of 4.40; drop_shrink 1.0: 3.37 against 4.45),
-        // so the fit's region starts smaller and ds 0.6 reads 4.40 where the box moments read 4.31: ratio_07 0.9897
-        // where it read 0.9690 (ratio_045 0.9695 where 0.9587). The margin 0.985 was the moments' region; what the
-        // test states — drop_shrink 0.6 sharpens, and more so for the undersampled star — holds and stays asserted.
-        // Task 6b round 3 (ruling R9: the fit's start shape from the region's starting square; reported to the
-        // controller, the drizzled-master FWHM item): on these spiky, model-mismatched outputs the fit settles on a
-        // start-dependent width — the undersampled σ 0.45 star's ds-0.6 output now reads 4.019 against ds 1.0's 4.029
-        // (ratio_045 0.9975, round 1 0.9695), while σ 0.7 is unchanged (0.9897). The direction — drop_shrink 0.6
-        // sharpens both — is asserted; the ordering and the 0.97 margin, which the fit no longer resolves, are not.
-        assert!(ratio_07 < 1.0, "ratio_07={ratio_07}");
+        // Truth bounds (Task 15 review; controller ruling 2026-12-15). The expected widths are the exact output of the
+        // fixture's star through the drop, in output px: sigma 0.7 reads 3.51 (ds 0.6) and 3.76 (ds 1.0); sigma 0.45
+        // reads 2.46 and 2.80 (truth ratio 0.879). The well-sampled case judges the kernel: its widths within 4 % of
+        // truth and ratio_07 in [0.91, 0.96] (measured 2026-12-15: +0.6 % / -1.1 %, 0.9493). The undersampled sigma
+        // 0.45 case (input FWHM about 1.06 px, a box-convolved profile the Moffat fit reads with a model mismatch)
+        // asserts only the direction and each width within 8 % of its truth (measured: +3.5 % / -5.2 %, ratio_045
+        // 0.959 against the truth 0.879); the fit does not resolve it, so the old ordering ratio_045 < ratio_07 is
+        // dropped.
+        assert!(ratio_07 >= 0.91 && ratio_07 <= 0.96, "ratio_07={ratio_07}");
         assert!(ratio_045 < 1.0, "ratio_045={ratio_045}");
-
-        // Plan A Task 6b (round 4a): the four measured widths against truth. The truths are the lab's point fits (a
-        // Gaussian and a free-beta Moffat) of the exact noiseless registered output of this fixture, in output px;
-        // t06a is the width the measurement read before Task 6b. The assertion: no width is further from EITHER
-        // truth than t06a's was (the ratios above cannot see a width that moved away from truth, as the ratio-only
-        // reading of round 1 did not). The readings, (t06a, round 3, truths gauss / moffat_free):
-        //   sigma 0.7,  ds 0.6: 3.2343, 3.2782 (truth 3.4785 / 3.4784)
-        //   sigma 0.7,  ds 1.0: 3.3352, 3.3921 (truth 3.6167 / 3.5756)
-        //   sigma 0.45, ds 0.6: 2.2394, 2.2538 (truth 2.4410 / 2.4410)
-        //   sigma 0.45, ds 1.0: 2.3435, 2.3562 (truth 2.5514 / 2.4885)
-        // Every width reads 5-8 % LOW against truth: a model bias of the fit on a drizzled, spiky, non-Moffat star
-        // that predates Task 6b (t06a reads 5.8-8.3 % low, round 3 5.1-7.7 %). It is carried to Task 9 and the
-        // real-data checkpoint, not fixed here.
         let widths = [
-            (fwhm_07_06, 3.2343, 3.4785, 3.4784),
-            (fwhm_07_10, 3.3352, 3.6167, 3.5756),
-            (fwhm_045_06, 2.2394, 2.4410, 2.4410),
-            (fwhm_045_10, 2.3435, 2.5514, 2.4885),
+            (fwhm_07_06, 3.51, 0.04),
+            (fwhm_07_10, 3.76, 0.04),
+            (fwhm_045_06, 2.46, 0.08),
+            (fwhm_045_10, 2.80, 0.08),
         ];
-        for (k, (now, t06a, gauss, moffat)) in widths.into_iter().enumerate() {
+        for (k, (now, truth, bound)) in widths.into_iter().enumerate() {
             assert!(
-                (now - gauss).abs() <= (t06a - gauss).abs(),
-                "width {k}: {now} is further from the Gaussian truth {gauss} than t06a's {t06a}"
-            );
-            assert!(
-                (now - moffat).abs() <= (t06a - moffat).abs(),
-                "width {k}: {now} is further from the free-Moffat truth {moffat} than t06a's {t06a}"
+                (now / truth - 1.0).abs() <= bound,
+                "width {k}: {now} is not within {bound} of its truth {truth}"
             );
         }
     }
@@ -2435,7 +2436,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_local_normalization = true;
 
@@ -2504,7 +2505,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 1; // output pixel == source pixel, exactly
         input.use_local_normalization = true;
@@ -2562,7 +2563,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
 
@@ -2663,7 +2664,7 @@ mod tests {
             let f0 = frame(&p0, &map0, &w0, &pair);
             let f1 = frame(&p1, &map1, &w1, &pair);
             let frames = [f0, f1];
-            let measure = MeasureOptions::default();
+            let measure = MeasureOptions::for_test(9_000);
             let mut input = base_input(&frames, &measure);
             input.scale = 2;
             input.drop_shrink = 0.7;
@@ -2799,7 +2800,7 @@ mod tests {
             frame(&p0, &map, &weight, &pair),
             frame(&p1, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         // The cancel flag is checked once per frame, before that frame's
@@ -2828,7 +2829,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let cancel = AtomicBool::new(false);
         let progress = DrizzleProgress {
@@ -2864,7 +2865,7 @@ mod tests {
             frame(&paths[1], &still, &weight, &pair),
             frame(&paths[2], &moved, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         let off = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         input.write_coverage = true;
@@ -2903,7 +2904,10 @@ mod tests {
 
     /// A deterministic noisy star field: a flat background, noise whose
     /// amplitude rises across x (so a crop and the whole plane disagree),
-    /// and a grid of Gaussian stars.
+    /// and a grid of Moffat beta 4 stars (stars that vote).
+    const GRID_W: usize = 160;
+    const GRID_H: usize = 120;
+
     fn noisy_star_field(seed: u64) -> Vec<f32> {
         let mut state = seed
             .wrapping_mul(6364136223846793005)
@@ -2914,21 +2918,18 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
         };
-        let mut v = vec![0f32; W * H];
-        for y in 0..H {
-            for x in 0..W {
-                v[y * W + x] = 0.1 + next() * 0.002 * (1.0 + x as f32 / 8.0);
+        // Moffat beta 4 stars (a Gaussian star does not vote, spec 4.5): the measurement needs ten voters, so the
+        // field is larger than the module's `W x H` (`GRID_W x GRID_H`).
+        let mut stars = Vec::new();
+        for sy in (16..GRID_H - 10).step_by(24) {
+            for sx in (24..GRID_W - 10).step_by(24) {
+                stars.push((sx as f64, sy as f64, 0.4));
             }
         }
-        for sy in (8..H - 6).step_by(14) {
-            for sx in (8..W - 6).step_by(14) {
-                for dy in -5i32..=5 {
-                    for dx in -5i32..=5 {
-                        let (x, y) = ((sx as i32 + dx) as usize, (sy as i32 + dy) as usize);
-                        let r2 = (dx * dx + dy * dy) as f32;
-                        v[y * W + x] += 0.4 * (-r2 / (2.0 * 1.5 * 1.5)).exp();
-                    }
-                }
+        let mut v = crate::test_support::moffat_stars_field(GRID_W, GRID_H, &stars, 4.2, 4.0, 0.1);
+        for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                v[y * GRID_W + x] += next() * 0.002 * (1.0 + x as f32 / 8.0);
             }
         }
         v
@@ -2937,47 +2938,81 @@ mod tests {
     /// Plan 6b-3 ruling (b), fix round 1: on a grid the drizzle's statistics
     /// are measured, every plane, on the MASTER's covered rectangle scaled
     /// by the drizzle factor — bit-equal to `measure_plane` on the crop of
-    /// the drizzled plane, and different from the whole plane's (the
-    /// uncovered zeros and the noise gradient enter it). A frame set
-    /// (`stats_on_covered` off) is the whole-plane measurement as ever; a
+    /// the drizzled plane, and different from the whole plane's (the noise
+    /// gradient enters it). A frame set (`stats_on_covered` off) is measured on
+    /// every pixel a drop reached, never on the zeros of the others; a
     /// grid with no rectangle, a too-small one or one off the grid fails
     /// with `BadInput` (the caller keeps the master).
     #[test]
     fn grid_drizzle_statistics_use_the_masters_covered_rectangle() {
-        use crate::stacking::crop::{crop_plane, largest_covered_rect, CropRect};
+        use crate::stacking::crop::{crop_plane, largest_covered_rect, CoveredArea, CropRect};
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<PathBuf> = (0..3)
             .map(|i| {
                 write_mono(
                     dir.path(),
                     &format!("f{i}.fits"),
-                    W,
-                    H,
+                    GRID_W,
+                    GRID_H,
                     &noisy_star_field(11 + i as u64),
                 )
             })
             .collect();
         let weight = [1.0f64];
         let pair = identity_pair();
-        let measure = MeasureOptions::default();
-        let moved = translation_map(20.0, 0.0);
+        let measure = MeasureOptions::for_test(9_000);
+        let moved = translation_map(8.0, 0.0);
         let frames: Vec<_> = paths
             .iter()
             .map(|p| frame(p, &moved, &weight, &pair))
             .collect();
-        let (out_w, out_h) = (W * 2, H * 2);
+        let (out_w, out_h) = (GRID_W * 2, GRID_H * 2);
+        // The reference is the master's own path (`PixelNoise::Mixed`), not the frame's (White).
+        let master_measure = |data: &[f32], w: usize, h: usize| {
+            measure_planes_diagnosed(
+                1,
+                w,
+                h,
+                &measure,
+                None,
+                crate::star_measure::PixelNoise::Mixed,
+                None,
+                None,
+                |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data)),
+            )
+            .unwrap()
+            .remove(0)
+            .measurement
+            .channel
+        };
 
-        // The frame-set path first: whole-plane statistics, unchanged. Its
+        // The frame-set path first: the reached pixels of the whole plane. Its
         // coverage plane also yields the master rectangle for the grid run.
         let mut input = base_input(&frames, &measure);
+        (input.width, input.height) = (GRID_W, GRID_H);
         input.write_coverage = true;
         let whole =
             drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
-        let whole_ref = measure_plane(&whole.data[..out_w * out_h], out_w, out_h, &measure, None);
+        let reached: Vec<bool> = whole.coverage.as_ref().unwrap()[..out_w * out_h].iter().map(|&c| c > 0.0).collect();
+        assert!(reached.contains(&false), "the premise: the moved frames leave a strip bare");
+        let whole_ref = measure_planes_covered(
+            1,
+            out_w,
+            out_h,
+            &measure,
+            None,
+            |_| Some(reached.as_slice()),
+            |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(&whole.data[..out_w * out_h])),
+        )
+        .unwrap()
+        .remove(0)
+        .measurement
+        .channel;
+        assert!(whole_ref.fwhm_px.is_some(), "the whole plane figures are measured: {whole_ref:?}");
         assert_eq!(whole.stats.noise[0].to_bits(), whole_ref.noise.to_bits());
         assert_eq!(
-            whole.stats.fwhm_px[0].to_bits(),
-            whole_ref.fwhm_px.to_bits()
+            whole.stats.fwhm_px[0].map(f64::to_bits),
+            whole_ref.fwhm_px.map(f64::to_bits)
         );
 
         // The master rectangle: the drizzle's covered rectangle in master
@@ -2992,10 +3027,11 @@ mod tests {
             width: (d.x0 + d.width) / 2 - x0,
             height: (d.y0 + d.height) / 2 - y0,
         };
-        assert!(!master_rect.is_full(W, H) && master_rect.width >= MIN_STATS_RECT_PX);
+        assert!(!master_rect.is_full(GRID_W, GRID_H) && master_rect.width >= MIN_STATS_RECT_PX);
 
         input.stats_on_covered = true;
-        input.stats_rect = Some(master_rect);
+        let master_area = CoveredArea { rect: master_rect, present: None };
+        input.stats_area = Some(&master_area);
         let grid = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         assert!(grid
             .data
@@ -3004,12 +3040,18 @@ mod tests {
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         let sub = crop_plane(&grid.data[..out_w * out_h], out_w, master_rect.scaled(2));
         let r = master_rect.scaled(2);
-        let want = measure_plane(&sub, r.width, r.height, &measure, None);
+        let want = master_measure(&sub, r.width, r.height);
+        assert!(
+            want.fwhm_px.is_some() && want.eccentricity.is_some() && grid.stats.fwhm_px[0].is_some(),
+            "the figures are measured on both sides: {:?} / {:?}",
+            want.fwhm_px,
+            grid.stats.fwhm_px[0]
+        );
         assert_eq!(grid.stats.noise[0].to_bits(), want.noise.to_bits());
-        assert_eq!(grid.stats.fwhm_px[0].to_bits(), want.fwhm_px.to_bits());
+        assert_eq!(grid.stats.fwhm_px[0].map(f64::to_bits), want.fwhm_px.map(f64::to_bits));
         assert_eq!(
-            grid.stats.eccentricity[0].to_bits(),
-            want.eccentricity.to_bits()
+            grid.stats.eccentricity[0].map(f64::to_bits),
+            want.eccentricity.map(f64::to_bits)
         );
         assert_ne!(
             grid.stats.noise[0].to_bits(),
@@ -3020,8 +3062,10 @@ mod tests {
         // The defensive arm, a too-small rectangle and one off the grid.
         let refuse = |rect: Option<CropRect>, what: &str| {
             let mut i = base_input(&frames, &measure);
+            (i.width, i.height) = (GRID_W, GRID_H);
             i.stats_on_covered = true;
-            i.stats_rect = rect;
+            let area = rect.map(|rect| CoveredArea { rect, present: None });
+            i.stats_area = area.as_ref();
             match drizzle_group(&i, &pool(), &AtomicBool::new(false), &no_progress()) {
                 Err(DrizzleError::BadInput(_)) => {}
                 other => panic!(
@@ -3042,7 +3086,7 @@ mod tests {
         );
         refuse(
             Some(CropRect {
-                x0: W - 4,
+                x0: GRID_W - 4,
                 y0: 0,
                 width: 20,
                 height: 20,
@@ -3113,7 +3157,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = DrizzleInput {
             frames: &frames,
             width: 8,
@@ -3128,7 +3172,7 @@ mod tests {
             write_weight_map: false,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: Some(1024),
             force_exact_overlap_for_measurement: false,
@@ -3156,7 +3200,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = DrizzleInput {
             frames: &frames,
             width,
@@ -3176,7 +3220,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3247,7 +3291,7 @@ mod tests {
         let data = uniform(W, H, 0.2);
         let p0 = write_mono(dir.path(), "f0.fits", W, H, &data);
         let map = identity_map();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
 
         // A `weight` slice shorter than `channels`, with `use_weights` on.
         let short_weight: [f64; 0] = [];
@@ -3435,7 +3479,7 @@ mod tests {
             offset: 0.0,
         }];
         let frames = [frame(&p0, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0;
@@ -3502,7 +3546,7 @@ mod tests {
             frame(&p1, &map, &weight, &pair),
             frame(&p2, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.scale = 2;
         input.drop_shrink = 1.0; // exact 2x2 output block per source pixel
@@ -3613,7 +3657,7 @@ mod tests {
             let weight = [1.0f64];
             let pair = identity_pair();
             let frames = [frame(&p0, &map, &weight, &pair)];
-            let measure = MeasureOptions::default();
+            let measure = MeasureOptions::for_test(9_000);
             let input = DrizzleInput {
                 frames: &frames,
                 width: REF_W,
@@ -3628,7 +3672,7 @@ mod tests {
                 write_weight_map: true,
                 write_coverage: false,
                 stats_on_covered: false,
-                stats_rect: None,
+                stats_area: None,
                 measure: &measure,
                 ram_total_bytes: None,
                 force_exact_overlap_for_measurement: false,
@@ -3733,7 +3777,7 @@ mod tests {
             cfa: None,
         };
         let frames = [f_ln];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = DrizzleInput {
             frames: &frames,
             width: REF_W,
@@ -3748,7 +3792,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure: &measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3849,7 +3893,7 @@ mod tests {
             write_weight_map: true,
             write_coverage: false,
             stats_on_covered: false,
-            stats_rect: None,
+            stats_area: None,
             measure,
             ram_total_bytes: None,
             force_exact_overlap_for_measurement: false,
@@ -3857,8 +3901,9 @@ mod tests {
     }
 
     /// Task 8 close, M-5: a 3-plane drizzle's statistics go through the multi-plane entry (the cross-plane rule
-    /// between the planes): the reported noise, FWHM and eccentricity are bit-equal to `measure_planes_diagnosed` on
-    /// the drizzled planes. (The mosaic is uniform per colour, so the numbers are the entry's no-star arm; the
+    /// between the planes): the reported noise, FWHM and eccentricity are bit-equal to `measure_planes_covered` on
+    /// the drizzled planes, each on the pixels its drops reached (at scale 1 one mosaic leaves the other colours' sites
+    /// bare, and those zeros are no noise: a uniform plane has none). (The mosaic is uniform per colour, so the numbers are the entry's no-star arm; the
     /// cross-plane rule itself is pinned in `star_measure` and `stacking::measure`.)
     #[test]
     fn three_plane_drizzle_statistics_come_from_the_multi_plane_entry() {
@@ -3878,39 +3923,39 @@ mod tests {
             [NormalizationPair::IDENTITY; 3],
         );
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
         let n = W * H;
-        let want = measure_planes_diagnosed(
+        let reached: Vec<bool> = out.weight.as_ref().expect("the weight map").iter().map(|&w| w > 0.0).collect();
+        assert!((0..3).all(|c| reached[c * n..(c + 1) * n].contains(&false)), "the premise: every plane has bare sites");
+        let want = measure_planes_covered(
             3,
             W,
             H,
             &measure,
             None,
-            SeedOverride::Fast,
-            false,
-            crate::star_measure::PixelNoise::Mixed,
-            None,
+            |c| Some(&reached[c * n..(c + 1) * n]),
             |c| Ok::<_, DrizzleError>(Cow::Borrowed(&out.data[c * n..(c + 1) * n])),
         )
         .unwrap();
         assert_eq!(want.len(), 3);
         for (c, m) in want.iter().enumerate() {
             let cm = &m.measurement.channel;
+            assert_eq!(cm.noise, 0.0, "plane {c}: a uniform plane, whatever its bare sites hold");
             assert_eq!(
                 out.stats.noise[c].to_bits(),
                 cm.noise.to_bits(),
                 "plane {c}"
             );
             assert_eq!(
-                out.stats.fwhm_px[c].to_bits(),
-                cm.fwhm_px.to_bits(),
+                out.stats.fwhm_px[c].map(f64::to_bits),
+                cm.fwhm_px.map(f64::to_bits),
                 "plane {c}"
             );
             assert_eq!(
-                out.stats.eccentricity[c].to_bits(),
-                cm.eccentricity.to_bits(),
+                out.stats.eccentricity[c].map(f64::to_bits),
+                cm.eccentricity.map(f64::to_bits),
                 "plane {c}"
             );
         }
@@ -3936,7 +3981,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -3989,7 +4034,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 2);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -4036,7 +4081,7 @@ mod tests {
         let weight = [1.0f64; 3];
         let pair = [NormalizationPair::IDENTITY; 3];
         let frames = [cfa_frame(&dp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 1);
 
         let out = drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()).unwrap();
@@ -4079,7 +4124,7 @@ mod tests {
         let weight = [1.0f64];
         let pair = identity_pair();
         let frames = [cfa_frame(&mp, &mp, &map, &weight, &pair)];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
 
         match drizzle_group(&input, &pool(), &AtomicBool::new(false), &no_progress()) {
@@ -4508,7 +4553,7 @@ mod tests {
                 f
             })
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         input.use_rejection = true;
         input.write_coverage = true;
@@ -4541,7 +4586,7 @@ mod tests {
         let frames: Vec<DrizzleFrame<'_>> = (0..3)
             .map(|i| cfa_frame(&debayered[i], &mosaics[i], &map, &weights[i], &pair))
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = cfa_input(&frames, &measure, 2);
         let no = AtomicBool::new(false);
         let serial = run_impl(&input, false, &no, &no_progress()).unwrap();
@@ -4566,7 +4611,7 @@ mod tests {
             frame(&missing, &map, &weight, &pair),
             frame(&p3, &map, &weight, &pair),
         ];
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let no = AtomicBool::new(false);
         let run = |prefetch: bool| {
@@ -4599,7 +4644,7 @@ mod tests {
             .iter()
             .map(|p| frame(p, &map, &weight, &pair))
             .collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let cancel = AtomicBool::new(false);
         let on_frame = |n: usize, _t: usize| {
@@ -4631,7 +4676,7 @@ mod tests {
         let pair = identity_pair();
         let frames: Vec<DrizzleFrame<'_>> =
             (0..4).map(|i| frame(&paths[i], &maps[i], &weights[i], &pair)).collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let input = base_input(&frames, &measure);
         let no = AtomicBool::new(false);
         let serial = run_impl(&input, false, &no, &no_progress()).unwrap();
@@ -4654,7 +4699,7 @@ mod tests {
         let pair = identity_pair();
         let frames: Vec<DrizzleFrame<'_>> =
             paths.iter().map(|p| frame(p, &map, &weight, &pair)).collect();
-        let measure = MeasureOptions::default();
+        let measure = MeasureOptions::for_test(9_000);
         let mut input = base_input(&frames, &measure);
         let need = estimate_memory_bytes(
             input.width,

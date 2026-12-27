@@ -1,10 +1,10 @@
 //! `measure.json`: what `measure` found in every frame.
 //!
 //! The report stores the module's values **before** the group's fold (the floored planes' stand-in aperture
-//! correction, P2-R21). The fold is not applied by [`MeasureReport::read`]: [`finish`](crate::pipeline::finish) applies
-//! it, as Athenaeum's run does on every run (`measure_group_finish`), so a later command recomputes the fold, the
-//! weights and the selection from the stored values under its own config. `weight` and `included` are what the
-//! `measure` command computed; they are a record, never an input.
+//! correction). The fold is not applied by [`MeasureReport::read`]: [`finish`](crate::pipeline::finish) applies it,
+//! as Athenaeum's run does on every run (`measure_group_finish`), so a later command recomputes the fold, the weights
+//! and the selection from the stored values under its own config. `weight` and `included` are what the `measure`
+//! command computed; they are a record, never an input.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,8 +21,14 @@ use crate::stacking::weights::FrameWeight;
 pub const MEASURE_REPORT_FILE: &str = "measure.json";
 /// The `format` tag.
 pub const MEASURE_REPORT_FORMAT: &str = "starloom-measure";
-/// The version. Another version is refused.
-pub const MEASURE_REPORT_VERSION: u32 = 1;
+/// The version. Another version is refused. Version 2 dropped `groupBeta` (there is no group profile); a version 1
+/// folder was measured by the two-pass model and is measured again. Version 3 added a report-level `foldedFrom` (the
+/// values a fold replaced, so a folded report is finished again under other gross bars exactly as a measured one is);
+/// version 4 moved that record onto each frame's own row ([`MeasureFrame::folded_from`]), so it follows the frame
+/// through [`subset_measure`](crate::pipeline::subset_measure); version 5 carries the channel's `elongationPx` (a
+/// version 4 file would read it as absent, which a set elongation cap would call not measured). A version 2, 3 or 4
+/// folder is measured again (a version 3 folded file would be folded twice).
+pub const MEASURE_REPORT_VERSION: u32 = 5;
 /// The columns of `measure.csv`, in order: one row per frame and channel, with the folded values.
 pub const MEASURE_CSV_COLUMNS: [&str; 18] = [
     "file",
@@ -64,6 +70,25 @@ pub struct GroupC {
     pub max: Option<f64>,
 }
 
+/// A plane's values before the group's fold replaced them: the four a floored plane's stand-in aperture correction
+/// scales ([`ChannelMeasurement::take_group_c`](crate::stacking::measure::ChannelMeasurement::take_group_c)), so
+/// [`finish`](crate::pipeline::finish) can put them back exactly and fold again under other gross bars. It lives on
+/// the row of the frame it belongs to ([`MeasureFrame::folded_from`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldedPlane {
+    /// The plane (colour channel) of the frame's measurement.
+    pub plane: usize,
+    /// The plane's `tflux` before the fold.
+    pub tflux: f64,
+    /// The plane's `tmean_flux` before the fold.
+    pub tmean_flux: f64,
+    /// The plane's `psf_signal_weight` before the fold.
+    pub psf_signal_weight: f64,
+    /// The plane's `psf_snr` before the fold.
+    pub psf_snr: f64,
+}
+
 /// One frame's row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +111,13 @@ pub struct MeasureFrame {
     /// pick must not choose such a frame. Always `false` under the other weight modes (they exclude at `measure` time)
     /// and for a frame that is not included.
     pub measure_floored: bool,
+    /// The values the group's fold replaced in this frame's planes, one record per substituted plane; empty in an
+    /// unfolded row and when the fold substituted nothing in the frame. It lives on the frame's own row, not in a
+    /// report-level list, so that removing or reordering frames ([`subset_measure`](crate::pipeline::subset_measure),
+    /// a pub `frames` vector) cannot separate a record from its frame ([`finish`](crate::pipeline::finish) walks the
+    /// rows to put the values back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_from: Vec<FoldedPlane>,
 }
 
 /// The `measure` stage's report.
@@ -101,16 +133,16 @@ pub struct MeasureReport {
     /// Every version of the build that made the report, by constant name
     /// ([`all_versions`](crate::pipeline::versions::all_versions)).
     pub versions: BTreeMap<String, u32>,
-    /// The group's Moffat β under the two-pass `auto` model; `None` for a fixed profile (the profile's own β is the
-    /// config's: [`MeasureReport::resolved_group_beta`] reads both).
-    pub group_beta: Option<f64>,
     /// The aperture-correction inputs per plane.
     pub group_c: Vec<GroupC>,
-    /// One row per frame, in the pipeline's frame order (P2-R10).
+    /// One row per frame, in the pipeline's frame order.
     pub frames: Vec<MeasureFrame>,
     /// Whether the group's aperture-correction fold is already applied to the measurements: `false` in everything
-    /// `measure` stores and returns, `true` in what [`finish`](crate::pipeline::finish) returns. `finish` folds a
-    /// report once and leaves a folded one as it is (a second fold would scale the substituted planes again).
+    /// `measure` stores and returns, `true` in what [`finish`](crate::pipeline::finish) returns. `finish` puts a folded
+    /// report back to its measured values (each row's [`MeasureFrame::folded_from`]) and folds it again under its own
+    /// config, because the fold depends on the frames the selection's gross bars leave out. No stage writes a folded
+    /// report (`measure.json` is stored unfolded and every stage folds in memory); the flag and the records exist so
+    /// that `finish`, a public function, is exact on a report it already made.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folded: bool,
     /// The folder the report was read from (`<work>/measure/` for a report `measure` left), which holds its `fits/`
@@ -133,7 +165,6 @@ impl MeasureReport {
             version: MEASURE_REPORT_VERSION,
             config,
             versions,
-            group_beta: None,
             group_c: Vec::new(),
             frames: Vec::new(),
             folded: false,
@@ -144,22 +175,6 @@ impl MeasureReport {
     /// The folder holding this report's `fits/` folder: where it was read from, else `<work>/measure/`.
     pub fn fits_root(&self, work_dir: &Path) -> PathBuf {
         self.source_dir.clone().unwrap_or_else(|| crate::pipeline::measure_dir(work_dir))
-    }
-
-    /// The β every member of the group was fitted at, as Athenaeum's `measure_group_finish` resolves it: the two-pass
-    /// group β under `auto`, else the lower median of the measured planes' own β (a fixed profile fits every plane at
-    /// its β). `None` when no plane was measured.
-    pub fn resolved_group_beta(&self) -> Option<f64> {
-        if let Some(beta) = self.group_beta {
-            return Some(beta);
-        }
-        let betas: Vec<f64> = self
-            .frames
-            .iter()
-            .filter_map(|f| f.measurement.as_ref())
-            .flat_map(|m| m.channels.iter().map(|c| c.beta))
-            .collect();
-        (!betas.is_empty()).then(|| crate::stacking::psf_signal::group_beta(&betas))
     }
 
     /// Reads a report; another version or another kind of file is refused.

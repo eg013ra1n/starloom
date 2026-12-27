@@ -1,7 +1,5 @@
-//! Thin-plate-spline distortion (M4c, ruling R-M4c-5): the classic order-2
-//! radial basis `φ(r) = r² ln r` with an affine part, two independent
-//! scalar splines (the x and y displacement) sharing one node set, solved
-//! as Bookstein's bordered system.
+//! Thin-plate-spline distortion: the classic order-2 radial basis `φ(r) = r² ln r` with an affine part, two
+//! independent scalar splines (the x and y displacement) sharing one node set, solved as Bookstein's bordered system.
 //!
 //! The polynomial layer next door ([`super::polynomial`]) is a global
 //! model: a degree-3 surface cannot follow a field that changes sign twice
@@ -22,23 +20,19 @@ use serde::{Deserialize, Serialize};
 
 use super::linear::Pair;
 
-/// Node cap (ruling R-M4c-5). The solve is `O((n+3)³)` dense and the
-/// displacement grid's build is `O(samples · n)`, so the cap is what keeps
-/// both bounded; above it [`select_nodes`] picks grid-stratified instead of
-/// taking the first N.
+/// Node cap. The solve is `O((n+3)³)` dense and the displacement grid's build is `O(samples · n)`, so the cap is what
+/// keeps both bounded; above it [`select_nodes`] picks grid-stratified instead of taking the first N.
 pub const TPS_MAX_NODES: usize = 600;
 
-/// Displacement-grid spacing in pixels (ruling R-M4c-5). Pixel work never
-/// evaluates the spline itself — it reads a bilinear sample off a grid
-/// built at this spacing (see `super::pixel_map::TpsGrid`).
+/// Displacement-grid spacing in pixels. Pixel work never evaluates the spline itself — it reads a bilinear sample off
+/// a grid built at this spacing (see `super::pixel_map::TpsGrid`).
 pub const TPS_GRID_PX: usize = 8;
 
 /// A spline needs an affine part (3 unknowns) plus at least one radial
 /// term to be determined at all.
 pub const TPS_MIN_NODES: usize = 4;
 
-/// [`select_nodes`]'s stratification grid over the reference frame
-/// (ruling R-M4c-5: a 30×20 cell grid).
+/// [`select_nodes`]'s stratification grid over the reference frame (a 30×20 cell grid).
 pub const NODE_GRID_COLS: usize = 30;
 /// … and its row count.
 pub const NODE_GRID_ROWS: usize = 20;
@@ -202,9 +196,8 @@ impl ThinPlateSpline {
                 .all(|v| v.is_finite())
     }
 
-    /// The exact spline at `(x, y)` — `O(nodes)`, with one `ln` per node.
-    /// Pixel work goes through the grid instead (ruling R-M4c-5); this is
-    /// the ground truth the grid is sampled from.
+    /// The exact spline at `(x, y)` — `O(nodes)`, with one `ln` per node. Pixel work goes through the grid instead;
+    /// this is the ground truth the grid is sampled from.
     pub fn displacement(&self, x: f64, y: f64) -> (f64, f64) {
         let u = (x - self.center.0) / self.scale;
         let v = (y - self.center.1) / self.scale;
@@ -347,12 +340,10 @@ fn solve_dense_multi(a: &mut [f64], n: usize, b: &mut [f64], k: usize) -> Option
     }
 }
 
-/// Grid-stratified node selection (ruling R-M4c-5): NEVER the first N
-/// pairs. The reference frame is cut into [`NODE_GRID_COLS`] ×
-/// [`NODE_GRID_ROWS`] cells over each pair's REFERENCE coordinate (which
-/// is where the splines are evaluated); every occupied cell contributes
-/// its best-σ pair first, then the cells are revisited round-robin in
-/// σ order until `cap` is reached or the pairs run out.
+/// Grid-stratified node selection: NEVER the first N pairs. The reference frame is cut into [`NODE_GRID_COLS`] ×
+/// [`NODE_GRID_ROWS`] cells over each pair's REFERENCE coordinate (which is where the splines are evaluated); every
+/// occupied cell contributes its best-σ pair first, then the cells are revisited round-robin in σ order until `cap`
+/// is reached or the pairs run out.
 ///
 /// A pair with no σ sorts as if its σ were zero (`sigmas = None` makes
 /// every pair equal, so the selection is by cell and index alone); a

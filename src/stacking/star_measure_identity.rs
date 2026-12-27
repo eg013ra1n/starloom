@@ -2,138 +2,27 @@
 //! (`astroimage::star_measure`): the adapter and the module must give the same answer on the same plane. They need the
 //! stacking adapter and the integration engine, so they sit here and not in the module's own tests.
 
-use crate::star_measure::{
-    measure_plane, seeds, MeasureOptions, PixelNoise, SeedSpec, ADU_SCALE, DEFAULT_THRESHOLD,
-};
-use crate::test_support::fixture_field;
-
-/// The module's working units of a calibrated plane (its tests' helper).
-fn working(data: &[f32]) -> Vec<f32> {
-    data.iter().map(|v| v * ADU_SCALE).collect()
-}
-
 #[cfg(feature = "stack")]
 #[test]
 fn module_measure_equals_the_adapter_bit_for_bit() {
-    use crate::stacking::measure::{
-        measure_plane_detailed, measure_plane_with_seeds, MeasureOptions as AdapterOptions,
-        SeedOverride,
-    };
-    let (data, w, h) = fixture_field(2026_09_19, 1.0, 0.002); // 150 Gaussian stars, σ 1.8 px, bg 0.08, noise 0.002
-    let adapter = measure_plane_with_seeds(
-        &data,
-        w,
-        h,
-        &AdapterOptions::default(),
-        None,
-        SeedOverride::Fast,
-    );
-    let (pm, seeds) = measure_plane_detailed(
-        &data,
-        w,
-        h,
-        &AdapterOptions::default(),
-        None,
-        SeedOverride::Fast,
-    );
-    let opts = MeasureOptions {
-        seeds: SeedSpec::Given(seeds),
-        ..Default::default()
-    };
-    let m = measure_plane(&data, w, h, &opts, None);
-    assert_eq!(m.stars, pm.fits);
-    assert_eq!(m.beta, adapter.channel.beta);
-    assert_eq!(m.frame.fwhm_px.unwrap(), adapter.channel.fwhm_px);
-    assert_eq!(m.frame.tflux / ADU_SCALE as f64, adapter.channel.tflux);
-    assert_eq!(m.noise.sigma / ADU_SCALE as f64, adapter.channel.noise);
-    assert_eq!(m.sky.median, adapter.channel.median);
-    assert_eq!(m.sky.scale, adapter.channel.scale);
-    assert_eq!(m.sky.noise_scale_high, adapter.channel.noise_scale_high);
-}
-
-/// Plan A Task 6b (Task 6a review M3, controller ruling): the adapter's matched-filter arm hands the detector's own
-/// field width to the fit with its seeds, so the probe's measure path (`SeedOverride::MatchedFilter`, the seeds
-/// handed to the module as `Given`) and the module's own `SeedSpec::MatchedFilter` start every star from the same
-/// width and fit the same stars; `field_width_of` serves only seeds another detector found.
-///
-/// The plane makes the two widths differ: 120 Moffat-4 stars, 60 narrow (FWHM 3, amplitude 0.4) and 60 broad
-/// (FWHM 7, amplitude 0.3), and a cap of 40 seeds. Task 10b A2 gave `field_width_of` the matched filter's own rule
-/// (I-4: the mode of every readable read), so the widths now differ by the POOL, not the rule (ruling F14, the
-/// premise rebuilt; through A1 it was the 100 brightest by peak against the first pass's 100 by flux): the matched
-/// filter reads all 120 first-pass candidates (the narrow reads are the denser mode), while the 40 seeds the cap
-/// keeps are the broad ones (a broad star's filtered flux reads ≈ 1.7× its amplitude), whose own mode is broad —
-/// box radii ⌈2·F⌉ far apart.
-#[cfg(feature = "stack")]
-#[test]
-fn adapter_matched_filter_seeds_fit_exactly_as_the_module_matched_filter() {
-    use crate::stacking::measure::{
-        measure_plane_diagnosed, MeasureOptions as AdapterOptions, SeedOverride,
-    };
-    use crate::test_support::{add_noise, moffat_field, MoffatStar};
-    let (w, h) = (640usize, 480usize);
-    let stars: Vec<MoffatStar> = (0..120)
-        .map(|i| {
-            let narrow = (i + i / 12) % 2 == 0;
-            let alpha = if narrow { 3.449 } else { 8.048 };
-            MoffatStar {
-                x: 30.0 + (i % 12) as f64 * 50.0,
-                y: 30.0 + (i / 12) as f64 * 45.0,
-                amp: if narrow { 0.4 } else { 0.3 },
-                alpha_x: alpha,
-                alpha_y: alpha,
-                theta: 0.0,
-            }
-        })
-        .collect();
-    let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
-    add_noise(&mut data, 0.002, 11);
-    let (pm, seeds, _) = measure_plane_diagnosed(
-        &data,
-        w,
-        h,
-        &AdapterOptions {
-            max_stars: 40,
-            ..Default::default()
-        },
-        None,
-        SeedOverride::MatchedFilter {
-            threshold: DEFAULT_THRESHOLD,
-        },
-        false,
-        false,
-        PixelNoise::Unknown,
-        None,
-        None,
-    );
-    let m = measure_plane(
-        &data,
-        w,
-        h,
-        &MeasureOptions {
-            seeds: SeedSpec::MatchedFilter {
-                threshold: DEFAULT_THRESHOLD,
-            },
-            max_stars: 40,
-            ..Default::default()
-        },
-        None,
-    );
-    assert_eq!(seeds.len(), m.seeds);
-    // The premise: `field_width_of` the same (capped) seeds reads a different width.
-    let given = seeds::field_width_of(&working(&data), w, h, &seeds, None);
-    assert!(
-        (given.fwhm_px - m.field_width.fwhm_px).abs() > 1.0,
-        "given {given:?} vs the matched filter's {:?}",
-        m.field_width
-    );
-    assert_eq!(pm.field_width, m.field_width, "the detector's own width");
-    assert_eq!(pm.channel.beta, m.beta);
-    // Debug strings (Task 10b, ruling F14 edit): a fit without a ring sky carries NaN, which `==` never matches.
+    use crate::stacking::measure::{measure_plane_detailed, MeasureOptions as AdapterOptions};
+    use crate::star_measure::{measure_plane, MeasureOptions, ADU_SCALE};
+    use crate::test_support::fixture_field;
+    let (data, w, h) = fixture_field(2026_09_19, 1.0, 0.002); // 150 Gaussian stars, sigma 1.8 px, bg 0.08, noise 0.002
+    let pm = measure_plane_detailed(&data, w, h, &AdapterOptions::for_test(9_000), None);
+    let m = measure_plane(&data, w, h, &MeasureOptions::with_limit(9_000), None);
+    let fits: Vec<_> = m.accepted().map(|s| s.fit.clone()).collect();
+    // Debug strings: a fit without a ring sky carries NaN, which `==` never matches.
+    assert_eq!(format!("{fits:?}"), format!("{:?}", pm.fits));
+    assert_eq!(m.frame.beta, pm.channel.beta);
     assert_eq!(
-        format!("{:?}", pm.fits),
-        format!("{:?}", m.stars),
-        "the same fits"
+        m.frame.fwhm_px.map(f64::to_bits),
+        pm.channel.fwhm_px.map(f64::to_bits)
     );
+    assert_eq!(m.noise.sigma / ADU_SCALE as f64, pm.channel.noise);
+    assert_eq!(m.sky.median, pm.channel.median);
+    assert_eq!(m.sky.scale, pm.channel.scale);
+    assert_eq!(m.sky.noise_scale_high, pm.channel.noise_scale_high);
 }
 
 /// `star_measure::robust` against the integration engine's own copies.

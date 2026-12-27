@@ -1,5 +1,5 @@
-//! Crop to coverage (spec §5.9, plan 6b-3 D10): the rectangle a run keeps,
-//! and the pure operations that apply it to a plane, a header and a file.
+//! Crop to coverage: the rectangle a run keeps, and the pure operations that apply it to a plane, a header and a
+//! file.
 //!
 //! The rectangle is in array pixels of the master (the grid, for a
 //! project). A drizzled output uses the same rectangle `scale` times finer
@@ -126,12 +126,53 @@ pub fn coverage_rect(coverage: &[f32], width: usize, height: usize, k: u32) -> O
     })
 }
 
-/// The largest-area rectangle whose EVERY pixel at least `k` frames cover
-/// (plan 6b-3 review I1: a grid master's statistics are measured on covered
-/// pixels only, and `measure_plane` takes a rectangle). The histogram
-/// method, one pass per row, `O(width · height)`; of equal areas the first
-/// found in row order wins. `None` when no pixel reaches `k` (NaN never
-/// does).
+/// The part of an image its statistics are read on: the covered pixels, whatever their outline, inside the smallest
+/// rectangle that holds them (frames turned against the canvas fill under half of any rectangle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoveredArea {
+    /// The smallest rectangle holding every covered pixel, in array pixels.
+    pub rect: CropRect,
+    /// One flag per pixel of [`Self::rect`], row by row, `true` where it is covered; `None` = every one is.
+    pub present: Option<Vec<bool>>,
+}
+
+impl CoveredArea {
+    /// The whole `width × height` image, every pixel covered.
+    pub fn full(width: usize, height: usize) -> Self {
+        Self { rect: CropRect::full(width, height), present: None }
+    }
+
+    /// Whether the image's pixel `(x, y)` is in the area.
+    pub fn holds(&self, x: usize, y: usize) -> bool {
+        let r = &self.rect;
+        x >= r.x0
+            && y >= r.y0
+            && x - r.x0 < r.width
+            && y - r.y0 < r.height
+            && self.present.as_ref().is_none_or(|m| m[(y - r.y0) * r.width + (x - r.x0)])
+    }
+}
+
+/// The pixels at least `k` frames cover, as a [`CoveredArea`]; `None` when no pixel reaches `k`.
+pub fn covered_area(coverage: &[f32], width: usize, height: usize, k: u32) -> Option<CoveredArea> {
+    let rect = coverage_rect(coverage, width, height, k)?;
+    let k = k as f32;
+    let present = present_mask(rect, |i| covers(coverage[i], k), width);
+    Some(CoveredArea { rect, present })
+}
+
+/// `inside(i)` of every pixel `i` of `rect` in an image `width` pixels wide, row by row; `None` when it holds for all.
+pub(crate) fn present_mask(rect: CropRect, inside: impl Fn(usize) -> bool, width: usize) -> Option<Vec<bool>> {
+    let mask: Vec<bool> = (rect.y0..rect.y0 + rect.height)
+        .flat_map(|y| (rect.x0..rect.x0 + rect.width).map(move |x| y * width + x))
+        .map(inside)
+        .collect();
+    mask.contains(&false).then_some(mask)
+}
+
+/// The largest-area rectangle whose EVERY pixel at least `k` frames cover (a grid master's statistics are measured on
+/// covered pixels only, and `measure_plane` takes a rectangle). The histogram method, one pass per row, `O(width ·
+/// height)`; of equal areas the first found in row order wins. `None` when no pixel reaches `k` (NaN never does).
 pub fn largest_covered_rect(
     coverage: &[f32],
     width: usize,

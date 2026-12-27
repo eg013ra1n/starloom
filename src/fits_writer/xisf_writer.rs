@@ -1,8 +1,6 @@
-//! Monolithic XISF 1.0 writer (M4d Task 2, ruling R-M4d-3): the same
-//! `(width, height, channels, &[f32], &[Card])` surface
-//! [`super::writer::write_fits_f32`] takes, serialized as one XISF unit —
-//! signature block, XML header, one uncompressed Float32 attachment. No
-//! compression, no thumbnails, no properties beyond `XISF:CreationTime` and
+//! Monolithic XISF 1.0 writer: the same `(width, height, channels, &[f32], &[Card])` surface
+//! [`super::writer::write_fits_f32`] takes, serialized as one XISF unit — signature block, XML header, one
+//! uncompressed Float32 attachment. No compression, no thumbnails, no properties beyond `XISF:CreationTime` and
 //! `XISF:CreatorApplication`.
 //!
 //! File layout:
@@ -32,53 +30,34 @@
 //! `imageType`. `byteOrder` is left off: its default (little-endian) is what
 //! this writer produces.
 //!
-//! `bounds` is NOT optional. XISF 1.0 §11.5.1: the attribute "shall be
-//! specified for all Image elements serializing floating point real pixel
-//! data" — there is no default representable range for a Float32 image,
-//! and the external tool refuses the file outright without it ("Missing
-//! bounds Image attribute, which is mandatory for a floating point real
-//! image", the v0.6.2 masters). The v0.6.2 writer left it off on the belief
-//! that `0:1` was the format's default; that was only OUR reader's
-//! default. The declared range is now the CALLER's own knowledge, passed
-//! in as [`super::XisfBounds`] rather than assumed here: a stacking master
-//! and a calibrated light are unit-scaled (`XisfBounds::Unit`,
-//! `"0:1"`), while a built calibration master is raw ADU
-//! (`XisfBounds::Adu16`, `"0:65535"`) — the u16 domain the calibration
-//! engine and the scanner both expect back. Either way rustafits'
-//! reader treats the declared bounds as the identity mapping the
-//! writer already applied. The range is a REPRESENTABLE range, not a
-//! clip: a saturated star core above the white point is a sample beyond
-//! it, which the format allows. Declaring the array's true min/max
-//! instead would oblige every honouring reader to rescale the data, which
-//! is worse.
+//! `bounds` is NOT optional. XISF 1.0 §11.5.1: the attribute "shall be specified for all Image elements serializing
+//! floating point real pixel data" — there is no default representable range for a Float32 image, and some readers
+//! refuse a file without it. The declared range is now the CALLER's own knowledge, passed in as [`super::XisfBounds`]
+//! rather than assumed here: a stacking master and a calibrated light are unit-scaled (`XisfBounds::Unit`, `"0:1"`),
+//! while a built calibration master is bounded from 0 to its own full scale (`XisfBounds::UpTo`; `"0:65535"` in
+//! 16-bit counts). Either way rustafits' reader treats the declared bounds as the identity mapping the writer already
+//! applied. The range is a REPRESENTABLE range, not a clip: a saturated star core above the white point is a sample
+//! beyond it, which the format allows. Declaring the array's true min/max instead would oblige every honouring reader
+//! to rescale the data, which is worse.
 //!
 //! Samples are little-endian f32 in the SAME plane-major order the FITS
 //! writer uses (all of channel 0, then 1, then 2), which is what
 //! `pixelStorage="Planar"` declares — no reordering, no scaling.
 //!
-//! **Row order is a known limitation** (M4d Task 2 fix round 1, ruling
-//! R-T2-1). XISF's convention is that row 0 IS the top row and no XISF
-//! reader has a `ROWORDER` concept, but the array handed to this writer is
-//! simply its source frames' order — no stage of the stacking pipeline
-//! flips pixels, and a stacking master's `ROWORDER` is its source frames'
-//! own, copied through calibration, registration and the master's card
-//! build. So for a BOTTOM-UP set, or one whose cards carry no `ROWORDER`
-//! at all (which the astronomical convention reads as bottom-up —
-//! `crate::orientation`), an XISF viewer shows this file vertically
-//! mirrored relative to the FITS file of
-//! the same data. The pixels are deliberately NOT flipped here: a row flip
-//! would have to transform the master's WCS too (`CRPIX2`, the CD matrix,
-//! the odd-`v` SIP terms), which is a feature of its own and is recorded as
-//! a follow-up. The WCS is untouched and stays correct for the array as
-//! stored. What this writer does instead is state the effective order
-//! EXPLICITLY in the keyword list — the copied value when the cards carry
-//! one, `'BOTTOM-UP'` when they do not — so a reader is never left to
-//! guess, and the stacking run warns once per bottom-up XISF master.
+//! **Row order is a known limitation**. XISF's convention is that row 0 IS the top row and no XISF reader has a
+//! `ROWORDER` concept, but the array handed to this writer is simply its source frames' order — no stage of the
+//! stacking pipeline flips pixels, and a stacking master's `ROWORDER` is its source frames' own, copied through
+//! calibration, registration and the master's card build. So for a BOTTOM-UP set, or one whose cards carry no
+//! `ROWORDER` at all (which the astronomical convention reads as bottom-up — `crate::orientation`), an XISF viewer
+//! shows this file vertically mirrored relative to the FITS file of the same data. The pixels are deliberately NOT
+//! flipped here: a row flip would have to transform the master's WCS too (`CRPIX2`, the CD matrix, the odd-`v` SIP
+//! terms), which is a feature of its own and is recorded as a follow-up. The WCS is untouched and stays correct for
+//! the array as stored. What this writer does instead is state the effective order EXPLICITLY in the keyword list —
+//! the copied value when the cards carry one, `'BOTTOM-UP'` when they do not — so a reader is never left to guess,
+//! and the stacking run warns once per bottom-up XISF master.
 //!
-//! **Reading one of these back is not symmetric.** rustafits' XISF reader
-//! returns every float sample multiplied by 65535 (its ADU-domain
-//! convention, ruling R-M4a-11) — a caller comparing pixels against what it
-//! wrote must divide by 65535 first.
+//! **Reading one of these back is not symmetric.** rustafits' XISF reader returns every float sample multiplied by
+//! 65535 (its ADU-domain convention) — a caller comparing pixels against what it wrote must divide by 65535 first.
 //!
 //! Header cards are emitted as `<FITSKeyword name value comment>` children
 //! of the `<Image>`, with values formatted by the same rules
@@ -92,11 +71,9 @@
 //! `<Image>` attributes above carry that information, and the FITS writer
 //! owns those cards itself rather than taking them from `cards`.
 //!
-//! **Not byte-reproducible.** `XISF:CreationTime` is the wall clock, so two
-//! writes of the same image and cards differ in the header (the attachment
-//! is identical). A FITS write of the same data IS byte-identical run to
-//! run, so every byte-comparison pin and every acceptance-run byte
-//! comparison stays on `output.format = fits`.
+//! **Not byte-reproducible.** `XISF:CreationTime` is the wall clock, so two writes of the same image and cards differ
+//! in the header (the attachment is identical). A FITS write of the same data IS byte-identical run to run, so
+//! compare files byte for byte in FITS only.
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -375,15 +352,12 @@ pub fn write_xisf_f32(
     write_xisf_f32_with(path, width, height, channels, data, cards, XisfBounds::Unit, Durability::Durable)
 }
 
-/// Write an XISF file at `path`, replacing any existing file only after the
-/// write fully succeeds — [`super::writer::write_fits_f32`]'s contract and
-/// mechanism exactly: validate first (so a bad call never touches `path`),
-/// write to a sibling temp file, `sync_all` when `durability` asks for it,
-/// then atomically rename it into place, so a pre-existing good file is
-/// never truncated by a failed write. `bounds` is the CALLER's own
-/// knowledge — see the module docs. `durability` is perf tier 1 Task 6 —
-/// see [`super::writer::write_fits_f32_with`]'s doc for what `Volatile`
-/// means and who may pass it.
+/// Write an XISF file at `path`, replacing any existing file only after the write fully succeeds —
+/// [`super::writer::write_fits_f32`]'s contract and mechanism exactly: validate first (so a bad call never touches
+/// `path`), write to a sibling temp file, `sync_all` when `durability` asks for it, then atomically rename it into
+/// place, so a pre-existing good file is never truncated by a failed write. `bounds` is the CALLER's own knowledge —
+/// see the module docs. For `durability` see [`super::writer::write_fits_f32_with`]'s doc for what `Volatile` means
+/// and who may pass it.
 pub fn write_xisf_f32_with(
     path: &Path,
     width: usize,

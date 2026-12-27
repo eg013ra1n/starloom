@@ -4,8 +4,8 @@
 //!
 //! This module is the skeleton the stages hang on:
 //! - [`Ctx`] and [`Progress`]: what a stage runs with (the caller's rayon pool, a cancel flag, a progress sink, a
-//!   memory budget, the working folder). The pipeline never builds a thread pool (SL-9) and writes nothing to stdout
-//!   or stderr: logs are `tracing`, and the caller's [`Progress`] carries what a person should see.
+//!   memory budget, the working folder). The pipeline never builds a thread pool and writes nothing to stdout or
+//!   stderr: logs are `tracing`, and the caller's [`Progress`] carries what a person should see.
 //! - [`inputs`]: file, folder and glob arguments expanded the same way on every platform, the frame order a stack
 //!   uses, the calibration plan file.
 //! - [`config`]: the effective [`AlgorithmConfig`](crate::stacking::config::AlgorithmConfig) (preset, file, `--set`,
@@ -16,8 +16,8 @@
 //! - [`master`] and [`calibrate`](mod@calibrate): the first two stages. [`build_master`] integrates raw bias, dark or
 //!   flat frames into a master; [`calibrate()`](calibrate::calibrate) turns raw lights into calibrated frames, refusing
 //!   a mismatch from the headers before any pixel is read ([`preflight`]). Raw frames may be compressed.
-//! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (two passes under the
-//!   `auto` star profile, with a group β), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
+//! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (one pass: one star
+//!   list per frame), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
 //!   turns stored measurements into weights and a selection under any config.
 //! - [`register`](mod@register): the fourth stage. [`register()`](register::register) aligns every included frame onto one
 //!   reference (a file, or the best-weighted frame), writes `transforms.json`, then reweighs ([`current_weights`]) and
@@ -36,12 +36,12 @@
 //!
 //! # Manual mode
 //!
-//! The stages are not linked (P2-R24). The CLI never compares one stage's products with another's and never refuses a
-//! product as stale: the user decides what to re-run and what to clean between stages. A later command uses the
-//! products it is given, or else those it finds in the working folder (a command given no frames takes the previous
-//! stage's from the manifest, P2-R20). A missing input (a frame with no measurement, transform or `.athln`) is an
-//! ordinary error that names the frame and the command that makes it. The manifest is a journal of what each command
-//! did (products, sources, config hash, versions, history) for the user to read; nothing checks it.
+//! The stages are not linked. The CLI never compares one stage's products with another's and never refuses a product
+//! as stale: the user decides what to re-run and what to clean between stages. A later command uses the products it
+//! is given, or else those it finds in the working folder (a command given no frames takes the previous stage's from
+//! the manifest). A missing input (a frame with no measurement, transform or `.athln`) is an ordinary error that
+//! names the frame and the command that makes it. The manifest is a journal of what each command did (products,
+//! sources, config hash, versions, history) for the user to read; nothing checks it.
 //!
 //! # The working folder
 //!
@@ -130,12 +130,12 @@ pub use inputs::{
 };
 pub use master::{build_master, MasterKind, MasterReport};
 pub use register::{register, register_dir, registered_path, ReferenceChoice, RegisterReport, REGISTER_DIR, REGISTERED_DIR, SLM_REF};
-pub use normalize::{athln_path, ln_dir, normalize, LN_REFERENCE_FILE, LN_REFERENCE_SATURATION_FILE, NORMALIZE_DIR};
+pub use normalize::{athln_path, ln_dir, normalize, LN_REFERENCE_FILE, NORMALIZE_DIR};
 pub use drizzle::DrizzleReport;
 pub use run::{calibrated_dir, run, RunReport, CALIBRATED_DIR};
 pub use stack::{master_path, stack, stack_dir, StackReport, MASTER_STEM, MASTER_VERSION_CARDS, STACK_DIR};
 pub use weights::{current_weights, subset_measure};
-pub use measure::{athf_path, finish, measure, measure_dir, pass1_path, MEASURE_CSV_FILE, MEASURE_DIR};
+pub use measure::{athf_path, finish, measure, measure_dir, MEASURE_CSV_FILE, MEASURE_DIR};
 pub use versions::{all_versions, recorded_versions, VERSION_CARDS};
 
 /// The version of the pipeline as a whole: what the cards `SLM_PLV` records, and what a golden row of the whole
@@ -194,7 +194,7 @@ impl Progress for NoProgress {
     fn warn(&self, _message: &str) {}
 }
 
-/// What a stage runs with. The pool is the caller's (SL-9): a stage installs work on it and never builds one.
+/// What a stage runs with. The pool is the caller's: a stage installs work on it and never builds one.
 pub struct Ctx<'a> {
     /// The rayon pool every parallel step runs on.
     pub pool: Arc<rayon::ThreadPool>,

@@ -1,26 +1,23 @@
 //! The `measure` stage: stars, noise and background of every calibrated frame, then the weights and the selection.
 //!
-//! This mirrors Athenaeum's Measure stage (`stage_measure`) for one group, without the catalog. Under the default star
-//! profile (`psfModel = auto`) a frame is measured in two passes: pass 1 gives every frame its own Moffat β and is spilled
-//! to `<work>/measure/pass1/`; the group β is the lower median of every plane's own β; pass 2 fits every frame at that one
-//! β, so no frame's flux is compared across the group at a β of its own. A fixed profile (`moffat4`, `moffat=<β>`)
-//! measures a frame in one pass. Both leave the same products under `<work>/measure/`:
+//! This mirrors Athenaeum's Measure stage (`stage_measure`) for one group, without the catalog. A frame is measured
+//! in one pass: one star list per frame (a mono or three-plane frame on its plane, an OSC frame on its mosaic's green
+//! sites), shared by every channel. The stage leaves these products under `<work>/measure/`:
 //!
 //! - `measure.json`: the frames' measurements as the module made them (before the group's aperture-correction fold),
-//!   the weights, the selection and the group β ([`MeasureReport`]);
+//!   the weights and the selection ([`MeasureReport`]);
 //! - `measure.csv`: one row per frame and channel with the folded values ([`MEASURE_CSV_COLUMNS`]);
-//! - `fits/<stem>.p<plane>.athf`: every plane's accepted star fits, the file registration and normalization reuse;
-//! - `pass1/<stem>.athm`: the first-pass spills (the `auto` profile only);
+//! - `fits/<stem>.p0.athf`: the frame's accepted star fits (its one list), the file registration, weights and normalization reuse;
 //! - with `stars_csv`, `stars/<stem>.p<plane>.csv`: every [`StarFit`] field of every accepted star.
 //!
-//! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection, computed
-//! from the stored measurements. `measure` runs it once; a later command that runs under another weight mode runs it
-//! again over the stored values (P2-R21) and never measures again. The fold lives in `finish` only: reading
+//! [`finish`] is the second half of Athenaeum's `measure_group_finish`: the fold, the weights and the selection,
+//! computed from the stored measurements. `measure` runs it once; a later command that runs under another weight mode
+//! runs it again over the stored values and never measures again. The fold lives in `finish` only: reading
 //! `measure.json` returns the values before it, and a report `finish` has folded says so ([`MeasureReport::folded`]).
 //!
-//! Measure reads plain FITS only, as Athenaeum's run does: an XISF or compressed frame is refused with the reason, and
-//! `calibrate` writes plain FITS unless `--format xisf` was given (P2-R11). Everything that decodes a pixel or fits a
-//! star runs on the context's pool (SL-9).
+//! Measure reads plain FITS only, as Athenaeum's run does: an XISF or compressed frame is refused with the reason,
+//! and `calibrate` writes plain FITS unless `--format xisf` was given. Everything that decodes a pixel or fits a star
+//! runs on the context's pool.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -29,28 +26,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
+use astroimage::BayerPattern;
 use astroimage::header::{normalize_keyword, read_header_key_map, FrameFacts, HeaderKeyMap};
 
+use crate::calibration_library::debayer::bayer_for;
+use crate::calibration_library::light_cal::GAIN_CARD;
 use crate::calibration_library::flat_cards::slm_cscl;
 use crate::geometry::header_pixel_scale_arcsec;
 use crate::integration::plane_reader::PlaneReader;
-use crate::integration::IntegrationError;
 use crate::pipeline::formats::{
-    commit_stage, part_path, source_facts, Entry, GroupC, Manifest, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS,
+    commit_stage, part_path, source_facts, Entry, FoldedPlane, GroupC, Manifest, MeasureFrame, MeasureReport, MEASURE_CSV_COLUMNS,
     MEASURE_REPORT_FILE,
 };
+use crate::pipeline::cards::SLM_CDBM;
+use crate::pipeline::drizzle::mosaic_of;
+use crate::pipeline::master::{cfa_of, frame_facts};
 use crate::pipeline::versions::recorded_versions;
 use crate::pipeline::{frame_stem, order_lights, warn_user, Ctx, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::write_fits;
 use crate::stacking::measure::{
-    channel_c_inputs, channel_c_summary, measure_frame_full, measure_frame_pass1_gain, measure_frame_pass2,
-    substitute_group_c, ChannelMeasurement, FrameMeasurement, FramePass1, MeasureOptions, SeedOverride,
+    channel_c_inputs, channel_c_summary, measure_frame_full, substitute_group_c, ChannelMeasurement, FrameMeasurement,
+    MeasureOptions, MosaicInput,
 };
-use crate::stacking::pass1_artifact::{read_pass1, write_pass1};
-use crate::stacking::psf_signal::{group_beta, PsfModel, StarFit};
+use crate::stacking::psf_signal::StarFit;
 use crate::stacking::weights::{
-    compute_weights, defers_weight_gate, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
+    compute_group_weights, defers_weight_gate, gross_fault, select_frames, select_frames_deferring_weight_gate, weight_gate, WeightInput,
     WeightMode,
 };
 
@@ -58,8 +59,6 @@ use crate::stacking::weights::{
 pub const MEASURE_DIR: &str = "measure";
 /// The folder of a stage's `.athf` star-fit files, under [`MEASURE_DIR`].
 const FITS_DIR: &str = "fits";
-/// The folder of the first-pass spills, under [`MEASURE_DIR`].
-const PASS1_DIR: &str = "pass1";
 /// The folder of the optional per-star CSVs, under [`MEASURE_DIR`].
 const STARS_DIR: &str = "stars";
 /// The `measure.csv` file name, under [`MEASURE_DIR`].
@@ -79,25 +78,15 @@ pub fn measure_dir(work_dir: &Path) -> PathBuf {
     work_dir.join(MEASURE_DIR)
 }
 
-/// Where `measure` leaves the star fits of one plane of `frame`: `<work>/measure/fits/<stem>.p<plane>.athf`
-/// ([`read_fits`](crate::stacking::fits_artifact::read_fits) reads it). The file is missing for a frame that was not
+/// Where `measure` leaves the star fits of `frame`: `<work>/measure/fits/<stem>.p0.athf` (only plane 0 is written: the
+/// frame's one list; [`read_fits`](crate::stacking::fits_artifact::read_fits) reads it). The file is missing for a frame that was not
 /// measured, and when its write failed (that run said so).
 pub fn athf_path(work_dir: &Path, frame: &Path, plane: usize) -> PathBuf {
     athf_in(&measure_dir(work_dir), frame_stem(frame), plane)
 }
 
-/// Where `measure` leaves the first-pass spill of `frame`: `<work>/measure/pass1/<stem>.athm`. Only the `auto` profile
-/// writes one.
-pub fn pass1_path(work_dir: &Path, frame: &Path) -> PathBuf {
-    pass1_in(&measure_dir(work_dir), frame_stem(frame))
-}
-
 pub(crate) fn athf_in(dir: &Path, stem: &str, plane: usize) -> PathBuf {
     dir.join(FITS_DIR).join(format!("{stem}.p{plane}.athf"))
-}
-
-fn pass1_in(dir: &Path, stem: &str) -> PathBuf {
-    dir.join(PASS1_DIR).join(format!("{stem}.athm"))
 }
 
 fn stars_in(dir: &Path, stem: &str, plane: usize) -> PathBuf {
@@ -143,9 +132,8 @@ fn number_as_written(map: &HeaderKeyMap, key: &str) -> Option<f64> {
     map.number(key)
 }
 
-/// A calibrated frame's gain in e- per calibrated unit (Athenaeum's `gain_from_header`, P2-R7): `EGAIN` times
-/// `SLM_CSCL`, when both cards are present and the product is a positive number; otherwise none, and the SNR has no shot
-/// term. An unreadable header is logged and gives none.
+/// A calibrated frame's gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` times `SLM_CSCL` (P2-R7), when the
+/// cards are present and the figure is a positive number; otherwise none, and the SNR has no shot term. An unreadable header is logged and gives none.
 fn header_gain(path: &Path) -> Option<f64> {
     let map = match read_header_key_map(path) {
         Ok(map) => map,
@@ -154,11 +142,104 @@ fn header_gain(path: &Path) -> Option<f64> {
             return None;
         }
     };
-    let gain = number_as_written(&map, "EGAIN").zip(slm_cscl(&map)).map(|(egain, cscl)| egain * cscl);
+    let gain = number_as_written(&map, GAIN_CARD)
+        .or_else(|| number_as_written(&map, "EGAIN").zip(slm_cscl(&map)).map(|(egain, cscl)| egain * cscl));
     if gain.is_none() {
-        tracing::debug!(path = %path.display(), "snr: no EGAIN and SLM_CSCL in the header; the shot term is omitted");
+        tracing::debug!(path = %path.display(), "snr: no gain in the header; the shot term is omitted");
     }
     gain.filter(|g| g.is_finite() && *g > 0.0)
+}
+
+/// Why a frame's mosaic is unusable: the message the frame is excluded with, and whether the mosaic file is simply not
+/// there (a folder calibrated before the mosaics were kept).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MosaicError {
+    /// The sentence the frame's reason carries.
+    pub(crate) message: String,
+    /// The kept mosaic is missing (as against unreadable or pattern-less).
+    pub(crate) missing: bool,
+}
+
+/// The calibrated CFA mosaic of an OSC frame and its pattern, for the frame's one star list (spec §5.2). Whether a frame
+/// is measured on a mosaic is decided by the FILE (its planes, its Bayer pattern, `SLM_CDBM`), never by its name:
+///
+/// - three planes carrying `SLM_CDBM` are a frame `calibrate` debayered: the list is measured on the mosaic
+///   `c_<stem>.fits` it kept beside it ([`keeps_mosaic_for_measure`](crate::stacking::run_helpers::keeps_mosaic_for_measure)),
+///   on the mosaic's green sites, never on the debayered planes;
+/// - one plane with a Bayer pattern (a raw CFA, or a light calibrated with the debayer off) is its own mosaic, and takes
+///   the same path: the same pixels give the same list whether or not the debayer ran;
+/// - everything else (mono, or three planes no `calibrate` debayered, whatever the file is called) is measured on its
+///   plane, `Ok(None)`.
+///
+/// A debayered frame whose mosaic is missing, or whose header has no CFA pattern, is an error: it is logged and
+/// returned, and the caller excludes the frame with it. The planes are never measured instead (a silent fallback would
+/// be another yardstick).
+pub(crate) fn osc_mosaic(frame: &Path) -> Result<Option<(PathBuf, BayerPattern)>, MosaicError> {
+    let fail = |message: String, missing: bool, mosaic: &Path| {
+        tracing::error!(path = %frame.display(), mosaic = %mosaic.display(), reason = %message, "measure: the frame's calibrated mosaic is unusable");
+        Err(MosaicError { message, missing })
+    };
+    let facts = match frame_facts(frame) {
+        Ok(facts) => facts,
+        Err(e) => return fail(format!("the frame's header could not be read: {e:#}"), false, frame),
+    };
+    match facts.planes {
+        Some(1) => Ok(cfa_of(&facts).map(|geometry| (frame.to_path_buf(), bayer_for(geometry)))),
+        Some(planes) if planes > 1 && is_debayered(frame) => {
+            let Some(mosaic) = mosaic_of(frame) else {
+                return fail(
+                    format!(
+                        "this frame was debayered by `starloom calibrate` but its name does not say which mosaic is its own (`c_<name>_d.fits` has `c_<name>.fits`); keep calibrate's names"
+                    ),
+                    false,
+                    frame,
+                );
+            };
+            if !mosaic.is_file() {
+                return fail(
+                    format!(
+                        "the calibrated mosaic {} of this debayered frame is missing; run `starloom calibrate` again (it keeps the mosaic of every frame it debayers)",
+                        mosaic.display()
+                    ),
+                    true,
+                    &mosaic,
+                );
+            }
+            match frame_facts(&mosaic) {
+                Ok(facts) => match cfa_of(&facts) {
+                    Some(geometry) => Ok(Some((mosaic, bayer_for(geometry)))),
+                    None => fail(format!("the calibrated mosaic {} carries no CFA pattern", mosaic.display()), false, &mosaic),
+                },
+                Err(e) => fail(format!("the calibrated mosaic {} could not be read: {e:#}", mosaic.display()), false, &mosaic),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether the frame's header carries `SLM_CDBM`, the card `calibrate` writes on a frame it debayered. An unreadable
+/// header says no (the caller has read it already).
+pub(crate) fn is_debayered(frame: &Path) -> bool {
+    match read_header_key_map(frame) {
+        Ok(map) => map.get(SLM_CDBM).is_some(),
+        Err(e) => {
+            tracing::warn!(path = %frame.display(), error = %format!("{e:#}"), "measure: the header could not be read; the frame is not taken for a debayered one");
+            false
+        }
+    }
+}
+
+/// A reference outside the stack, measured on the fly (README): the frame's star list with the stack's Measure options,
+/// the mosaic rule of [`osc_mosaic`] and the frame's own gain, as `measure` would have made it, and nothing written. The
+/// list comes back with whether it is whole, which registration reads as it reads any frame's stored list.
+pub(crate) fn measure_outside_the_stack(ctx: &Ctx<'_>, cfg: &AlgorithmConfig, file: &Path) -> Result<(Vec<StarFit>, bool)> {
+    let opts = cfg.measure_options();
+    let mosaic = osc_mosaic(file).map_err(|e| anyhow!("{}: {}", file.display(), e.message))?;
+    let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
+    let (measurement, fits) = measure_frame_full(file, input, &opts, Some(&ctx.pool), ctx.cancel, header_gain(file))
+        .with_context(|| format!("cannot measure the reference {}", file.display()))?;
+    let whole = measurement.channels.first().is_some_and(|c| c.whole);
+    Ok((fits, whole))
 }
 
 /// One input frame on its way through the stage.
@@ -180,19 +261,6 @@ struct Measured {
     measurement: FrameMeasurement,
     files: Vec<PathBuf>,
     warnings: Vec<String>,
-}
-
-/// What a first-pass worker hands back: the frame's own β per plane, and whether the spill was written (the records
-/// themselves are dropped, so one frame's first pass is resident per worker).
-struct Pass1Done {
-    own: Vec<f64>,
-    written: bool,
-}
-
-/// The failure of a second pass: the text, and whether the worker had written the spill (it ran pass 1 here).
-struct Pass2Failed {
-    message: String,
-    written: bool,
 }
 
 /// Runs `work(0)`, `work(1)`, ... `work(jobs - 1)` on the current rayon pool, at most `concurrency` at once, and returns
@@ -246,7 +314,7 @@ fn csv_field(text: &str) -> String {
 }
 
 /// The columns of a per-star CSV, in order: every [`StarFit`] field (`flags` as the `.athf` byte, then its names).
-const STAR_COLUMNS: [&str; 22] = [
+const STAR_COLUMNS: [&str; 28] = [
     "x",
     "y",
     "background",
@@ -265,7 +333,13 @@ const STAR_COLUMNS: [&str; 22] = [
     "sky_ring_sigma",
     "sky_ring_n",
     "snr",
-    "ap_sum",
+    "ap0",
+    "ap1",
+    "ap2",
+    "ap3",
+    "ap4",
+    "ap5",
+    "ap6",
     "hfr",
     "flags",
     "flag_names",
@@ -275,7 +349,7 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
     let mut text = STAR_COLUMNS.join(",");
     text.push('\n');
     for f in fits {
-        let row = [
+        let mut row = vec![
             num(f.x),
             num(f.y),
             num(f.background),
@@ -294,11 +368,13 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
             num(f.sky_ring_sigma),
             f.sky_ring_n.to_string(),
             num(f.snr),
-            num(f.ap_sum),
+        ];
+        row.extend(f.ap.map(num));
+        row.extend([
             num(f.hfr),
             f.flags.0.to_string(),
             f.flags.names().join("|"),
-        ];
+        ]);
         text.push_str(&row.join(","));
         text.push('\n');
     }
@@ -308,18 +384,22 @@ fn write_stars_csv(path: &Path, fits: &[StarFit]) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// Writes one measured frame's `.athf` file per plane (and its star CSV when asked) into `dir`. A write that fails
-/// degrades, as Athenaeum's does: a consumer falls back to detection, and the failure is a warning here, never silent.
-fn persist(dir: &Path, stem: &str, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
+/// Writes one measured frame's `.p0.athf` star list (and its star CSV per plane when asked) into `dir`. A write that fails
+/// is a warning here, never silent, and the frame has no list: a consumer that needs it (registration, weights, LN)
+/// refuses the frame with the missing list named; nothing falls back to a detection of its own.
+fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv: bool) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for (plane, plane_fits) in fits.iter().enumerate() {
-        let target = athf_in(dir, stem, plane);
-        match write_fits(&target, plane_fits) {
-            Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
-            Err(e) => {
-                tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; consumers will fall back");
-                warnings.push(format!("{}: the star fits of plane {plane} could not be written ({e})", stem));
+        // The frame's one star list is `.p0.athf`: every consumer (registration, weights, LN) reads that file only.
+        if plane == 0 {
+            let target = athf_in(dir, stem, plane);
+            match write_fits(&target, whole, plane_fits) {
+                Ok(()) => files.push(target.strip_prefix(dir).map(Path::to_path_buf).unwrap_or(target)),
+                Err(e) => {
+                    tracing::warn!(path = %target.display(), error = %e, "fits artifact write failed; the frame has no star list");
+                    warnings.push(format!("{}: the star fits of the frame could not be written ({e})", stem));
+                }
             }
         }
         if stars_csv {
@@ -336,54 +416,31 @@ fn persist(dir: &Path, stem: &str, fits: &[Vec<StarFit>], stars_csv: bool) -> (V
     (files, warnings)
 }
 
-/// The first pass of one frame, spilled to `spill` best-effort: a failed write is a warning (the first pass then re-runs
-/// when the second needs it).
-fn run_pass1_and_spill(
-    ctx: &Ctx<'_>,
-    member: &Member,
-    spill: &Path,
-    opts: &MeasureOptions,
-) -> Result<(FramePass1, bool), IntegrationError> {
-    let pass1 = measure_frame_pass1_gain(&member.file, opts, Some(&ctx.pool), ctx.cancel, member.gain)?;
-    let written = match write_pass1(spill, &pass1) {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!(
-                path = %spill.display(),
-                error = %e,
-                "measure: first-pass artifact write failed; the first pass re-runs when it is needed"
-            );
-            false
-        }
-    };
-    Ok((pass1, written))
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // The stage
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Measures `frames` (calibrated plain-FITS frames) and writes `<work>/measure/` ([module docs](self)).
 ///
-/// `cfg` is the effective config; the stage reads its `measurement` (the profile, the detection settings, the weight
-/// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in the order
-/// of P2-R10 (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
+/// `cfg` is the effective config; the stage reads its `measurement` (the star limit, the detection threshold, the weight
+/// mode, formula and keyword), `selection` and the scale estimator of `normalization`. The frames are taken in this
+/// order (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
-/// `gain` is `--gain`: the e- per calibrated unit every frame is measured with. Without it a frame's gain is `EGAIN`
-/// times `SLM_CSCL` from its header (P2-R7), and a run with frames that have none says so once. `stars_csv` adds a CSV of
-/// every accepted star per plane.
+/// `gain` is `--gain`, for every frame: e- per calibrated unit of a float file, e- per ADU of an integer one. Without it a frame's gain is
+/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have none says so once.
+/// `stars_csv` adds a CSV of every accepted star per plane.
 ///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
-/// frame's own header (P2-R3); the weight keyword is read from the calibrated frame's header. `fwhm_arcsec` in
-/// `measure.csv` needs the pixel size and focal length of those facts and is empty without them.
+/// frame's own header; the weight keyword is read from the calibrated frame's header. `fwhm_arcsec` in `measure.csv`
+/// needs the pixel size and focal length of those facts and is empty without them.
 ///
 /// A frame whose measurement fails, or whose header cannot be read, is excluded with the reason and a warning and the
-/// run goes on; one that is XISF or compressed refuses the whole run (P2-R11), and so does a run in which no frame could
-/// be measured (nothing is written then). A group with fewer than 3 included frames is warned about: Athenaeum's run
-/// skips such a group, and a stack needs the 3. The returned report is what `measure.json` holds: measurements before the fold, weights and selection
-/// after it. The products are built in `<work>/measure.part/` and renamed into place together with the manifest entry
-/// ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written folder. Everything that decodes a
-/// pixel or fits a star runs on the context's pool (SL-9).
+/// run goes on; one that is XISF or compressed refuses the whole run, and so does a run in which no frame could be
+/// measured (nothing is written then). A group with fewer than 3 included frames is warned about: Athenaeum's run
+/// skips such a group, and a stack needs the 3. The returned report is what `measure.json` holds: measurements before
+/// the fold, weights and selection after it. The products are built in `<work>/measure.part/` and renamed into place
+/// together with the manifest entry ([`commit_stage`]), so a failure or a cancel leaves no entry and no half-written
+/// folder. Everything that decodes a pixel or fits a star runs on the context's pool.
 pub fn measure(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
@@ -447,8 +504,7 @@ fn run(
     let order = order_lights(&files, &facts)?;
     let files: Vec<PathBuf> = order.iter().map(|&i| files[i].clone()).collect();
 
-    let opts = cfg.measurement.measure_options(cfg.normalization.scale_estimator);
-    let auto = matches!(cfg.measurement.psf_model, PsfModel::Auto);
+    let opts = cfg.measure_options();
 
     // What each frame is: its size and planes, and its gain.
     let mut members: Vec<Member> = Vec::with_capacity(files.len());
@@ -472,7 +528,7 @@ fn run(
         let missing = measurable.iter().filter(|&&i| members[i].gain.is_none()).count();
         if missing > 0 {
             warn(&format!(
-                "{missing} of {} frames have no gain (EGAIN and SLM_CSCL are not both in their headers), so their SNR has no \
+                "{missing} of {} frames have no gain (neither SLM_GAIN nor EGAIN with SLM_CSCL is in their headers), so their SNR has no \
                  shot term; give --gain to set one",
                 measurable.len()
             ));
@@ -483,7 +539,7 @@ fn run(
     let part_dir = part_path(&final_dir);
     remove_dir_if_present(&part_dir)?;
     std::fs::create_dir_all(&part_dir).with_context(|| format!("cannot create {}", part_dir.display()))?;
-    let built = build(ctx, cfg, &opts, auto, &members, &measurable, &sources, &part_dir, stars_csv, &warn);
+    let built = build(ctx, cfg, &opts, &members, &measurable, &sources, &part_dir, stars_csv, &warn);
     let (report, csv, mut produced) = match built {
         Ok(v) => v,
         Err(e) => {
@@ -520,7 +576,6 @@ fn run(
     tracing::info!(
         frames = report.frames.len(),
         included = report.frames.iter().filter(|f| f.included).count(),
-        group_beta = report.group_beta,
         "measure stage written"
     );
     Ok(report)
@@ -542,7 +597,6 @@ fn build(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
     opts: &MeasureOptions,
-    auto: bool,
     members: &[Member],
     measurable: &[usize],
     sources: &FrameMap<FrameFacts>,
@@ -560,6 +614,7 @@ fn build(
             included: false,
             reason: m.unreadable.clone(),
             measure_floored: false,
+            folded_from: Vec::new(),
         })
         .collect();
     let mut produced: Vec<PathBuf> = Vec::new();
@@ -569,7 +624,7 @@ fn build(
     let concurrency = usize::try_from(ctx.memory_budget_bytes / working_set.max(1))
         .unwrap_or(usize::MAX)
         .clamp(1, ctx.pool.current_num_threads().max(1));
-    let total = measurable.len() * if auto { 2 } else { 1 };
+    let total = measurable.len();
     let done = AtomicUsize::new(0);
     let tick = |units: usize| {
         let n = done.fetch_add(units, Ordering::Relaxed) + units;
@@ -581,13 +636,26 @@ fn build(
         report.frames[i].reason = Some(reason);
     };
 
-    if !auto {
+    let missing_mosaics = AtomicUsize::new(0);
+    {
         let results = fan_out(ctx, measurable.len(), concurrency, |k| {
             let m = &members[measurable[k]];
-            let out = measure_frame_full(&m.file, opts, Some(&ctx.pool), ctx.cancel, SeedOverride::Fast, m.gain)
-                .map_err(|e| format!("{FAILED}: {e}"))
+            let out = osc_mosaic(&m.file)
+                .map_err(|e| {
+                    if e.missing {
+                        missing_mosaics.fetch_add(1, Ordering::Relaxed);
+                    }
+                    format!("{FAILED}: {}", e.message)
+                })
+                .and_then(|mosaic| {
+                    let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
+                    measure_frame_full(&m.file, input, opts, Some(&ctx.pool), ctx.cancel, m.gain).map_err(|e| format!("{FAILED}: {e}"))
+                })
                 .map(|(measurement, fits)| {
-                    let (files, warnings) = persist(dir, &m.stem, &fits, stars_csv);
+                    // The frame's ONE list is written for every plane as before (Task 11c settles the files).
+                    let by_plane = vec![fits; measurement.channels.len()];
+                    let whole = measurement.channels.first().is_some_and(|c| c.whole);
+                    let (files, warnings) = persist(dir, &m.stem, whole, &by_plane, stars_csv);
                     Measured { measurement, files, warnings }
                 });
             tick(1);
@@ -601,103 +669,6 @@ fn build(
                 Err(message) => exclude(&mut report, i, message),
             }
         }
-    } else {
-        // Pass 1: every frame's own β, the first pass spilled and dropped.
-        let first = fan_out(ctx, measurable.len(), concurrency, |k| {
-            let m = &members[measurable[k]];
-            let out = run_pass1_and_spill(ctx, m, &pass1_in(dir, &m.stem), opts)
-                .map(|(pass1, written)| Pass1Done { own: pass1.beta_own().to_vec(), written })
-                .map_err(|e| format!("{FAILED}: {e}"));
-            tick(1);
-            out
-        });
-        ctx.check_cancelled()?;
-        let mut own: Vec<Option<Vec<f64>>> = vec![None; members.len()];
-        let mut spilled: Vec<bool> = vec![false; members.len()];
-        let mut failed = 0usize;
-        for (k, res) in first.into_iter().enumerate() {
-            let i = measurable[k];
-            match res.ok_or_else(|| anyhow!("cancelled"))? {
-                Ok(p1) => {
-                    own[i] = Some(p1.own);
-                    spilled[i] = p1.written;
-                }
-                Err(message) => {
-                    failed += 1;
-                    exclude(&mut report, i, message);
-                }
-            }
-        }
-        // A frame that failed pass 1 has no second half; the bar still lands on its total.
-        if failed > 0 {
-            tick(failed);
-        }
-
-        // The group β, once: the lower median of every measured plane's own β (a frame whose pass 2 then fails counts).
-        let own_all: Vec<f64> = own.iter().flatten().flatten().copied().collect();
-        if !own_all.is_empty() {
-            let gb = group_beta(&own_all);
-            let (lo, hi) = own_all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &b| (lo.min(b), hi.max(b)));
-            tracing::info!(beta = gb, count = own.iter().flatten().count(), beta_own_min = lo, beta_own_max = hi, "measure: group beta resolved; every member is fitted at it");
-            report.group_beta = Some(gb);
-
-            // Pass 2: every frame fitted at the group β, its first pass read back from the spill (or re-run here).
-            let second_jobs: Vec<usize> = measurable.iter().copied().filter(|&i| own[i].is_some()).collect();
-            let second = fan_out(ctx, second_jobs.len(), concurrency, |k| {
-                let i = second_jobs[k];
-                let m = &members[i];
-                let spill = pass1_in(dir, &m.stem);
-                let from_spill = if spilled[i] {
-                    match read_pass1(&spill, &m.file, opts) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            tracing::warn!(path = %spill.display(), error = %e, "measure: first-pass artifact refused on read; pass 1 re-runs");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let first = match from_spill {
-                    Some(p) => Ok((p, spilled[i])),
-                    None => run_pass1_and_spill(ctx, m, &spill, opts),
-                };
-                let out = match first {
-                    Err(e) => Err(Pass2Failed { message: format!("{FAILED}: {e}"), written: false }),
-                    Ok((p, written)) => {
-                        let betas = vec![gb; p.beta_own().len()];
-                        match measure_frame_pass2(&m.file, p, &betas, opts, Some(&ctx.pool), ctx.cancel) {
-                            Ok((measurement, fits)) => {
-                                let (files, warnings) = persist(dir, &m.stem, &fits, stars_csv);
-                                Ok((Measured { measurement, files, warnings }, written))
-                            }
-                            Err(e) => Err(Pass2Failed { message: format!("{FAILED}: {e}"), written }),
-                        }
-                    }
-                };
-                tick(1);
-                out
-            });
-            ctx.check_cancelled()?;
-            for (k, res) in second.into_iter().enumerate() {
-                let i = second_jobs[k];
-                match res.ok_or_else(|| anyhow!("cancelled"))? {
-                    Ok((done, written)) => {
-                        spilled[i] = spilled[i] || written;
-                        take(&mut report, i, done, &mut produced, warn);
-                    }
-                    Err(failure) => {
-                        spilled[i] = spilled[i] || failure.written;
-                        exclude(&mut report, i, failure.message);
-                    }
-                }
-            }
-        }
-        for &i in measurable {
-            if spilled[i] {
-                produced.push(PathBuf::from(PASS1_DIR).join(format!("{}.athm", members[i].stem)));
-            }
-        }
     }
 
     // A measure in which no frame was measured has nothing to store: it fails, naming why each frame is out.
@@ -707,6 +678,11 @@ fn build(
             .iter()
             .map(|f| format!("{}: {}", f.file.display(), f.reason.as_deref().unwrap_or("not measured")))
             .collect();
+        // Every frame out for want of its kept mosaic (a folder calibrated before they were kept) is an input the user
+        // must change: a refusal, as for any product a stage needs that is not there.
+        if missing_mosaics.load(Ordering::Relaxed) == members.len() {
+            refuse!("no frame could be measured: {}", reasons.join("; "));
+        }
         bail!("no frame could be measured: {}", reasons.join("; "));
     }
 
@@ -753,6 +729,27 @@ fn keyword_value(path: &Path, keyword: &str) -> Option<f64> {
     number_as_written(&map, keyword)
 }
 
+/// Puts the planes a fold substituted back to the values the module measured (each row's `folded_from`), and clears
+/// the records: the report is then what `measure` stored, apart from [`MeasureReport::folded`] and `group_c`, which
+/// `finish` sets again. The records sit on their own frame's row, so a report whose frames were removed or reordered
+/// unfolds each frame by its own figures. A record that names no plane of its frame is logged and skipped.
+fn unfold(report: &mut MeasureReport) {
+    for f in &mut report.frames {
+        for p in std::mem::take(&mut f.folded_from) {
+            match f.measurement.as_mut().and_then(|m| m.channels.get_mut(p.plane)) {
+                Some(c) => {
+                    c.tflux = p.tflux;
+                    c.tmean_flux = p.tmean_flux;
+                    c.psf_signal_weight = p.psf_signal_weight;
+                    c.psf_snr = p.psf_snr;
+                    c.aperture_correction_group = None;
+                }
+                None => tracing::warn!(file = %f.file.display(), plane = p.plane, "measure: a folded plane is not in its frame; skipped"),
+            }
+        }
+    }
+}
+
 /// The second half of Athenaeum's `measure_group_finish`, over the stored measurements: the group's aperture-correction
 /// fold, the weights of `cfg.measurement.weight_mode`, and the selection of `cfg.selection`. Returns a copy of `report`
 /// with `config` set to `cfg`, every measured frame's measurement **folded** (a plane at the fit-call floor takes its
@@ -760,19 +757,23 @@ fn keyword_value(path: &Path, keyword: &str) -> Option<f64> {
 /// with no measurement keeps its reason. `group_c` holds the per-plane inputs of the fold.
 ///
 /// `report` holds the module's values, as `measure.json` stores them. The result is marked
-/// [`folded`](MeasureReport::folded); a report that is already marked is not folded again (a second fold would scale
-/// the substituted planes a second time), its weights and selection are recomputed over the values it holds and its
-/// `group_c` is kept. `sources` gives each frame's raw-light facts by the frame's path: the exposure
-/// the exposure weight reads comes from there (P2-R3; a frame with no entry has none), and a caller takes the map from
-/// the manifest ([`source_facts`]). The keyword weight reads the calibrated frame's header, as Athenaeum's run does.
+/// [`folded`](MeasureReport::folded) and records the values the fold replaced (each row's
+/// [`MeasureFrame::folded_from`]). A report that is already marked is put back to its measured values first and
+/// folded again under `cfg`, so the fold, which depends on which frames the selection's gross bars leave out, is
+/// always the one `cfg` gives: finishing a result under other bars gives exactly what finishing the measured report
+/// under those bars gives. `sources` gives each frame's raw-light facts by the frame's path: the exposure the
+/// exposure weight reads comes from there (a frame with no entry has none), and a caller takes the map from the
+/// manifest ([`source_facts`]). The keyword weight reads the calibrated frame's header, as Athenaeum's run does.
 pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<FrameFacts>) -> MeasureReport {
     let mut out = report.clone();
     out.config = cfg.clone();
-    let already_folded = out.folded;
+    // A folded report is put back to the values the module measured before the fold is made again: the fold depends on
+    // which frames the selection's gross bars leave out (`gross_fault`), so a fold made under other bars is not reused
+    // (Athenaeum issue #29, Codex r2). The values the fold replaced are restored exactly, so a re-finish gives the bits
+    // a direct finish under `cfg` gives.
+    unfold(&mut out);
     out.folded = true;
-    if !already_folded {
-        out.group_c.clear();
-    }
+    out.group_c.clear();
     for f in &mut out.frames {
         if f.measurement.is_some() {
             f.weight = None;
@@ -782,14 +783,18 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
         }
     }
 
-    // The fold: one channel at a time, over every measured member (never narrowed to the included ones).
-    let channels = if already_folded {
-        0
-    } else {
-        out.frames.iter().filter_map(|f| f.measurement.as_ref()).map(|m| m.channels.len()).max().unwrap_or(0)
-    };
+    // The fold: one channel at a time, over every measured member (never narrowed to the included ones), except a frame
+    // that fails a gross bar of its own Measure (`gross_fault`, Athenaeum issue #29): it donates no `c` and takes none,
+    // as in the run's `measure_group_finish`.
+    let channels = out.frames.iter().filter_map(|f| f.measurement.as_ref()).map(|m| m.channels.len()).max().unwrap_or(0);
     for plane in 0..channels {
-        let kept = channel_c_inputs(out.frames.iter().filter_map(|f| f.measurement.as_ref()).filter_map(|m| m.channels.get(plane)));
+        let kept = channel_c_inputs(
+            out.frames
+                .iter()
+                .filter_map(|f| f.measurement.as_ref())
+                .filter(|m| gross_fault(m, &cfg.selection).is_none())
+                .filter_map(|m| m.channels.get(plane)),
+        );
         let c = channel_c_summary(&kept);
         out.group_c.push(GroupC { plane, planes: c.planes, count: c.count, median: c.median, min: c.min, max: c.max });
         match (c.median, c.min, c.max) {
@@ -804,13 +809,32 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             ),
             _ => tracing::info!(plane, planes = c.planes, count = c.count, "measure: aperture correction resolved per channel"),
         }
+        // The values the substitution is about to replace (every plane that takes the group's `c`: at the floor, or a
+        // not-measured plane that kept fits, outside the gross frames), which
+        // `unfold` puts back; each goes onto the row of its own frame once the substitution happened.
+        let before: Vec<(usize, FoldedPlane)> = out
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(frame, f)| Some((frame, f.measurement.as_ref()?)))
+            .filter(|(_, m)| gross_fault(m, &cfg.selection).is_none())
+            .filter_map(|(frame, m)| Some((frame, m.channels.get(plane)?)))
+            .filter(|(_, c)| c.takes_group_c())
+            .map(|(frame, c)| {
+                (frame, FoldedPlane { plane, tflux: c.tflux, tmean_flux: c.tmean_flux, psf_signal_weight: c.psf_signal_weight, psf_snr: c.psf_snr })
+            })
+            .collect();
         let mut at_plane: Vec<&mut ChannelMeasurement> = out
             .frames
             .iter_mut()
             .filter_map(|f| f.measurement.as_mut())
+            .filter(|m| gross_fault(m, &cfg.selection).is_none())
             .filter_map(|m| m.channels.get_mut(plane))
             .collect();
         if let Some((m, count)) = substitute_group_c(&mut at_plane) {
+            for (frame, record) in before {
+                out.frames[frame].folded_from.push(record);
+            }
             tracing::info!(plane, count, aperture_correction = m, "measure: floored planes took the group channel's median aperture correction");
         }
     }
@@ -851,12 +875,14 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
                     measurement: f.measurement.as_ref()?,
                     exposure_s: sources.get(&f.file).and_then(|s| s.exptime_s),
                     keyword_value,
+                    kept: false, // the CLI keeps nothing
                 })
             })
             .collect();
-        let w = compute_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()]);
+        // A gross frame sets no maximum and weighs 0 (`compute_group_weights`), so it never floors a healthy frame.
+        let w = compute_group_weights(&inputs, mode, &cfg.measurement.formula, &vec![false; inputs.len()], &cfg.selection);
         let manual = vec![false; inputs.len()];
-        // The PSF family's 5 % floor is applied to the frame-common weight after registration; here only a weight of zero
+        // The PSF family's 5 % floor is applied to the anchor-compared weight after registration; here only a weight of zero
         // is refused.
         let sel = if defers_weight_gate(mode) {
             select_frames_deferring_weight_gate(&inputs, &w, &manual, &cfg.selection)
@@ -875,7 +901,8 @@ pub fn finish(report: &MeasureReport, cfg: &AlgorithmConfig, sources: &FrameMap<
             }
             None => {
                 f.included = true;
-                // The deferred floor will judge the frame after registration; the reference pick must not see it.
+                // The deferred floor will judge the frame after registration; the reference pick must not see it. Only the
+                // floor is stored: the measured preference is evaluated at each pick (issue #38, Codex r3), `register::pick_auto`.
                 f.measure_floored = defers_weight_gate(mode) && weight_gate(&weights[k], &cfg.selection).is_some();
             }
         }
@@ -910,9 +937,9 @@ fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> Stri
             let row = [
                 file.clone(),
                 ch.to_string(),
-                num(c.fwhm_px),
-                scale.map(|s| num(c.fwhm_px * s)).unwrap_or_default(),
-                num(c.eccentricity),
+                c.fwhm_px.map(num).unwrap_or_default(),
+                c.fwhm_px.and_then(|w| scale.map(|s| num(w * s))).unwrap_or_default(),
+                c.eccentricity.map(num).unwrap_or_default(),
                 c.stars_detected.to_string(),
                 c.stars_fitted.to_string(),
                 num(c.snr_weight),
@@ -937,6 +964,263 @@ fn measure_csv(finished: &MeasureReport, sources: &FrameMap<FrameFacts>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::weights::subset_measure;
+
+    /// A plane the fold sees: measured (a fit), `c` its own aperture correction, the gross facts of a trailed frame when
+    /// `gross` (Athenaeum issue #29).
+    fn fold_plane(c: Option<f64>, gross: bool) -> FrameMeasurement {
+        let plane = ChannelMeasurement {
+            stars_fitted: 400.0,
+            stars_unsaturated: 380.0,
+            fwhm_px: Some(3.0),
+            aperture_correction: c,
+            aperture_se: c.map(|_| 0.01),
+            aperture_stars: c.map(|_| 20),
+            tflux: 1.0,
+            tmean_flux: 1.0,
+            psf_signal_weight: 1.0,
+            psf_snr: 1.0,
+            judged: if gross { 347 } else { 0 },
+            streak_share: gross.then_some(0.7),
+            streak_cover: if gross { 0.9 } else { 0.0 },
+            ..ChannelMeasurement::default()
+        };
+        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0 }
+    }
+
+    /// Athenaeum issue #29, Codex r1: the CLI's fold leaves a gross frame out of the donation and out of the take, as the
+    /// run's `measure_group_finish` does. Healthy donors at 1.1 and 1.2, a gross donor at 1.5, a healthy floored plane
+    /// and a gross floored plane: the healthy one takes 1.15 (the median of the healthy donors, not 1.2), and the gross
+    /// one takes nothing.
+    #[test]
+    fn the_fold_leaves_a_gross_frame_out_of_the_donation_and_the_take() {
+        let cfg = AlgorithmConfig::default();
+        let report = fold_report(&cfg);
+        assert!(gross_fault(report.frames[2].measurement.as_ref().unwrap(), &cfg.selection).is_some());
+        assert!(gross_fault(report.frames[0].measurement.as_ref().unwrap(), &cfg.selection).is_none());
+        let folded = finish(&report, &cfg, &FrameMap::default());
+        let at = |i: usize| &folded.frames[i].measurement.as_ref().unwrap().channels[0];
+        assert_eq!(folded.group_c[0].median, Some(1.15), "the gross donor gives no c");
+        assert_eq!(folded.group_c[0].planes, 2);
+        assert_eq!(at(3).aperture_correction_group, Some(1.15));
+        assert_eq!(at(3).tflux.to_bits(), 1.15f64.to_bits());
+        assert_eq!(at(4).aperture_correction_group, None, "the gross frame takes none");
+        assert_eq!(at(4).tflux.to_bits(), 1.0f64.to_bits());
+        assert_eq!(at(2).aperture_correction, Some(1.5), "its own c is left as measured");
+    }
+
+    /// The report of [`the_fold_leaves_a_gross_frame_out_of_the_donation_and_the_take`]: five one-plane frames.
+    fn fold_report(cfg: &AlgorithmConfig) -> MeasureReport {
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        let planes = [(Some(1.1), false), (Some(1.2), false), (Some(1.5), true), (None, false), (None, true)];
+        for (i, (c, gross)) in planes.into_iter().enumerate() {
+            report.frames.push(MeasureFrame {
+                file: PathBuf::from(format!("f{i}.fits")),
+                measurement: Some(fold_plane(c, gross)),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            });
+        }
+        report
+    }
+
+    /// Athenaeum issue #29, Codex r2: the fold depends on the gross membership, so a folded report finished under other
+    /// bars gives exactly what the measured report finished under those bars gives. Finishing with the trail bar off
+    /// (the gross frame donates 1.5 and takes the median 1.2) and then that result with the defaults reads the healthy
+    /// floored plane at 1.15 and the gross one untouched, bit for bit as a direct finish does; the other way round too.
+    #[test]
+    fn a_folded_report_finished_under_other_gross_bars_equals_the_direct_finish() {
+        let defaults = AlgorithmConfig::default();
+        let mut off = defaults.clone();
+        off.selection.max_streak_share = None;
+        let report = fold_report(&defaults);
+        let json = |r: &MeasureReport| serde_json::to_string(r).unwrap();
+        let sources = FrameMap::default();
+
+        let trail_off = finish(&report, &off, &sources);
+        assert_eq!(trail_off.group_c[0].median, Some(1.2), "with the bar off the gross frame donates");
+        assert_eq!(trail_off.frames[4].measurement.as_ref().unwrap().channels[0].aperture_correction_group, Some(1.2));
+        // the records sit on the rows of the frames they belong to (the two floored planes), none elsewhere
+        let recorded: Vec<usize> = trail_off.frames.iter().enumerate().filter(|(_, f)| !f.folded_from.is_empty()).map(|(i, _)| i).collect();
+        assert_eq!(recorded, vec![3, 4]);
+        // the record is stored with the report: a folded report written and read back finishes the same
+        let stored: MeasureReport = serde_json::from_str(&serde_json::to_string(&trail_off).unwrap()).unwrap();
+        assert_eq!(stored.frames[3].folded_from, trail_off.frames[3].folded_from);
+        assert_eq!(serde_json::to_string(&finish(&stored, &defaults, &sources)).unwrap(), serde_json::to_string(&finish(&report, &defaults, &sources)).unwrap());
+
+        let direct = finish(&report, &defaults, &sources);
+        let again = finish(&trail_off, &defaults, &sources);
+        assert_eq!(again.group_c[0].median, Some(1.15));
+        let at = |r: &MeasureReport, i: usize| r.frames[i].measurement.as_ref().unwrap().channels[0].clone();
+        assert_eq!(at(&again, 3).tflux.to_bits(), 1.15f64.to_bits());
+        assert_eq!(at(&again, 4).aperture_correction_group, None);
+        assert_eq!(at(&again, 4).tflux.to_bits(), 1.0f64.to_bits());
+        assert_eq!(json(&again), json(&direct));
+
+        // and the other way: the defaults first, then the bar off
+        let back = finish(&direct, &off, &sources);
+        assert_eq!(json(&back), json(&trail_off));
+        // the same bars again change nothing
+        assert_eq!(json(&finish(&direct, &defaults, &sources)), json(&direct));
+    }
+
+    /// Four frames A, B, C, D with a figure of their own in every field the fold touches: A, B and D donate (1.1, 1.2,
+    /// 1.3), C is a healthy floored plane that takes the donors' median. `order` permutes the rows.
+    fn abcd_report(cfg: &AlgorithmConfig, order: [usize; 4]) -> MeasureReport {
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        let planes = [Some(1.1), Some(1.2), None, Some(1.3)];
+        for &i in &order {
+            let mut m = fold_plane(planes[i], false);
+            let k = (i + 1) as f64;
+            m.channels[0].tflux = 10.0 * k;
+            m.channels[0].tmean_flux = 20.0 * k;
+            m.channels[0].psf_signal_weight = 30.0 * k;
+            m.channels[0].psf_snr = 40.0 * k;
+            report.frames.push(MeasureFrame {
+                file: std::env::temp_dir().join(format!("{}.fits", ["a", "b", "c", "d"][i])),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            });
+        }
+        report
+    }
+
+    /// Athenaeum issue #29, Codex r3 and the Fable judge: the undo record is on the frame's own row, so removing a frame
+    /// with `subset_measure` between two finishes leaves every other frame its own figures. Donors A, B and D and a
+    /// floored C in the order A/B/C/D; finish, remove A, finish: the result equals finishing the original, unfolded,
+    /// subset. Reversed rows give the same, and so does a serde round trip of the subset.
+    #[test]
+    fn finish_remove_a_frame_finish_equals_finishing_the_subset() {
+        let cfg = AlgorithmConfig::default();
+        let sources = FrameMap::default();
+        let tmp = std::env::temp_dir();
+        let json = |r: &MeasureReport| serde_json::to_string(r).unwrap();
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let original = abcd_report(&cfg, order);
+            let folded = finish(&original, &cfg, &sources);
+            let c_row = folded.frames.iter().find(|f| f.file == tmp.join("c.fits")).unwrap();
+            assert_eq!(c_row.folded_from.len(), 1, "the floored C carries its own record");
+            assert_eq!(folded.frames.iter().filter(|f| !f.folded_from.is_empty()).count(), 1);
+
+            let keep = [tmp.join("b.fits"), tmp.join("c.fits"), tmp.join("d.fits")];
+            let direct = finish(&subset_measure(&original, &keep).unwrap(), &cfg, &sources);
+            let via = finish(&subset_measure(&folded, &keep).unwrap(), &cfg, &sources);
+            assert_eq!(json(&via), json(&direct), "order {order:?}");
+            let c = |r: &MeasureReport| r.frames.iter().find(|f| f.file == tmp.join("c.fits")).unwrap().measurement.as_ref().unwrap().channels[0].clone();
+            let d = |r: &MeasureReport| r.frames.iter().find(|f| f.file == tmp.join("d.fits")).unwrap().measurement.as_ref().unwrap().channels[0].clone();
+            assert_eq!(d(&via).tflux.to_bits(), 40.0f64.to_bits(), "D keeps its own flux");
+            assert_eq!(c(&via).tflux.to_bits(), (30.0 * 1.25f64).to_bits(), "C takes the median of B and D once");
+
+            // the subset written and read back
+            let sub = subset_measure(&folded, &keep).unwrap();
+            let stored: MeasureReport = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
+            assert_eq!(json(&finish(&stored, &cfg, &sources)), json(&direct), "order {order:?}, round trip");
+        }
+    }
+
+    /// Athenaeum issue #38, Codex r1: a not-measured plane that takes the group's `c` is recorded in `folded_from` as a plane
+    /// at floor is, so a second finish (or a finish after a subset) puts it back before it folds again and never applies
+    /// `c` twice. Donors A and B at 1.2 and 1.3 (median 1.25) and a not-measured mono frame N with kept fits: finishing
+    /// the folded result equals one direct finish, bit for bit, and so does a finish of a subset that keeps N.
+    #[test]
+    fn a_not_measured_plane_that_took_the_group_c_is_unfolded_by_the_next_finish() {
+        let cfg = AlgorithmConfig::default();
+        let sources = FrameMap::default();
+        let json = |r: &MeasureReport| serde_json::to_string(r).unwrap();
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        for (i, c) in [Some(1.2), Some(1.3), None].into_iter().enumerate() {
+            let mut m = fold_plane(c, false);
+            if i == 2 {
+                m.channels[0].fwhm_px = None;
+                m.channels[0].eccentricity = None;
+                m.channels[0].stars_fitted = 6.0;
+            }
+            m.channels[0].tflux = 8.0;
+            m.channels[0].tmean_flux = 4.0;
+            m.channels[0].psf_signal_weight = 2.0;
+            m.channels[0].psf_snr = 3.0;
+            report.frames.push(MeasureFrame {
+                file: std::env::temp_dir().join(format!("n{i}.fits")),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            });
+        }
+        let once = finish(&report, &cfg, &sources);
+        let n = |r: &MeasureReport| r.frames.last().unwrap().measurement.as_ref().unwrap().channels[0].clone();
+        assert_eq!(n(&once).aperture_correction_group, Some(1.25));
+        assert_eq!(n(&once).tflux.to_bits(), (8.0f64 * 1.25).to_bits());
+        assert_eq!(once.frames[2].folded_from.len(), 1, "the not-measured plane is recorded");
+        let twice = finish(&once, &cfg, &sources);
+        assert_eq!(n(&twice).tflux.to_bits(), (8.0f64 * 1.25).to_bits(), "c is applied once");
+        assert_eq!(json(&twice), json(&once));
+        // a stored and re-read folded report finishes the same too
+        let stored: MeasureReport = serde_json::from_str(&json(&once)).unwrap();
+        assert_eq!(json(&finish(&stored, &cfg, &sources)), json(&once));
+        // a subset that keeps N and both donors
+        let keep = [std::env::temp_dir().join("n0.fits"), std::env::temp_dir().join("n1.fits"), std::env::temp_dir().join("n2.fits")];
+        let via = finish(&subset_measure(&once, &keep).unwrap(), &cfg, &sources);
+        assert_eq!(json(&via), json(&once));
+        // a subset that drops a donor leaves one peer: no fold, N back at its measured values
+        let alone = [std::env::temp_dir().join("n0.fits"), std::env::temp_dir().join("n2.fits")];
+        let direct = finish(&subset_measure(&report, &alone).unwrap(), &cfg, &sources);
+        let via = finish(&subset_measure(&once, &alone).unwrap(), &cfg, &sources);
+        assert_eq!(json(&via), json(&direct));
+        assert_eq!(n(&via).tflux.to_bits(), 8.0f64.to_bits());
+    }
+
+    /// Athenaeum issue #38, Codex r1 and r3: a not-measured frame sets no weight maximum beside a measured frame, and
+    /// `measure_floored` is the weight floor alone (the measured preference is evaluated at each pick, never stored).
+    /// Three measured frames of raw weight 1 and a not-measured frame of 0.95 whose group `c` lifts it to 1.484, under a
+    /// floor of 0.8: the not-measured frame is capped at 1 and none is floored. A group of not-measured frames alone is
+    /// floored by its weight like any frame.
+    #[test]
+    fn a_not_measured_frame_sets_no_maximum_and_is_floored_by_its_weight_alone() {
+        let mut cfg = AlgorithmConfig::default();
+        cfg.selection.min_weight_fraction = 0.8;
+        let sources = FrameMap::default();
+        let frame = |i: usize, c: Option<f64>, measured: bool, w: f64| {
+            let mut m = fold_plane(c, false);
+            if !measured {
+                m.channels[0].fwhm_px = None;
+                m.channels[0].eccentricity = None;
+                m.channels[0].stars_fitted = 6.0;
+            }
+            m.channels[0].psf_signal_weight = w;
+            MeasureFrame {
+                file: std::env::temp_dir().join(format!("r{i}.fits")),
+                measurement: Some(m),
+                weight: None,
+                included: false,
+                reason: None,
+                measure_floored: false,
+                folded_from: Vec::new(),
+            }
+        };
+        let mut report = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        report.frames = vec![frame(0, Some(1.2), true, 1.0), frame(1, Some(1.3), true, 1.0), frame(2, Some(1.25), true, 1.0), frame(3, None, false, 0.95)];
+        let done = finish(&report, &cfg, &sources);
+        assert!(done.frames.iter().all(|f| f.included), "{:?}", done.frames.iter().map(|f| &f.reason).collect::<Vec<_>>());
+        assert!(done.frames[..3].iter().all(|f| !f.measure_floored && f.weight.as_ref().unwrap().normalized_mean == 1.0));
+        assert!(!done.frames[3].measure_floored, "the preference is not stored: the floor alone");
+        assert_eq!(done.frames[3].weight.as_ref().unwrap().normalized_mean, 1.0, "capped at 1");
+        // a group of not-measured frames alone: they are the candidates
+        let mut only = MeasureReport::new(cfg.clone(), BTreeMap::new());
+        only.frames = vec![frame(0, None, false, 1.0), frame(1, None, false, 0.9), frame(2, None, false, 0.1)];
+        let done = finish(&only, &cfg, &sources);
+        assert!(done.frames[..2].iter().all(|f| f.included && !f.measure_floored));
+        assert!(done.frames[2].included && done.frames[2].measure_floored, "under the floor like any frame");
+    }
 
     /// A header that cannot be read is logged, never dropped silently: the weight keyword and the gain both say so.
     #[test]
@@ -949,5 +1233,130 @@ mod tests {
         let (gain, logs) = crate::test_support::capture_logs(|| header_gain(&missing));
         assert_eq!(gain, None);
         assert!(logs.contains("snr: the header could not be read"), "{logs}");
+    }
+
+    /// A calibrated frame written with `cards`: `planes` planes of the unit-range fixture value.
+    fn frame_with(path: &Path, planes: usize, cards: &[crate::fits_writer::Card]) {
+        let data = vec![0.1f32; 8 * 8 * planes];
+        crate::fits_writer::write_fits_f32(path, 8, 8, planes, &data, cards).unwrap();
+    }
+
+    fn card(key: &str, value: &str) -> crate::fits_writer::Card {
+        crate::fits_writer::Card::new(key, crate::fits_writer::CardValue::Str(value.to_string())).unwrap()
+    }
+
+    fn cfa_cards() -> Vec<crate::fits_writer::Card> {
+        vec![card("BAYERPAT", "RGGB")]
+    }
+
+    /// Whether a frame is measured on a mosaic is decided by the file (its planes, its Bayer pattern, `SLM_CDBM`), never
+    /// by its name: a debayered frame whose kept mosaic is missing is an error, logged and returned (never the debayered
+    /// planes measured in its place), and the error says the mosaic is missing.
+    #[test]
+    fn a_debayered_frame_without_its_mosaic_is_an_error_logged_and_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("c_Light_0001_d.fits");
+        frame_with(&frame, 3, &[card("SLM_CDBM", "VNG")]);
+        let (got, logs) = crate::test_support::capture_logs(|| osc_mosaic(&frame));
+        let error = got.unwrap_err();
+        assert!(error.message.contains("c_Light_0001.fits") && error.message.contains("missing") && error.missing, "{error:?}");
+        assert!(logs.contains("the frame's calibrated mosaic is unusable"), "{logs}");
+        // A mosaic that is there but carries no CFA pattern is an error too, not a missing one.
+        frame_with(&dir.path().join("c_Light_0001.fits"), 1, &[]);
+        let error = osc_mosaic(&frame).unwrap_err();
+        assert!(error.message.contains("no CFA pattern") && !error.missing, "{error:?}");
+    }
+
+    /// The file decides: three planes without `SLM_CDBM` and a mono plane are measured on their plane whatever they are
+    /// called (`c_X_d` included); a one-plane frame with a Bayer pattern is its own mosaic; a debayered frame is paired
+    /// with the mosaic named after it.
+    #[test]
+    fn the_mosaic_of_a_frame_is_decided_by_the_file_not_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        frame_with(&at("c_M42_d.fits"), 1, &[]);
+        assert_eq!(osc_mosaic(&at("c_M42_d.fits")), Ok(None), "a mono light named M42_d is mono");
+        frame_with(&at("rgb_d.fits"), 3, &[]);
+        assert_eq!(osc_mosaic(&at("rgb_d.fits")), Ok(None), "three planes with no SLM_CDBM are no debayered light");
+        frame_with(&at("c_Light_0002.fits"), 1, &[]);
+        assert_eq!(osc_mosaic(&at("c_Light_0002.fits")), Ok(None));
+        // One plane with a Bayer pattern (a raw CFA, or a calibrate with the debayer off) is its own mosaic.
+        frame_with(&at("c_Light_0003.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0003.fits")), Ok(Some((at("c_Light_0003.fits"), BayerPattern::Rggb))));
+        // Even under a `_d` name.
+        frame_with(&at("c_Light_0004_d.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0004_d.fits")), Ok(Some((at("c_Light_0004_d.fits"), BayerPattern::Rggb))));
+        // A debayered frame is paired with its kept mosaic.
+        frame_with(&at("c_Light_0005_d.fits"), 3, &[card("SLM_CDBM", "VNG")]);
+        frame_with(&at("c_Light_0005.fits"), 1, &cfa_cards());
+        assert_eq!(osc_mosaic(&at("c_Light_0005_d.fits")), Ok(Some((at("c_Light_0005.fits"), BayerPattern::Rggb))));
+    }
+
+    /// Spec §11: the gain the host hands the measurement is `EGAIN x SLM_CSCL` e- per calibrated unit, and the module's
+    /// calibrated domain reads it as the record's `--egain-cal` gain, e- per working ADU: `EGAIN` itself when the
+    /// divisor is 65535.
+    #[test]
+    fn the_host_gain_equals_the_record_gain_on_a_calibrated_file() {
+        use crate::fits_writer::{Card, CardValue};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cal.fits");
+        let cards = vec![
+            Card::new("EGAIN", CardValue::Real(0.25)).unwrap(),
+            Card::new("SLM_CSCL", CardValue::Real(65535.0)).unwrap(),
+        ];
+        crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+        let host = header_gain(&path).expect("EGAIN and SLM_CSCL are in the header");
+        assert_eq!(host, 0.25 * 65535.0);
+        let domain = crate::star_measure::Domain::Calibrated { gain_e_per_unit: Some(host), ceiling: None };
+        assert_eq!(domain.gain_e_per_working_adu(), Some(0.25));
+        // the file's own `SLM_GAIN` is read before `EGAIN` x `SLM_CSCL`
+        let mut cards = cards;
+        cards.push(Card::new("SLM_GAIN", CardValue::Real(4096.0)).unwrap());
+        crate::fits_writer::write_fits_f32(&path, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
+        assert_eq!(header_gain(&path), Some(4096.0));
+    }
+
+    /// The host's gain on the corpus files whose gain the record read from the header (`gain_src` = `header`): the
+    /// function the measurement runs on a file, [`crate::stacking::measure::file_domain`] with no stated gain, gives the
+    /// record's `gain` column (e- per ADU, four decimals). The files are the camera's raw lights (`EGAIN`, no
+    /// `SLM_CSCL`), so the gain is the raw domain's; [`header_gain`] (a calibrated frame's `EGAIN x SLM_CSCL`) states
+    /// none on them and is asserted so. Dev Mac only: the corpus rows and files are skipped where they are absent.
+    #[test]
+    fn the_host_gain_is_pinned_on_the_corpus_files() {
+        let Some(home) = std::env::var_os("HOME") else { return };
+        let tsv = Path::new(&home).join(".athenaeum-acc/detect-bench/port/ref3/N9000/corpus.tsv");
+        let Ok(text) = std::fs::read_to_string(&tsv) else {
+            eprintln!("corpus.tsv is absent; the corpus gain pin is skipped");
+            return;
+        };
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+        let col = |name: &str| head.iter().position(|c| *c == name);
+        let (Some(label), Some(gain), Some(src)) = (col("label"), col("gain"), col("gain_src")) else {
+            eprintln!("corpus.tsv has no label / gain / gain_src column; the corpus gain pin is skipped");
+            return;
+        };
+        let mut checked = 0;
+        for row in lines {
+            let cells: Vec<&str> = row.split('\t').collect();
+            if cells.get(src) != Some(&"header") || !Path::new(cells[label]).is_file() {
+                continue;
+            }
+            let path = Path::new(cells[label]);
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xisf")) {
+                continue; // the stage refuses an XISF frame with its reason (a FITS-only reader): no host gain to pin
+            }
+            assert_eq!(header_gain(path), None, "{}: a raw light has no SLM_CSCL", cells[label]);
+            let reader = crate::integration::plane_reader::PlaneReader::open(path).unwrap();
+            let (domain, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
+            let host = domain.gain_e_per_working_adu();
+            // the record holds the header's `EGAIN`; a camera written shifted into 16 bits is read in the file's ADU
+            let shift = astroimage::scale::of_path(path).unwrap().scale.shift;
+            let want = astroimage::scale::file_gain(cells[gain].parse().unwrap(), shift);
+            let got = host.unwrap_or_else(|| panic!("{}: the host states no gain", cells[label]));
+            assert!((got - want).abs() < 5e-5, "{}: host {got}, record {want}", cells[label]);
+            checked += 1;
+        }
+        eprintln!("corpus gain pin: {checked} files");
     }
 }

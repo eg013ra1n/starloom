@@ -5,7 +5,222 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] — 2026-12-27
+
+**What you gain.** Frames with few stars register, such as a narrowband frame under a bright moon. Frames with soft or
+bloated stars are no longer measured on their hot pixels and taken for the sharpest ones. Weights compare the same stars
+in every frame, so clouds or another framing no longer upset them. Grossly trailed and defocused frames are dropped, long
+stacks keep the star cores of the sharpest frames, and lights, darks and flats of different number formats are brought
+to one scale.
+
+**What breaks.** Every measured number changes, a working folder made by 0.3.0 has to be started again, several config
+keys and the `--psf` option are gone, and most of the measurement API of the library is new. See
+[Upgrading from 0.3.0](#upgrading-from-030).
+
+### Upgrading from 0.3.0
+
+**The command:**
+
+- Start working folders again from `calibrate`: the star lists and the `measure.json` of 0.3.0 are refused. Masters made
+  by 0.3.0 can stay; one that does not state its scale is judged from its values.
+- Remove `--psf` from your scripts. There is one star model, and each star gets its own fit. `--keep-mosaic` does nothing
+  now: the mosaic is always kept.
+- `--gain`: nothing changes for float files, which is what `calibrate` writes. The number was and is electrons per 1.0 of
+  the file, the camera's e-/ADU times 65535 for a 16-bit camera (0.25 e-/ADU is `--gain 16383.75`). The help of 0.3.0 said
+  e-/ADU, which was wrong: correct your number only if you passed plain e-/ADU. For an integer file give plain e-/ADU now.
+  You rarely need the option: `calibrate` passes the camera's gain on.
+- A config file with a removed key still loads; the key is ignored. In `--set`, replace `measurement.seedThreshold` by
+  `measurement.detectionThreshold`, and drop the other removed keys.
+- For the old rejection of long stacks, add `--rejection linearFitClip`.
+- For frames aligned in another program, whose black borders are 0, set `--set integration.rangeLow=0`.
+
+**The library** (needs rustafits 2.0 and solvemyastro 0.4.2):
+
+| 0.3.0 | 0.4.0 |
+| ---- | ---- |
+| `measure_frame_pass1`, then `measure_frame_pass2` | `measure::measure_frame_with_fits`, one call; or `measure_frame_full`, which takes a colour frame's `mosaic` and the gain, and no `SeedOverride` |
+| `MeasureOptions::default()`, `MeasurementConfig::measure_options()` | `AlgorithmConfig::measure_options()` |
+| `register::detect::detect_stars` | `register::detect::stars_from_fits`, on the frame's star list |
+| `reference_stars`, `detect_frame_stars`, `register_frame` with optional fits | the same names; the star list and its `whole` flag are required |
+| `fits_artifact::write_fits(path, fits)`; `read_fits` gives a `Vec<StarFit>` | `write_fits(path, whole, fits)`; `read_fits` gives a `FitsArtifact` |
+| `mean_fwhm_px`, `mean_eccentricity` | `mean_fwhm_px_measured`, `mean_eccentricity_measured`, both an `Option` |
+| `common_set::common_flux`, `MemberPlane` | `common_set::member_light`, `MemberFrame` |
+| `ln::relative_scale_against` | `ln::relative_scale_from_seeds` |
+| `banded::PlaneKind` | `astroimage::stored::SampleKind` |
+| `banded::probe_fits`, `FitsInfo` | `astroimage::stored::Reader`, `Layout` |
+| `scale_divisor_for_bitpix`, `LightCalInputs::scale_divisor` | none: each file's own scale is read (`integration::banded::SampleScale`) |
+| `GroupOutput::measure_rect`, `DrizzleInput::stats_rect` | `GroupOutput::measure_area`, `DrizzleInput::stats_area` |
+
+### Versions
+
+A cache keyed on these misses once.
+
+| Version | 0.3.0 | 0.4.0 |
+| ---- | ---- | ---- |
+| `LIGHT_CAL_VERSION` | 1 | 2 |
+| `MEASURE_STAGE_VERSION` | 1 | 11 |
+| `ALIGN_VERSION` | 1 | 4 |
+| `LN_MODEL_VERSION` | 5 | 11 |
+| `SNR_GAIN_VERSION` | 2 | 5 |
+| `INTEGRATE_VERSION` | 2 | 5 |
+| `FITS_ARTIFACT_VERSION` (the `.athf` star list) | 3 | 5 |
+| `MEASURE_REPORT_VERSION` (`measure.json`) | 1 | 5 |
+| `NORMALIZE_REPORT_VERSION` (`normalize.json`; 1 to 3 are still read) | 1 | 4 |
+| `MEASURE_VERSION` (in rustafits) | 8 | 16 |
+
+`ENGINE_VERSION` 2, `DRIZZLE_KERNEL_VERSION` 2, `LN_GRID_VERSION` 1, `PIPELINE_VERSION` 1, `MANIFEST_VERSION` 1,
+`TRANSFORMS_VERSION` 1 and `WEIGHTS_VERSION` 1 stay. `PASS1_ARTIFACT_VERSION` is gone with its file.
+
+### Breaking
+
+Fields and helpers that were reached only through a removed item are not listed one by one.
+
+- **Config keys removed**: `measurement.psfModel`, `seedSource`, `seedDetector`, `seedThreshold`, `seedPrefilter`,
+  `fitStars` and `detectionSigma`, `registration.detection.maxEccentricity`, and `normalization.local.psfModel` and
+  `normalization.local.starSelection.saturation`. A stored config that has them loads and the keys
+  are dropped (a `seedThreshold` becomes the detection threshold when the file has none); `--set` of one is refused as an
+  unknown key.
+- **Command line**: `--psf` is gone from `measure` and `run` (exit 2, an unknown argument). `--keep-mosaic` is accepted,
+  hidden, and warns that it is implied. For an integer file `--gain` is in electrons per ADU; 0.3.0 read it as
+  electrons per 1.0 of the calibrated scale for every file, whatever its help said. For a float file that is still so.
+- **File formats**: an `.athf` file or a `measure.json` of 0.3.0 is refused: run `starloom measure` again. The
+  `measure --stars` CSV has the columns `ap0` to `ap6` in place of `ap_sum`. A figure a frame does not have is `null` or an
+  empty cell, never 0. `normalize` no longer writes a saturation map beside its reference.
+- **Library, measuring**: gone are the two passes (`measure_frame_pass1`, `measure_frame_pass1_gain`,
+  `measure_frame_pass2`, `measure_planes_pass1`, `measure_planes_pass2`) with the `pass1_artifact` module and
+  `pipeline::pass1_path`; the calls that took seeds or hints (`measure_frame_with_seeds`, `measure_plane_with_seeds`,
+  `measure_planes_with_width_hints`, `measure_plane_diagnosed`, `SeedOverride`); the `structure` and `prefilter` modules;
+  `psf_signal`'s `PsfModel`, `PsfModelTs`, `fit_stars`, `fit_stars_with_beta`, `frame_shape` and `group_beta`;
+  `register::detect`'s `detect_stars` and `luminance`; and `StarPopulation`. `measure_frame_full` and
+  `measure_frame_with_fits` return one star list per frame, not one per plane. `measure_frame_full`,
+  `measure_plane_detailed` and `measure_planes_diagnosed` lose the `seed_source` argument; `measure_frame_full` and
+  `measure_planes_diagnosed` gain `mosaic`, and `measure_plane_detailed` returns the `PlaneMeasurement` alone.
+- **Library, measurement options**: `MeasureOptions` has no `Default`; `AlgorithmConfig::measure_options()` makes it from a
+  config (`MeasurementConfig::measure_options` is gone). It keeps none of `psf_model`, `min_snr`, `detection_sigma`,
+  `fit_stars`, `population`, `structure` and the seed fields, and gains `detection_threshold` and `block_floor`. The
+  constants and the clamp that went with the old fields are gone too.
+- **Library, figures**: a figure that may be missing is an `Option`: `fwhm_px`, `eccentricity` and `beta` of
+  `ChannelMeasurement`, the FWHM and eccentricity of `GroupStats` and `DrizzleStats`, and
+  `PlaneMeasurement::aperture_stars`. `FrameMeasurement::mean_fwhm_px` and `mean_eccentricity` are
+  `mean_fwhm_px_measured` and `mean_eccentricity_measured`. `ChannelMeasurement::stars_fitted` and `stars_unsaturated` are
+  weighted counts, `f64`.
+- **Library, fields gone**:
+  - `ChannelMeasurement`: `beta_own`, `beta_own_at_cap`, `field_width_at_floor`;
+  - `PlaneMeasurement`: the verdicts (`trailed`, `trail_share`, `defocused`, `defocus_donuts`, `verdict_fit_failed`), the
+    counters (`snr_missing`, `ring_sky_missing`, `aperture_below_snr`, `aperture_rescued`, `aperture_ratios`,
+    `point_source_screened`, `cross_flags`), and `beta_source`, `field_width`, `population`, `snr_noise`, `sub_steps`;
+    `snr_gain` is now `gain`;
+  - `MeasuredPlane`: `seeds`, `diagnostics`, `verdict_ms`; `MeasureTimings`: `noise_ms`, `background_ms`, `detect_ms`,
+    `fit_ms`;
+  - `MeasureReport`: `group_beta`; `NormalizeReport`: `calibration_frames`, `k`, `reference_beta`, `reference_saturation`.
+- **Library, new fields and variants** (code that builds the struct or matches the enum names them): `GroupInput`
+  (`psf_family`), `WeightInput` (`kept`), `MeasureFrame` (`folded_from`), `SelectionConfig` (four), `ChannelMeasurement`
+  (ten), `PlaneMeasurement` (`gain_source`), `LightCalOutcome` (`scale_divisor`, `gain_factor`, `ceiling`),
+  `ScaleResult` (`saturated`), `SelectionSide` (`clipped`, in place of `frames_saturation`);
+  `FitsArtifactError::Malformed`, `IntegrationError::Scale`, `XisfBounds::UpTo`.
+- **Library, star lists**: `fits_artifact::write_fits(path, whole, fits)` takes the frame's `whole` flag, and `read_fits`
+  returns a `FitsArtifact` (`whole`, `fits`), not a `Vec<StarFit>`.
+- **Library, weights**: `common_flux`, `CommonOutcome`, `Usable` and the `COMMON_*` constants are gone (`member_light`,
+  `light_scale_spread`); `MemberPlane` is `MemberFrame`; `Candidate` carries `ap` and `alone_px` in place of `mean`,
+  `ap_sum` and `ap_mean`; `pick_anchor` and `match_member` changed their types.
+- **Library, normalization**: gone are `relative_scale_against` and its variants, the seeds calibration, `SaturationMask`,
+  the reference-frames saturation map and `LnStarSelection::saturation` (`ln::clipped_stars` and
+  `PreparedReferenceChannel::mark_clipped` do its work), `LnScaleSeeds::ForcedDetection` and `NoFits`,
+  `ScaleResult::beta`, `LnFrameOutcome::channel_from_seeds`, `CleaningParams::low_clip`, and `max` and `plane_max` of the
+  tile types. `build_reference` loses `empty_as_nan`, `normalize_frame` loses `seeds_calibration`, `ln_fit_options` gains
+  `present`, and `relative_scale` and the builders of the prepared reference take `MeasureOptions` in place of a profile
+  and a star count.
+- **Library, reading**: `banded::PlaneKind` is `astroimage::stored::SampleKind`; `FitsInfo`, `probe_fits` and
+  `fits_info_from_reader` are `astroimage::stored::{Reader, Layout}`. `LightCalInputs::scale_divisor`,
+  `scale_divisor_for_bitpix` and `OUTPUT_SCALE_DIVISOR` are gone; `PreloadedPlane` and `FlatPrecal::MasterFrame` carry a
+  `scale`; `XisfBounds` is no longer `Eq`, and its `attr` gives a `String`.
+- **Rust 1.96** is stated as the oldest compiler (`rust-version`).
+
+### Changed
+
+- **One star list per frame.** `measure` fits each star once and keeps the list. The FWHM, eccentricity and SNR, the
+  weights, the stars registration matches and the seeds of local normalization are read from it. 0.3.0 measured a frame
+  twice and detected again in `register` and `normalize`, so one frame could carry several star counts and widths.
+  `register` needs the frame's list; a reference outside the stack is measured on the fly.
+- **A colour frame is measured on its mosaic.** `calibrate` always keeps the calibrated mosaic beside the debayered frame
+  (`c_<stem>.fits` next to `c_<stem>_d.fits`), and `measure` reads it; a debayered frame whose mosaic is missing is an
+  error. The three channels carry one PSF weight; the noise weights stay per channel.
+- **The star limit and the detection threshold.** `measurement.maxStars` counts voting stars: 9000 by default, 10 to
+  1 000 000. `measurement.detectionThreshold` is in sigma: 6 by default, 2 to 20. A limited list still holds the stars
+  registration asks for (`registration.maxStars`).
+- **A frame with fewer than ten voting stars is not measured**: it has no FWHM, eccentricity or beta, never passes a cap
+  on one of them, and is never picked as the reference while a measured frame can be. Under the PSF weights it stays in
+  the stack at the weight of the stars it has.
+- **Each frame's weight is read against one anchor frame** (PSF weights). A frame's light is the median ratio of its
+  stars to the anchor's over the stars the two share, so clouds, another framing or a mosaic no longer upset the weights:
+  0.3.0 needed stars that nearly every frame had, and without them read each frame's own total, up to 45 % off. Both
+  frames are read in one disc and one ring of sky, so the light does not follow the seeing. A frame that shares fewer
+  than 3 stars is weighed as a not-measured one, with a warning.
+- **Auto rejection uses ESD from 20 frames**, not the linear fit: the star cores of the sharpest frames stay whole on long
+  stacks. A hot pixel that falls on one spot in more than about one frame of ten stays. Under 20 frames nothing changes,
+  and `linearFitClip` can still be chosen.
+- **No sample is dropped for being at or below zero.** It is noise around a dark sky; dropping it lifted the background of
+  a narrowband stack and weakened faint signal. `range_low` is off by default: set it to 0 for frames aligned in another
+  program, whose black borders are written as 0. The tile cleaning of local normalization has no low clip either.
+- **Every frame enters by its own scale**, read from the file. Lights in float give 0 to 1 output (float counts were
+  written unscaled). A dark or bias in another unit is converted; one whose scale cannot be read is refused. A master is
+  combined in its first frame's unit and states the number that stands for 1.0 (`SLM_FULL`). `BITPIX` 16 without `BZERO`
+  is read as written, and with a `BZERO` card that states 0 as unsigned data stored less 32768. A 32-bit integer XISF is
+  refused. Lights and masters in 16-bit counts give the same pixels as before.
+- **A calibrated light states its gain and its ceiling**: it keeps `EGAIN` and states `SLM_GAIN`, electrons per 1.0 of its
+  own values (not after a flat applied without normalization), and `SLM_CEIL` when the camera clips under half scale.
+  `measure` reads them. A frame with no gain source has no photon term.
+- **A multiplicative normalization leaves a frame whose location is zero or below as it is.**
+- **Local normalization**: stars the sensor clipped give no pair, by the mark `measure` made on the frame's own pixels; a
+  frame is refitted only on the stars its scale uses (0.3.0 fitted all of them); star pairs that disagree are dropped at
+  Chauvenet's limit, 0.5 (was 0.3); the reference marks a pixel no member covers NaN, never 0.
+- **Registration keeps clipped stars** and no longer cuts a star for a bright fitted peak, nor for its shape
+  (`maxEccentricity`, 0.8): a frame's own trailing is common to its stars, so evenly trailed frames register. A frame
+  whose stars a jerk of the mount broke up may still be refused.
+- **Stars in a flat-divided frame are fitted with the noise at their place**, so the corners vote as the centre does.
+- **Float XISF is read as stored**, and 8-bit frames give 0 to 255 counts in a master whatever the container. A synthetic
+  bias is in ADU and converted by the first flat's scale. A FITS that is not read in rows (gzipped, tile-compressed, in an
+  extension) reads as its plain twin.
+- Rankings compare the weighted star count unrounded.
+
+### Added
+
+- **`measure` and the selection drop a grossly trailed or defocused frame** by its own stars, under every weight mode:
+  `maxStreakShare` (0.40) with `streakCover` (0.30), and `maxRingShare` (0.5); the first and the last can be turned off.
+  Such a frame sets no weight maximum. The reason names the figures.
+- **An elongation cap**, `maxElongationPx` (0.1 to 20 px, off by default): how much longer than wide a frame's stars may
+  be, in pixels. `measure.json` carries `elongationPx`.
+- For hosts: `weights::{measurement_drop, selection_drop}` say why a frame leaves (`FrameDrop`, `DropKind`),
+  `WeightInput::kept` keeps a frame despite the caps and the trailed and defocused rules, and `pick_eligible`,
+  `compute_group_weights` and `star_count_ranks` are the rules the pipeline runs on. `NoReference` says which step left no
+  frame to pick a reference from.
+- A `SLM_GAIN` and unit reader for masters and frames: `integration::banded::{ScaleFeed, SampleScale, Told, unit_card}`,
+  `integration::engine::frame_scale`, `light_cal::scale_cards`.
+
+- The API documentation starts with an example and shows every layer; the README has a guide through a whole stack.
+
+### Fixed
+
+- **Quad seed failed when the subject's star list was much sparser than the reference's**
+  ([#4](https://github.com/eg013ra1n/starloom/issues/4)): narrowband frames on a bright night were left out.
+  When the whole lists give no seed, it is taken once more on the brightest stars of each list, as many as the shorter
+  list has; every later step still runs on the whole lists. The frame's result carries a warning.
+- **Frames with soft or bloated stars were measured on their hot pixels and got a high weight**
+  ([#5](https://github.com/eg013ra1n/starloom/issues/5)). The width of the frame's stars landed at its lowest allowed
+  value (1.5 px), the fit locked on to hot pixels and cosmic rays, and such a frame could be taken for the best of its
+  group. Now single pixels sharper than a star can be are masked before the stars of a mono frame are listed, each star is
+  fitted with its own width, a frame with fewer than ten good stars is said to be not measured, and the weight is read on
+  the stars a frame shares with the others.
+- **A canvas larger than its frames is no data.** The local normalization reference, the master and the drizzled master are
+  measured on the pixels the frames cover. Before, a reference on a canvas its frames covered a small part of took its
+  noise from the empty rest and gave no star. On a common canvas (`stats_on_covered`) the statistics read every pixel at
+  least half the frames cover, not the largest rectangle inside them, which frames turned against the canvas leave small;
+  a master of one frame set no longer reads the bare strips at its edges. The combination itself is as it was: a master
+  moves only where another local normalization scale rejects another sample. For hosts:
+  `measure::measure_planes_covered`, `crop::covered_area`, `GroupOutput::measure_area` (was `measure_rect`) and
+  `DrizzleInput::stats_area` (was `stats_rect`).
+- `range_low` and `range_high`, when set, are on the normalization stage's key: a bound set after a first run read the
+  reference made without it.
 
 ## [0.3.0] — 2026-11-29
 

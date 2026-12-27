@@ -1,57 +1,39 @@
-//! The LN background model at the scale (spec 2026-10-04 §1.2, rulings
-//! L-1…L-6): the large-scale background of one plane (the LN reference, or
-//! a target frame), the same procedure for both, each in its own noise
-//! units. 32-px tiles give robust samples (hot-pixel rescue, clip, median);
-//! a penalized tensor cubic B-spline with knot spacing = the LN scale is
-//! fitted to them with two rejection rounds and a sample-count floor per
-//! knot cell; each reference–target pair is then refitted once on the
-//! samples both kept ([`shared_refit`]), and both surfaces are evaluated on
-//! the `scale/8` node mesh [`super::grid::LnGrid`] uses — node `(i, j)` at
-//! pixel `(i·stride, j·stride)`, the trailing node clamped into the plane.
-//! There is no cell validity gate and no neighbour fill: a tile with too few
-//! present pixels is simply not a sample, and the membrane penalty continues
-//! the surface over it.
+//! The LN background model at the scale: the large-scale background of one plane (the LN reference, or a target
+//! frame), the same procedure for both, each in its own noise units. 32-px tiles give robust samples (hot-pixel
+//! rescue, clip, median); a penalized tensor cubic B-spline with knot spacing = the LN scale is fitted to them with
+//! two rejection rounds and a sample-count floor per knot cell; each reference–target pair is then refitted once on
+//! the samples both kept ([`shared_refit`]), and both surfaces are evaluated on the `scale/8` node mesh
+//! [`super::grid::LnGrid`] uses — node `(i, j)` at pixel `(i·stride, j·stride)`, the trailing node clamped into the
+//! plane. There is no cell validity gate and no neighbour fill: a tile with too few present pixels is simply not a
+//! sample, and the membrane penalty continues the surface over it.
 //!
-//! `low_clip`/`high_clip_rel` of the cleaning are the clipping thresholds of
-//! math §4.2 in the pipeline's normalized units (float32 in [0, 1], ADU /
-//! 65535). Controller ruling (2026-09-10): "0.85 relative to the maximum" is
-//! read as 0.85 of the representable maximum — near-saturation for a 16-bit
-//! camera — not of the plane's own maximum. The plane-maximum reading clips
-//! an entire flat, star-less plane (its maximum IS the background), and a
-//! robust median+MAD ceiling was tried and rejected because on a field with
-//! bright nebulosity it clips the nebula out of the background model; the
-//! full-scale reading touches neither. The tile and sample clipping is what
-//! removes stars from the model.
+//! `high_clip_rel` of the cleaning is the upper clipping threshold of math reference §4.2 in the pipeline's
+//! normalized units (float32 in [0, 1], ADU / 65535). There is no low threshold: a dark sky stands around 0, and a
+//! tile cut there reads it high; dead pixels are left to the tile's own sigma clip. It is 0.85 of the representable
+//! maximum (near saturation for a 16-bit camera), not of the plane's own maximum. The plane-maximum reading clips an
+//! entire flat, star-less plane (its maximum IS the background), and a robust median+MAD ceiling was tried and
+//! rejected because on a field with bright nebulosity it clips the nebula out of the background model; the full-scale
+//! reading touches neither. The tile and sample clipping is what removes stars from the model.
 //!
-//! # Measured out (do not re-propose)
+//! # Tried and not used
 //!
-//! **Reading the plane 4×4-BINNED was tried and MEASURED OUT** (perf tier C
-//! item C5, ruling C-29, 2026-09-20 — do not re-propose it). `clip_and_bin`
-//! fused `clean_plane`'s two passes into a `LN_BIN = 4` reduction
-//! (clip-then-bin: the hot-pixel rescue and the `[low_clip, high_clip]`
-//! clip applied per SOURCE pixel exactly as below, then the survivors of
-//! each 4×4 block averaged) and had the cell loop gather bins instead of
-//! pixels. It is genuinely much faster — `background_ms` 83 → 15 on a 4-wide
-//! pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of
-//! transient allocation per channel less. It was reverted anyway:
+//! **Reading the plane 4×4-BINNED was tried and measured out.** `clip_and_bin` fused
+//! `clean_plane`'s two passes into a `LN_BIN = 4` reduction (clip-then-bin: the hot-pixel rescue and the `[low_clip,
+//! high_clip]` clip of that time applied per SOURCE pixel exactly as below, then the survivors of each 4×4 block
+//! averaged) and had the cell loop gather bins instead of pixels. It is genuinely much faster — `background_ms` 83 →
+//! 15 on a 4-wide pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of transient allocation per
+//! channel less. It was reverted anyway:
 //!
-//! On the FULL 197-frame acceptance set the `B` grid it produces moves by
-//! **2.4e-3 of sky at the MEDIAN node** (mono; OSC green/blue 1.2–1.6e-3),
-//! p99 1.4e-2, with single nodes reaching 4× sky through the hard validity
-//! gate and `ln_cells_rejected` up by a median of 1 (max 10) per frame.
-//! That carries into the masters: mono master MAD **+1.88 %** and OSC blue
-//! FWHM **+2.67 %**, against the tier's own 1 % bars, with medians drifting
-//! to ±0.07 %. A three-frame probe had reported a median node move of 9e-4
-//! — it **understated the full-group move by ≈ 2.5×**, which is the process
-//! lesson as much as the numeric one.
+//! On the FULL 197-frame set the `B` grid it produces moves by **2.4e-3 of sky at the MEDIAN node** (mono; OSC
+//! green/blue 1.2–1.6e-3), p99 1.4e-2, with single nodes reaching 4× sky through the hard validity gate and
+//! `ln_cells_rejected` up by a median of 1 (max 10) per frame. That carries into the masters: mono master MAD **+1.88
+//! %** and OSC blue FWHM **+2.67 %**, against the tier's own 1 % bars, with medians drifting to ±0.07 %. A
+//! three-frame probe had reported a median node move of 9e-4 — it **understated the full-group move by ≈ 2.5×**.
 //!
-//! The cause is not the validity gate and cannot be fixed by softening it:
-//! the difference between a mean of 16 binned pixels and the per-pixel
-//! median of a 128-px cell lives in the MEDIAN of the distribution on a
-//! crowded sky (binning smears star flux *below* the per-cell rejection
-//! bound instead of letting the clip remove it), not only in the tail. The
-//! whole item was worth ≈ 0.4 min of a 14-minute run (measured in perf tier C,
-//! Task 7).
+//! The cause is not the validity gate and cannot be fixed by softening it: the difference between a mean of 16 binned
+//! pixels and the per-pixel median of a 128-px cell lives in the MEDIAN of the distribution on a crowded sky (binning
+//! smears star flux *below* the per-cell rejection bound instead of letting the clip remove it), not only in the
+//! tail. The whole item was worth ≈ 0.4 min of a 14-minute run (measured in perf tier C).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -103,31 +85,24 @@ pub const MIN_SAMPLES_PER_KNOT_CELL: usize = 8;
 pub const MEMBRANE_PENALTY_REL: f64 = 1e-2;
 const MAD_TO_SIGMA_F64: f64 = 1.4826;
 
-/// The pixel cleaning both models share (unchanged from the cell model):
-/// the hot-pixel pass and the `[low_clip, high_clip_rel]` clip, with the
-/// 2026-09-10 ruling that 0.85 is 0.85 of full scale.
+/// The pixel cleaning both models share (unchanged from the cell model): the hot-pixel pass and the `high_clip_rel`
+/// clip(0.85 of full scale).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CleaningParams {
     /// Radius, in pixels, of the neighbourhood the hot-pixel rescue looks at.
     pub hot_radius: usize,
-    /// Pixels below this value are clipped out of the tile, in normalized units.
-    pub low_clip: f32,
     /// Pixels above this fraction of full scale (1.0 normalized) are clipped out of the tile.
     pub high_clip_rel: f32,
 }
 
-/// The cleaning both background models use: hot-pixel radius 2 px, low clip 4.5e-5 and high clip 0.85 of full
-/// scale (normalized units).
+/// The cleaning both background models use: hot-pixel radius 2 px and high clip 0.85 of full scale (normalized
+/// units).
 pub const CLEANING: CleaningParams = CleaningParams {
     hot_radius: 2,
-    low_clip: 4.5e-5,
     high_clip_rel: 0.85,
 };
 
-/// One tile's statistic (spec §1.2 step 3). `value`/`sigma` are NaN when
-/// the tile is not a sample. `max` is the largest hot-pixel-corrected
-/// finite pixel taken BEFORE the clip (NaN with none) — the plane maximum
-/// the star selection compares with (L-14).
+/// One tile's statistic. `value`/`sigma` are NaN when the tile is not a sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileStat {
     /// Tile left edge, in pixels (inclusive).
@@ -146,9 +121,6 @@ pub struct TileStat {
     /// The tile's noise: the MAD-based sigma of the clipped pixels, in normalized units; NaN when the tile is
     /// not a sample.
     pub sigma: f32,
-    /// The largest hot-pixel-corrected finite pixel of the tile before clipping, in normalized units; NaN
-    /// when none.
-    pub max: f32,
 }
 
 impl TileStat {
@@ -338,7 +310,6 @@ impl TileTable {
                             present: 0,
                             value: f32::NAN,
                             sigma: f32::NAN,
-                            max: f32::NAN,
                             ..*t
                         }
                     } else {
@@ -358,19 +329,6 @@ impl TileTable {
             th: self.th,
             tiles,
         }
-    }
-
-    /// The plane maximum for relative saturation (L-14): the largest
-    /// hot-pixel-corrected finite pixel, NaN when the plane has none.
-    pub fn plane_max(&self) -> f32 {
-        self.tiles
-            .iter()
-            .map(|t| t.max)
-            .filter(|m| m.is_finite())
-            .fold(
-                f32::NAN,
-                |acc, m| if acc.is_nan() || m > acc { m } else { acc },
-            )
     }
 }
 
@@ -393,7 +351,6 @@ fn measure_tile(
     };
     let high = p.high_clip_rel;
     s.vals.clear();
-    let mut max = f32::NEG_INFINITY;
     for y in y0..y1 {
         for x in x0..x1 {
             let mut v = at(y * width + x);
@@ -416,17 +373,11 @@ fn measure_tile(
                     v = med;
                 }
             }
-            max = max.max(v);
-            if v >= p.low_clip && v <= high {
+            if v <= high {
                 s.vals.push(v);
             }
         }
     }
-    let max = if max == f32::NEG_INFINITY {
-        f32::NAN
-    } else {
-        max
-    };
     let present = s.vals.len() as u32;
     let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
     if s.vals.len() < MIN_TILE_PRESENT {
@@ -438,7 +389,6 @@ fn measure_tile(
             present,
             value: f32::NAN,
             sigma: f32::NAN,
-            max,
         };
     }
     for _ in 0..MAX_SIGMA_CLIP_ROUNDS {
@@ -468,7 +418,6 @@ fn measure_tile(
         present,
         value,
         sigma,
-        max,
     }
 }
 
@@ -538,9 +487,8 @@ impl Surface {
         s
     }
 
-    /// The surface at every LN mesh node (spec §1.2 step 8): node `(i, j)`
-    /// at pixel `(i·stride, j·stride)`, clamped into the plane, row-major —
-    /// the layout `LnGrid::b` uses.
+    /// The surface at every LN mesh node: node `(i, j)` at pixel `(i·stride, j·stride)`, clamped into the plane,
+    /// row-major — the layout `LnGrid::b` uses.
     pub fn nodes(&self, stride: usize) -> Vec<f32> {
         let (gw, gh) = LnGrid::grid_dims(self.width, self.height, stride);
         let mut out = Vec::with_capacity(gw * gh);
@@ -555,7 +503,7 @@ impl Surface {
     }
 }
 
-/// Why a plane has no background model (spec §1.2 step 6).
+/// Why a plane has no background model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundRefusal {
     /// No tile has [`MIN_TILE_PRESENT`] present pixels.
@@ -579,10 +527,9 @@ impl std::fmt::Display for BackgroundRefusal {
 
 impl std::error::Error for BackgroundRefusal {}
 
-/// One plane's own-threshold model (spec §1.2 steps 4–6). `accepted[k]` is
-/// tile `k`'s membership in the final fit; `samples` counts them,
-/// `samples_rejected` the samples the rounds left out, `cells` the knot
-/// cells and `cells_unsupported` those under the floor.
+/// One plane's own-threshold model. `accepted[k]` is tile `k`'s membership in the final fit; `samples` counts them,
+/// `samples_rejected` the samples the rounds left out, `cells` the knot cells and `cells_unsupported` those under the
+/// floor.
 #[derive(Debug, Clone)]
 pub struct BackgroundModel {
     /// The tiles the model was fitted to.
@@ -719,16 +666,14 @@ fn mad_f64(values: impl Iterator<Item = f64>) -> f64 {
     median_f64_sorted(&mut dev)
 }
 
-/// What the star selection reads from one side's background model (spec
-/// §3 steps 1–2): each tile's σ where the final fit accepted it, the plane
-/// median of those, and the hot-pixel-corrected plane maximum (L-14).
+/// What the star selection reads from one side's background model: each tile's σ where the final fit accepted it, and
+/// the plane median of those.
 #[derive(Debug, Clone)]
 pub struct TileNoise {
     tw: usize,
     th: usize,
     sigma: Vec<f32>,
     plane_sigma: f64,
-    plane_max: f32,
 }
 
 impl TileNoise {
@@ -743,15 +688,13 @@ impl TileNoise {
         Self::build(t, |k| t.tiles[k].is_sample())
     }
 
-    /// A noise reading with one sigma (normalized units) for the whole plane and a given plane maximum, and
-    /// no per-tile detail.
-    pub fn uniform(sigma: f64, plane_max: f32) -> TileNoise {
+    /// A noise reading with one sigma (normalized units) for the whole plane and no per-tile detail.
+    pub fn uniform(sigma: f64) -> TileNoise {
         TileNoise {
             tw: 0,
             th: 0,
             sigma: Vec::new(),
             plane_sigma: sigma,
-            plane_max,
         }
     }
 
@@ -780,7 +723,6 @@ impl TileNoise {
             th: t.th,
             sigma,
             plane_sigma,
-            plane_max: t.plane_max(),
         }
     }
 
@@ -809,11 +751,6 @@ impl TileNoise {
         } else {
             median_f64_sorted(&mut block)
         }
-    }
-
-    /// The hot-pixel-corrected plane maximum, in normalized units.
-    pub fn plane_max(&self) -> f32 {
-        self.plane_max
     }
 }
 
@@ -940,10 +877,9 @@ fn cholesky_solve(l: &[f64], n: usize, mut b: Vec<f64>) -> Vec<f64> {
     b
 }
 
-/// The two surfaces `B = B_R − A·B_T` is formed from (spec §1.2 step 7,
-/// L-6). `refit` is false when the pair had no supported knot cell in
-/// common (or, unreachably, different geometry): the two own-threshold
-/// surfaces are then kept and the caller logs one `warn!` per frame.
+/// The two surfaces `B = B_R − A·B_T` is formed from. `refit` is false when the pair had no supported knot cell in
+/// common (or, unreachably, different geometry): the two own-threshold surfaces are then kept and the caller logs one
+/// `warn!` per frame.
 #[derive(Debug, Clone)]
 pub struct PairSurfaces<'a> {
     /// The reference's background surface.
@@ -1074,22 +1010,6 @@ mod tests {
             .expect("the fixture has samples")
     }
 
-    /// Review Focus 4 / L-14: a lone hot pixel does not set the plane
-    /// maximum; a real saturated star does.
-    #[test]
-    fn a_hot_pixel_does_not_set_the_plane_maximum() {
-        let (w, h) = (256usize, 256usize);
-        let mut plane = noisy(w, h, |_, _| 0.1, 0.002, 9);
-        for y in 100..105 {
-            for x in 100..105 {
-                plane[y * w + x] = 0.98; // a saturated 5 × 5 core
-            }
-        }
-        plane[40 * w + 200] = 1.0; // a lone hot pixel
-        let t = TileTable::measure(&plane, w, h, &CLEANING, None);
-        assert_eq!(t.plane_max(), 0.98);
-    }
-
     #[test]
     fn sigma_local_reads_the_three_by_three_block_or_the_plane_median() {
         let (w, h) = (512usize, 256usize);
@@ -1106,7 +1026,7 @@ mod tests {
         assert!((n.sigma_local(64.0, 128.0) / 0.001 - 1.0).abs() < 0.15);
         assert!((n.sigma_local(448.0, 128.0) / 0.01 - 1.0).abs() < 0.15);
         // No accepted sample nearby: the plane median.
-        let u = TileNoise::uniform(0.003, 0.9);
+        let u = TileNoise::uniform(0.003);
         assert_eq!(u.sigma_local(10.0, 10.0), 0.003);
     }
 
@@ -1331,24 +1251,17 @@ mod tests {
                 let (x0, y0) = (u * TILE_PX, v * TILE_PX);
                 let (x1, y1) = ((x0 + TILE_PX).min(w), (y0 + TILE_PX).min(h));
                 let mut vals = Vec::new();
-                let mut max = f32::NEG_INFINITY;
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let c = hot[y * w + x];
                         if !c.is_finite() {
                             continue;
                         }
-                        max = max.max(c);
-                        if c >= p.low_clip && c <= p.high_clip_rel {
+                        if c <= p.high_clip_rel {
                             vals.push(c);
                         }
                     }
                 }
-                let max = if max == f32::NEG_INFINITY {
-                    f32::NAN
-                } else {
-                    max
-                };
                 let present = vals.len() as u32;
                 let (value, sigma) = if vals.len() < MIN_TILE_PRESENT {
                     (f32::NAN, f32::NAN)
@@ -1381,7 +1294,6 @@ mod tests {
                     present,
                     value,
                     sigma,
-                    max,
                 });
             }
         }
@@ -1414,7 +1326,6 @@ mod tests {
                 t.value
             );
             assert_eq!(s.sigma.to_bits(), t.sigma.to_bits(), "tile {k} sigma");
-            assert_eq!(s.max.to_bits(), t.max.to_bits(), "tile {k} max");
         }
     }
 
@@ -1491,8 +1402,7 @@ mod tests {
         let k = (32 / tile) * group.tw + 128 / tile;
         let (g, r) = (&group.tiles[k], &restricted.tiles[k]);
         assert!(
-            (g.present, g.value.to_bits(), g.max.to_bits())
-                != (r.present, r.value.to_bits(), r.max.to_bits()),
+            (g.present, g.value.to_bits()) != (r.present, r.value.to_bits()),
             "tile (4, 1) must differ between the group and the masked measurement"
         );
         let masked_plane: Vec<f32> = plane
@@ -1540,10 +1450,50 @@ mod tests {
     fn a_plane_with_no_present_pixel_is_refused() {
         let (w, h) = (256usize, 256usize);
         let r = BackgroundModel::fit(
-            TileTable::measure(&vec![0.0f32; w * h], w, h, &CLEANING, None),
+            TileTable::measure(&vec![f32::NAN; w * h], w, h, &CLEANING, None),
             256,
         );
         assert_eq!(r.err(), Some(BackgroundRefusal::NoSamples));
+    }
+
+    /// Athenaeum #72: a dark sky stands around 0, and every finite pixel of it
+    /// is a sample. Gaussian noise of 8 ADU about +2 ADU, one pixel in 101 dead
+    /// (far below the sky): each tile reads the level, neither lifted by a cut
+    /// at zero (which would read about +6 ADU) nor pulled down by the dead ones.
+    #[test]
+    fn a_dark_sky_around_zero_reads_its_level_in_every_tile() {
+        let (w, h) = (128usize, 96usize);
+        let adu = 1.0f32 / 65535.0;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut uniform = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let plane: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (a, b) = (uniform(), uniform());
+                let gauss = (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos();
+                if i % 101 == 0 {
+                    -500.0 * adu
+                } else {
+                    (2.0 + 8.0 * gauss as f32) * adu
+                }
+            })
+            .collect();
+        let table = TileTable::measure(&plane, w, h, &CLEANING, None);
+        assert_eq!(table.tiles.len(), 12);
+        for tile in &table.tiles {
+            // the median of 1024 samples of sigma 8 has a sigma of 0.31 ADU
+            assert!(
+                (tile.value / adu - 2.0).abs() < 1.2,
+                "tile at {},{}: {} ADU",
+                tile.x0,
+                tile.y0,
+                tile.value / adu
+            );
+        }
     }
 
     /// L-4: a knot cell needs 8 accepted samples. Seven sample tiles in one

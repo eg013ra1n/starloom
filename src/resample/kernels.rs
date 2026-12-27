@@ -32,11 +32,9 @@ pub enum Interpolation {
     MitchellNetravali,
 }
 
-/// One axis' tap placement for a sample position: `first` is the source
-/// index of tap 0, `n` the tap count (`= interp.taps()`). The weights
-/// themselves are written into the caller-owned buffer passed to
-/// [`taps_for`] — Task 6 (W1) dropped the embedded `[f32; 8]` so a call no
-/// longer returns (and the caller no longer copies) a 48-byte value.
+/// One axis' tap placement for a sample position: `first` is the source index of tap 0, `n` the tap count (`=
+/// interp.taps()`). The weights themselves are written into the caller-owned buffer passed to [`taps_for`], so a call
+/// returns no array.
 #[derive(Clone, Copy, Debug)]
 pub struct Taps {
     /// The source index of the first tap of this axis.

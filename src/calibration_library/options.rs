@@ -32,7 +32,7 @@ fn default_true() -> bool {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CalibratedLightOptions {
-    /// Normalize the master flat by its own level before dividing (spec §2).
+    /// Normalize the master flat by its own level before dividing.
     #[serde(default = "default_true")]
     pub flat_norm: bool,
     /// Which statistic computes that normalization constant. Plain
@@ -53,10 +53,10 @@ pub struct CalibratedLightOptions {
     /// frames and for a `BAYERPAT` the catalog cannot vouch for.
     #[serde(default = "default_true")]
     pub debayer_osc: bool,
-    /// Also keep the calibrated CFA mosaic beside the debayered output (M4d
-    /// Task 1, ruling R-M4d-1) — the stacking run sets this for an OSC group
-    /// whose drizzle deposits each colour's own samples, and nothing else
-    /// does.
+    /// Also keep the calibrated CFA mosaic beside the debayered output — the app's stacking run sets this for every
+    /// OSC group it debayers, whatever drizzle does, and nothing else does: Measure reads the frame's one star list
+    /// on the mosaic's green sites, and a Bayer drizzle deposits from it. This crate's own `calibrate` stage does not
+    /// read the field: it keeps the mosaic of every frame it debayers.
     ///
     /// **Run-internal, never on the wire** (`#[serde(skip)]`, which also
     /// keeps it out of the generated TypeScript): a host command has no say
@@ -71,16 +71,12 @@ pub struct CalibratedLightOptions {
     /// FITS — `PlaneReader` reads nothing else), and says so in stage 1.
     #[serde(default)]
     pub format: OutputFormat,
-    /// Skip the fsync before the write's rename (perf tier 1 Task 6). The
-    /// stacking run sets this for its own calibrated intermediates — the
-    /// `stacking_artifacts` row keys on a config hash plus (size, mtime),
-    /// so a file a crash loses or truncates is a cache miss on the next
-    /// run. Not a claim that such a file can never read back as a WRONG
-    /// answer in principle: on a filesystem without ordered metadata a
-    /// rename that landed before its data was flushed can, in theory,
-    /// reappear at the recorded size with garbage inside it — APFS and
-    /// ext4 (`data=ordered`), what this app ships on, make that
-    /// unreachable. Nothing else sets this field.
+    /// Skip the fsync before the write's rename. The stacking run sets this for its own calibrated intermediates —
+    /// the `stacking_artifacts` row keys on a config hash plus (size, mtime), so a file a crash loses or truncates is
+    /// a cache miss on the next run. Not a claim that such a file can never read back as a WRONG answer in principle:
+    /// on a filesystem without ordered metadata a rename that landed before its data was flushed can, in theory,
+    /// reappear at the recorded size with garbage inside it — APFS and ext4 (`data=ordered`), what this app ships on,
+    /// make that unreachable. Nothing else sets this field.
     ///
     /// **Run-internal, never on the wire** (`#[serde(skip)]`, same reason as
     /// `keep_mosaic` above): a host command has no say in it, so a payload

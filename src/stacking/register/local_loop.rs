@@ -1,6 +1,5 @@
-//! The local distortion correction loop (M4c, ruling R-M4c-7): a
-//! refinement pass over an already-fitted map, for the case the first
-//! pairing could not cover the field.
+//! The local distortion correction loop: a refinement pass over an already-fitted map, for the case the first pairing
+//! could not cover the field.
 //!
 //! Per round: re-pair every subject star THROUGH the current map (linear
 //! part and distortion together, not just the linear model) at a widening
@@ -10,9 +9,7 @@
 //! [`LOCAL_DISTORTION_STOP`]; otherwise compose it into the linear part
 //! and refit the distortion around the result.
 //!
-//! Extracted from `align.rs` in fix round 1 (minor 7): the loop is a
-//! self-contained refinement with its own state, and `align` was 385
-//! lines with it inline.
+//! The loop is a self-contained refinement with its own state.
 
 use tracing::debug;
 
@@ -23,11 +20,10 @@ use super::detect::Star;
 use super::RegistrationConfig;
 use crate::geometry::{ransac_fit, KdTree2, Linear, LinearKind, Pair, PixelMap, RansacConfig};
 
-/// Rounds of the local distortion loop (ruling R-M4c-7).
+/// Rounds of the local distortion loop.
 pub const LOCAL_DISTORTION_ROUNDS: usize = 3;
 
-/// The loop stops once the corrector homography is this close to the
-/// identity in Frobenius norm (ruling R-M4c-7).
+/// The loop stops once the corrector homography is this close to the identity in Frobenius norm.
 ///
 /// The norm mixes units, and honestly so: the translation entries are
 /// pixels, the linear block is dimensionless, and the projective row is

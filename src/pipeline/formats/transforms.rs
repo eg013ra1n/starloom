@@ -17,9 +17,9 @@ pub const TRANSFORMS_FORMAT: &str = "starloom-transforms";
 /// The version. Another version is refused.
 pub const TRANSFORMS_VERSION: u32 = 1;
 
-/// What a frame's `error` starts with when `register` did not try it: the frame was out of the selection when `register`
-/// ran, so it has no map. A command that finds the frame included under its own config asks for `starloom register`
-/// again (P2-R24).
+/// What a frame's `error` starts with when `register` did not try it: the frame was out of the selection when
+/// `register` ran, so it has no map. A command that finds the frame included under its own config asks for `starloom
+/// register` again.
 pub const NOT_REGISTERED: &str = "not registered";
 /// What a frame's `error` starts with when `register` tried it and the alignment failed (Athenaeum's text:
 /// `registration failed: <why>`).
@@ -102,7 +102,7 @@ pub struct TransformsReport {
     /// Every version of the build that made the report, by constant name
     /// ([`all_versions`](crate::pipeline::versions::all_versions)).
     pub versions: BTreeMap<String, u32>,
-    /// One row per frame, in the pipeline's frame order (P2-R10).
+    /// One row per frame, in the pipeline's frame order.
     pub frames: Vec<TransformFrame>,
 }
 

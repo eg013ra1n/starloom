@@ -22,19 +22,14 @@ pub fn map_scale(map: &PixelMap, width: usize, height: usize) -> f64 {
     (a * d - b * c).abs().sqrt()
 }
 
-/// Whether a group's stage 1 also keeps the calibrated CFA mosaic beside each debayered frame (M4d Task 1, rulings
-/// R-M4d-1/2): an OSC group (`osc`) whose drizzle is on, asked to deposit each colour's own samples, AND whose lights
-/// are actually being debayered. A mono group ignores `drizzle.bayer` silently: there is no mosaic to keep and nothing
-/// about the run changes.
+/// Whether a Bayer drizzle deposits each colour's own samples from the calibrated CFA mosaic: an OSC group (`osc`)
+/// whose drizzle is on, asked to deposit each colour's own samples, AND whose lights are actually being debayered. A
+/// mono group ignores `drizzle.bayer` silently: there is no mosaic to deposit from and nothing about the run changes.
 ///
-/// `calibration.debayer_osc` is load-bearing, not belt-and-braces: a generator only writes a mosaic for a frame it is
-/// DEBAYERING, because an OSC frame with the debayer off already writes the mosaic itself as its primary output under
-/// that very name. Without this term, a run with `bayer` on and the debayer off would want a mosaic no generation can
-/// produce, find the artifact missing every time, and recalibrate the whole group on every run for ever.
-///
-/// This is THE one place the condition is spelled out: the cache gate, the calibration stage and the drizzle stage all
-/// read it, so they cannot disagree about whether a mosaic should exist. The per-FRAME half of the debayer decision (a
-/// `BAYERPAT` the caller cannot parse) is deliberately not folded in here.
+/// This is drizzle's CFA deposit only. Whether a mosaic is KEPT is [`keeps_mosaic_for_measure`]'s question, and its
+/// answer is always at least this one's (every debayered OSC frame keeps its mosaic, a Bayer drizzle or not), so a
+/// Bayer drizzle always finds the mosaics it deposits from. `calibration.debayer_osc` is load-bearing here: an OSC frame
+/// with the debayer off is its own mosaic and has no second file to deposit from.
 pub fn wants_cfa_mosaic(
     drizzle: &DrizzleConfig,
     calibration: &CalibratedLightOptions,
@@ -43,11 +38,24 @@ pub fn wants_cfa_mosaic(
     drizzle.enabled && drizzle.bayer && calibration.debayer_osc && osc
 }
 
-/// The result of one [`pick_ln_anchor`] call (ruling R-M3-17 v2 + its coverage addendum, fix round 1 Important 3):
-/// `idx` is always a valid index into the slices the pick was called with: a group with `>= 3` members always gets an
-/// anchor, restoring the guarantee [`best_by_weight`] gives a non-empty candidate set. `coverage_dropped` and
-/// `sky_fallback` are `Some(count)` when the pick had to relax ITS OWN filter to reach that guarantee (fewer than 3
-/// members covered the reference geometry; or every covering member's background was non-finite or non-positive).
+/// Whether a frame keeps its calibrated CFA mosaic beside it (`c_<stem>.fits` for `c_<stem>_d.fits`): an OSC frame
+/// (`osc`) being debayered (`debayer_osc`), whatever the drizzle does. Measure measures such a frame's one star list on
+/// the mosaic's green sites, and a Bayer drizzle deposits from it.
+///
+/// This is THE one place the condition is spelled out: the cache gate, Calibrate and Prepare read it, so they cannot
+/// disagree about whether a mosaic should exist; `starloom`'s `run` reads nothing, because `calibrate` asks it per
+/// light. `debayer_osc` is load-bearing because a generator writes a mosaic only for a frame it debayers: an OSC frame
+/// left as a mosaic already is its own mosaic. The per-FRAME half of the debayer decision (a `BAYERPAT` the caller
+/// cannot parse) is deliberately not folded in here.
+pub fn keeps_mosaic_for_measure(osc: bool, debayer_osc: bool) -> bool {
+    osc && debayer_osc
+}
+
+/// The result of one [`pick_ln_anchor`] call: `idx` is always a valid index into the slices the pick was called with:
+/// a group with `>= 3` members always gets an anchor, restoring the guarantee [`best_by_weight`] gives a non-empty
+/// candidate set. `coverage_dropped` and `sky_fallback` are `Some(count)` when the pick had to relax ITS OWN filter
+/// to reach that guarantee (fewer than 3 members covered the reference geometry; or every covering member's
+/// background was non-finite or non-positive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchorPick {
     /// The anchor's index into the candidate slices.
@@ -58,10 +66,10 @@ pub struct AnchorPick {
     pub sky_fallback: Option<usize>,
 }
 
-/// The normalization anchor of a group (ruling R-M3-17 v2): among the members whose registered footprint covers the
-/// reference rectangle (`coverage[i] >= MIN_REFERENCE_COVERAGE`), the one [`sky_penalized_order`] ranks first. The four
-/// slices are parallel, one entry per member: the frame weights, the minimum star counts, the mean background of each
-/// frame and the covered fraction of the reference rectangle ([`crate::stacking::weights::reference_coverage`]).
+/// The normalization anchor of a group: among the members whose registered footprint covers the reference rectangle
+/// (`coverage[i] >= MIN_REFERENCE_COVERAGE`), the one [`sky_penalized_order`] ranks first. The four slices are
+/// parallel, one entry per member: the frame weights, the minimum star counts, the mean background of each frame and
+/// the covered fraction of the reference rectangle ([`crate::stacking::weights::reference_coverage`]).
 ///
 /// The coverage filter is dropped for a group where fewer than 3 members would pass it, rather than ranking among too
 /// few candidates to mean anything. When the ranking comes back empty (every admissible background non-finite or
@@ -76,16 +84,36 @@ pub fn pick_ln_anchor(
     sky: &[f64],
     coverage: &[f64],
 ) -> (Option<AnchorPick>, Option<usize>) {
-    let coverage_mask: Vec<bool> = coverage
-        .iter()
-        .map(|&c| c >= MIN_REFERENCE_COVERAGE)
-        .collect();
-    let admissible_count = coverage_mask.iter().filter(|&&ok| ok).count();
-    let (included_mask, coverage_dropped) = if admissible_count >= 3 {
-        (coverage_mask, None)
+    pick_ln_anchor_among(weights, star_counts, sky, coverage, &vec![true; weights.len()])
+}
+
+/// The members a coverage-filtered pick reads, in the one order every LN path keeps: first the eligibility
+/// (`eligible`, [`crate::stacking::weights::pick_eligible`]), then the coverage filter over the eligible members
+/// alone (`coverage[i] >= MIN_REFERENCE_COVERAGE`). The filter is dropped when fewer than 3 eligible members pass it,
+/// and the mask is then the eligible members as they are; the second value is the number that passed, `Some` only
+/// when the filter was dropped. A frame that is not eligible is never counted, so a member that is about to be
+/// filtered out cannot keep the filter alive for a group it would leave short.
+pub fn coverage_member_mask(coverage: &[f64], eligible: &[bool]) -> (Vec<bool>, Option<usize>) {
+    let mask: Vec<bool> = coverage.iter().zip(eligible).map(|(&c, &e)| e && c >= MIN_REFERENCE_COVERAGE).collect();
+    let passing = mask.iter().filter(|&&ok| ok).count();
+    if passing >= 3 {
+        (mask, None)
     } else {
-        (vec![true; weights.len()], Some(admissible_count))
-    };
+        (eligible.to_vec(), Some(passing))
+    }
+}
+
+/// [`pick_ln_anchor`] over the members `eligible` allows (a not-measured frame is eligible only when no measured
+/// frame is, [`crate::stacking::weights::pick_eligible`]): a member that is not eligible is never ranked, counted by
+/// the coverage filter or taken by its fallback.
+pub fn pick_ln_anchor_among(
+    weights: &[FrameWeight],
+    star_counts: &[usize],
+    sky: &[f64],
+    coverage: &[f64],
+    eligible: &[bool],
+) -> (Option<AnchorPick>, Option<usize>) {
+    let (included_mask, coverage_dropped) = coverage_member_mask(coverage, eligible);
 
     // `sky_penalized_order` returning empty (every admissible member's background non-finite or non-positive, e.g. a
     // narrowband set whose dark slightly over-subtracts every frame) must not fail the whole group: a group with
@@ -127,6 +155,20 @@ mod tests {
         }
     }
 
+    /// Athenaeum issue #38, Codex r2: the coverage filter counts the eligible members only. Three measured members cover
+    /// the reference at 100 %, 100 % and 95 % and a not-measured one at 100 %: counting all four keeps a filter that the
+    /// eligibility then empties to two; counted over the three eligible members the filter is dropped, with 2 passing, and
+    /// all three stay. With enough eligible members that pass, the filter holds.
+    #[test]
+    fn the_coverage_filter_counts_the_eligible_members_only() {
+        let coverage = [1.0, 1.0, 0.95, 1.0];
+        let eligible = [true, true, true, false];
+        assert_eq!(coverage_member_mask(&coverage, &eligible), (vec![true, true, true, false], Some(2)));
+        assert_eq!(coverage_member_mask(&coverage, &[true; 4]), (vec![true, true, false, true], None), "all eligible: three pass");
+        assert_eq!(coverage_member_mask(&[1.0; 4], &eligible), (vec![true, true, true, false], None));
+        assert_eq!(coverage_member_mask(&[0.1, 0.2], &[true, true]), (vec![true, true], Some(0)));
+    }
+
     #[test]
     fn map_scale_of_identity_and_a_scaled_map() {
         let identity = PixelMap::linear(Linear::identity()).unwrap();
@@ -151,6 +193,30 @@ mod tests {
         assert!(!wants_cfa_mosaic(&drizzle, &calibration, false), "a mono group keeps no mosaic");
         calibration.debayer_osc = false;
         assert!(!wants_cfa_mosaic(&drizzle, &calibration, true), "no debayer, no mosaic beside it");
+    }
+
+    /// Task 11c: drizzle's CFA deposit keeps its meaning. With Bayer drizzle off no run asks for the deposit, whatever the
+    /// Measure predicate says about the mosaic.
+    #[test]
+    fn wants_cfa_mosaic_is_unchanged_for_drizzle() {
+        let mut drizzle = DrizzleConfig::default();
+        drizzle.enabled = true;
+        drizzle.bayer = false;
+        let calibration = CalibratedLightOptions::default();
+        assert!(calibration.debayer_osc);
+        assert!(!wants_cfa_mosaic(&drizzle, &calibration, true), "bayer off: no CFA deposit");
+        assert!(keeps_mosaic_for_measure(true, calibration.debayer_osc), "yet Measure still keeps the mosaic");
+        drizzle.bayer = true;
+        assert!(wants_cfa_mosaic(&drizzle, &calibration, true));
+    }
+
+    /// Task 11c: the one place of the Measure predicate: an OSC frame being debayered, nothing else.
+    #[test]
+    fn the_measure_mosaic_is_kept_for_an_osc_frame_that_is_debayered_only() {
+        assert!(keeps_mosaic_for_measure(true, true));
+        assert!(!keeps_mosaic_for_measure(true, false), "no debayer: the mosaic is the frame itself");
+        assert!(!keeps_mosaic_for_measure(false, true), "a mono frame has no mosaic");
+        assert!(!keeps_mosaic_for_measure(false, false));
     }
 
     #[test]
