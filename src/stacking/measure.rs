@@ -108,8 +108,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (`.athf` 5): the lists
 /// move, no figure of a channel does. 11 = the block's floor asks nothing of a star's shape: on a frame where many of
 /// the first ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list
-/// of such a frame moves; every other list is the same bits.
-pub const MEASURE_STAGE_VERSION: u32 = 11;
+/// of such a frame moves; every other list is the same bits. 12 = a light that another program aligned is measured on the
+/// pixels its image covers, and a mono one as interpolated pixels (rustafits' `MEASURE_VERSION` 18); a light that fills its
+/// canvas is the same bits.
+pub const MEASURE_STAGE_VERSION: u32 = 12;
 
 /// Wall time of one plane's read. Skipped by serde: the cached `metrics` artifact payload must not change shape, and
 /// a timing is not a measurement.
@@ -868,7 +870,8 @@ fn plane_of(m: &sm::PlaneMeasurement, channel: ChannelMeasurement, fits: Vec<Sta
 
 /// Measure one mono plane as one White plane by the one path (the star limit `opts.max_stars`, the calibrated domain,
 /// no stated gain), mapped onto [`ChannelMeasurement`]. Detection, fitting, the background model and MRS run on an
-/// ADU-scaled copy; the sample statistics run on the native data.
+/// ADU-scaled copy; the sample statistics run on the native data. A light that another program aligned is read on its
+/// image, without the empty border ([`light_pixel_noise`]).
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 pub fn measure_plane(
@@ -892,18 +895,15 @@ pub fn measure_plane_detailed(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
     // One plane, never cancelled and never read twice: the closure cannot fail.
-    let planes: Result<Vec<MeasuredPlane>, std::convert::Infallible> = measure_planes_diagnosed(
-        1,
-        w,
-        h,
-        opts,
-        pool,
-        sm::PixelNoise::White,
-        None,
-        None,
-        |_| Ok(Cow::Borrowed(data)),
-    );
-    match planes {
+    let measure = || -> Result<Vec<MeasuredPlane>, std::convert::Infallible> {
+        let covered = sm::domain::covered_pixels(1, w, h, |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data)))?;
+        let domain = sm::Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
+        let noise = light_pixel_noise(1, covered.is_some());
+        measure_planes_in_domain(1, w, h, opts, pool, noise, domain, None, &|_| covered.as_deref(), |_| {
+            Ok(Cow::Borrowed(data))
+        })
+    };
+    match measure() {
         Ok(mut v) => v.remove(0).measurement,
         Err(never) => match never {},
     }
@@ -1008,6 +1008,10 @@ impl<'a> ReadGuard<'a> {
 /// a Bayer file on its green sites, a colour file on its plane 1, a mono file on its plane; a `mosaic` given with it is
 /// not used (logged). Only a real read error refuses a frame.
 ///
+/// A light that another program aligned holds exact zeros where its image does not reach. They are no sky: the stars, the
+/// sky and the noise come from the pixels the image covers ([`sm::domain::covered_pixels`]). A mosaic is a sensor's own
+/// frame and has none.
+///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 pub fn measure_frame_full(
     path: &Path,
@@ -1090,31 +1094,46 @@ pub fn measure_frame_full(
             _ => None,
         })
     });
-    // `cancel` is checked before each read; a plane is read at most twice, so one plane is held at a time.
+    // `cancel` is checked before each read; a plane is read at most twice. One plane is held at a time, two while the
+    // border of a colour light is read.
     let mut read_ms = vec![0u64; n];
     let mut guard = ReadGuard::new(path);
     let _span = tracing::debug_span!("measure_frame", path = %path.display()).entered();
-    let planes = measure_planes_in_domain(
-        n,
-        w,
-        h,
-        opts,
-        pool,
-        frame_pixel_noise(n),
-        domain,
-        mosaic_ref,
-        &|_| None,
-        |plane| match raw.as_ref().and_then(|r| raw_plane(r, plane)) {
-            Some(data) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(IntegrationError::Cancelled);
-                }
-                guard.check()?;
-                Ok(Cow::Borrowed(data))
+    let mut read = |plane: usize| match raw.as_ref().and_then(|r| raw_plane(r, plane)) {
+        Some(data) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(IntegrationError::Cancelled);
             }
-            None => read_guarded(&reader, &mut guard, cancel, &mut read_ms, plane),
-        },
-    )?;
+            guard.check()?;
+            Ok(Cow::Borrowed(data))
+        }
+        None => read_guarded(&reader, &mut guard, cancel, &mut read_ms, plane),
+    };
+    // The list's plane is read first and kept for the list: a light without a border costs no second read.
+    let list_p = list_plane(n);
+    let mut list_data = None;
+    let covered = if mosaic_ref.is_some() {
+        None
+    } else {
+        let list = list_data.insert(read(list_p)?);
+        sm::domain::covered_pixels(n, w, h, |k| match k {
+            0 => Ok(Cow::Borrowed(&**list)),
+            k if k <= list_p => read(k - 1),
+            k => read(k),
+        })?
+    };
+    if let Some(c) = &covered {
+        let share = c.iter().filter(|&&c| c).count() as f64 / c.len() as f64;
+        debug!(path = %path.display(), covered_share = share, "measure: the light does not fill its canvas");
+    }
+    let noise = light_pixel_noise(n, covered.is_some());
+    let planes =
+        measure_planes_in_domain(n, w, h, opts, pool, noise, domain, mosaic_ref, &|_| covered.as_deref(), |plane| {
+            match list_data.take_if(|_| plane == list_p) {
+                Some(data) => Ok(data),
+                None => read(plane),
+            }
+        })?;
     Ok(assemble_frame(path, opts, w, h, planes, &read_ms, start.elapsed()))
 }
 
@@ -1193,9 +1212,10 @@ fn header_ceiling(path: &Path) -> Option<f64> {
 }
 
 /// The Measure stage measures calibrated sensor frames (ruling C-10): one plane is white, a debayered 3-plane frame
-/// is mixed.
-fn frame_pixel_noise(n: usize) -> sm::PixelNoise {
+/// is mixed. A mono light with an empty border (`moved`) was aligned by another program, and its pixels are interpolated.
+fn light_pixel_noise(n: usize, moved: bool) -> sm::PixelNoise {
     match n {
+        1 if moved => sm::PixelNoise::Resampled,
         1 => sm::PixelNoise::White,
         3 => sm::PixelNoise::Mixed,
         _ => sm::PixelNoise::Unknown,
@@ -1729,6 +1749,74 @@ mod tests {
     /// A unit-range plane as 16-bit counts.
     fn as_adu(plane: &[f32]) -> Vec<u16> {
         plane.iter().map(|&v| (v * 65535.0).round().clamp(0.0, 65535.0) as u16).collect()
+    }
+
+    /// Athenaeum issue #143: a light that another program aligned holds exact zeros around its image. The noise, the sky and
+    /// the stars are the image's, whatever share of the canvas is empty: read off a plane, a mono file and a colour file.
+    /// The plane read whole, as it was before, is printed beside them and is far off.
+    #[test]
+    fn an_aligned_light_is_measured_on_its_image() {
+        use crate::test_support::{add_noise, moffat_field, MoffatStar};
+        const SIGMA: f64 = 0.001;
+        let (w, h) = (1000usize, 700usize);
+        let stars: Vec<MoffatStar> = (0..130)
+            .map(|k| MoffatStar {
+                x: 62.3 + 70.0 * (k % 13) as f64 + 0.37 * (k % 7) as f64,
+                y: 35.2 + 68.0 * (k / 13) as f64 + 0.29 * (k % 5) as f64,
+                amp: 0.02 + 0.004 * (k % 11) as f64,
+                alpha_x: 2.4,
+                alpha_y: 2.4,
+                theta: 0.0,
+            })
+            .collect();
+        let sky = moffat_field(w, h, &stars, 2.5, 0.02);
+        let noisy = |seed: u64| {
+            let mut d = sky.clone();
+            add_noise(&mut d, SIGMA as f32, seed);
+            d
+        };
+        let planes = [noisy(1), noisy(2), noisy(3)];
+        let opts = MeasureOptions::for_test(1_000_000);
+        let cancel = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, planes: &[Vec<f32>]| {
+            let path = dir.path().join(name);
+            crate::fits_writer::write_fits_f32(&path, w, h, planes.len(), &planes.concat(), &[]).unwrap();
+            measure_frame(&path, &opts, None, &cancel).unwrap().channels
+        };
+        let whole = measure_plane(&planes[0], w, h, &opts, None);
+        for empty in [0.0, 0.12, 0.19, 0.24, 0.26, 0.40] {
+            // moved to the right: the left of the canvas is empty
+            let border = (empty * w as f64).round() as usize;
+            let cut = planes.clone().map(|mut p| {
+                p.iter_mut().enumerate().filter(|(i, _)| i % w < border).for_each(|(_, v)| *v = 0.0);
+                p
+            });
+            let old: Result<_, std::convert::Infallible> =
+                measure_planes_diagnosed(1, w, h, &opts, None, sm::PixelNoise::White, None, None, |_| {
+                    Ok(Cow::Borrowed(&cut[0][..]))
+                });
+            let old = old.unwrap().remove(0).measurement.channel;
+            let plane = measure_plane(&cut[0], w, h, &opts, None);
+            let mono = file("mono.fits", &cut[..1]).remove(0);
+            println!(
+                "{:.0} % empty: noise of the plane read whole {:.2}, of its image {:.2}; weight {:.2} and {:.2} of the full frame's",
+                100.0 * empty,
+                old.noise / SIGMA,
+                plane.noise / SIGMA,
+                old.psf_signal_weight / whole.psf_signal_weight,
+                plane.psf_signal_weight / whole.psf_signal_weight,
+            );
+            if border == 0 {
+                assert_eq!(format!("{old:?}"), format!("{plane:?}"), "a light that fills its canvas is what it was");
+            }
+            let there = stars.iter().filter(|s| s.x > border as f64 + 8.0).count();
+            for c in file("colour.fits", &cut).iter().chain([&plane, &mono]) {
+                assert!((c.noise / SIGMA - 1.0).abs() < 0.03, "{empty}: noise {}", c.noise);
+                assert!((c.median / 0.02 - 1.0).abs() < 0.02, "{empty}: sky {}", c.median);
+                assert!((0..=2).contains(&(c.stars_detected as i64 - there as i64)), "{empty}: {} of {there}", c.stars_detected);
+            }
+        }
     }
 
     /// Task 11x A3 (DOMAIN r1 / r2): an integer file is the camera's counts, `RawAdu`; a float file is `Calibrated`;

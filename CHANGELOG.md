@@ -9,9 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- rustafits' `MEASURE_VERSION` goes from 16 to 17: the HFR and the star count of an undebayered colour frame are
-  corrected. No weight, registration or master reads them, and no output of a stage moves; star lists made before are
-  measured again.
+- rustafits' `MEASURE_VERSION` goes from 16 to 18, and `MEASURE_STAGE_VERSION` to 12: every star list made before is
+  measured again. On lights straight from calibration the figures barely move.
+
+### Fixed
+
+- **Lights that another program aligned** are measured on the pixels their image covers. The black border was taken for
+  sky: with a quarter of the frame empty the noise read a third of its value, and the light weighed far too much. This
+  needs a rustafits that has `star_measure::domain::covered_pixels`.
+- **Lights without a stated gain** no longer take one from a flat or a subtracted background.
 
 ## [0.4.0] — 2026-12-27
 
