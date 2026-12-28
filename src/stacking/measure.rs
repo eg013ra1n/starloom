@@ -274,8 +274,9 @@ pub struct ChannelMeasurement {
     /// no seed was judged and in a payload written before it. Equal on every channel.
     pub streak_share: Option<f64>,
     /// The frame's streak cover (rustafits' `PlaneMeasurement::streak_cover`): the cells of the field's 8 × 8
-    /// grid that hold at least 5 judged seeds with a weighted streak share over one half, as a share of all 64 cells (the
-    /// share of the field's area where streaks are the majority; one line reads at most 15 / 64). 0 in a payload written
+    /// grid with a weighted streak share over one half and streaks that are not all on one straight line, as a share of all
+    /// 64 cells (the share of the field's area where streaks are the majority; the pieces of one line streak no cell, and
+    /// with a streak beside it in every cell it crosses it reads at most 15 / 64). 0 in a payload written
     /// before it. Equal on every channel.
     pub streak_cover: f64,
     /// The ring stars of the frame's ring census (rustafits' `PlaneMeasurement::rings`: a core darker than the ring
