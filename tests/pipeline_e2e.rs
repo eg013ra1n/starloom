@@ -4076,3 +4076,191 @@ fn the_light_of_drawn_frames_with_a_halo_is_the_drawn_one() {
         assert!((ratio / d.0 - 1.0).abs() < 0.03, "frame {k} (FWHM {}): {ratio} against {}", d.1, d.0);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The camera's gain of lights that state none (Athenaeum issue #160)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The side of a drawn raw light: 64 cells a frame for the gain to be read from.
+const SIDE: usize = 512;
+
+/// A drawn raw light: a flat sky over the camera's offset of 500 ADU, with the photon noise of a gain.
+struct RawSky<'a> {
+    date_obs: &'a str,
+    /// The camera's `GAIN` setting.
+    setting: i64,
+    /// The sky over the offset, ADU.
+    sky: f64,
+    /// The true gain, e- per ADU; of the green sites of a mosaic, whose other sites are drawn at a tenth of it.
+    gain: f64,
+    extra: Vec<(&'a str, String)>,
+}
+
+impl RawSky<'_> {
+    fn write(&self, path: &Path) -> PathBuf {
+        let mosaic = self.extra.iter().any(|(k, _)| *k == "BAYERPAT");
+        let seed = (self.sky * 8.0) as u64 + self.setting as u64 + self.date_obs.bytes().map(u64::from).sum::<u64>();
+        let values: Vec<u16> = (0..SIDE * SIDE)
+            .map(|i| {
+                let uniform = |k: u64| (f64::from(noise(seed * 2 + k, i)) + 0.5e-4).min(1.0);
+                let normal = (-2.0 * uniform(0).ln()).sqrt() * (2.0 * std::f64::consts::PI * uniform(1)).cos();
+                let green = (i % SIDE + i / SIDE) % 2 == 1; // RGGB
+                let gain = if mosaic && !green { self.gain / 10.0 } else { self.gain };
+                (500.0 + self.sky + (self.sky / gain).sqrt() * normal).round().clamp(0.0, 65535.0) as u16
+            })
+            .collect();
+        let mut cards = vec![
+            ("EXPTIME", "60.0".to_string()),
+            ("INSTRUME", "'TestCam '".to_string()),
+            ("GAIN", self.setting.to_string()),
+            ("FILTER", "'Ha      '".to_string()),
+            ("OBJECT", "'M31     '".to_string()),
+            ("DATE-OBS", format!("'{}'", self.date_obs)),
+        ];
+        cards.extend(self.extra.iter().cloned());
+        write_u16(path, SIDE, SIDE, &values, &cards)
+    }
+}
+
+/// Calibrates `lights` with a constant dark of 500 ADU; the calibrated files in the order of `lights`, and the warnings that name a
+/// gain.
+fn calibrate_drawn(dir: &Path, lights: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let env = Env::new();
+    let dark = write_f32(&dir.join("Master_Dark.fits"), SIDE, SIDE, &vec![500.0; SIDE * SIDE], &[]);
+    let opts = CalibratedLightOptions { hot_pixel_correction: false, ..CalibratedLightOptions::default() };
+    let g = [group(lights.to_vec(), Some(CalSource::Master(dark)), None, None)];
+    let r = calibrate(&env.ctx(&dir.join("work")), &cfg(), &g, &opts, &dir.join("out"), OutputFormat::Fits).unwrap();
+    let out = lights.iter().map(|l| r.frames.iter().find(|f| f.source == *l).unwrap().output.clone()).collect();
+    let warnings: Vec<String> = r.warnings.iter().filter(|w| w.contains("gain")).cloned().collect();
+    assert_eq!(env.progress.all().iter().filter(|w| w.contains("gain")).count(), warnings.len(), "each is told once");
+    (out, warnings)
+}
+
+/// The `SLM_GAIN` record of a calibrated light, and its gain per ADU of the raw light.
+fn gain_card(path: &Path) -> Option<(String, f64)> {
+    let (_, text) = header_text(path).unwrap();
+    let k = keys(path);
+    let record = text.lines().find(|l| l.starts_with("SLM_GAIN"))?.to_string();
+    Some((record, k["SLM_GAIN"].parse::<f64>().unwrap() / k["SLM_CSCL"].parse::<f64>().unwrap()))
+}
+
+#[test]
+fn each_night_and_setting_of_lights_without_a_gain_gets_the_one_measured_from_it() {
+    use starloom::star_measure::{night_gain::{cells_gain, pair_cells}, raw::read_measurement_frame};
+    let tmp = tempfile::tempdir().unwrap();
+    // the same setting has another gain on the second night, with nothing in the header to say so
+    let nights = [("05", "06", 100, 0.25), ("05", "06", 0, 0.5), ("06", "07", 100, 0.4), ("06", "07", 0, 0.8)];
+    let mut lights = Vec::new();
+    for (n, (evening, morning, setting, gain)) in nights.into_iter().enumerate() {
+        // both sides of midnight: one night
+        for (i, time) in [format!("{evening}T21:0{n}:00"), format!("{evening}T23:5{n}:00"), format!("{morning}T03:0{n}:00")].iter().enumerate() {
+            let light = RawSky { date_obs: &format!("2026-07-{time}"), setting, sky: 300.0 * (i + 1) as f64, gain, extra: vec![] };
+            lights.push(light.write(&tmp.path().join(format!("Light_{n}{i}.fits"))));
+        }
+    }
+    // a night of compressed lights is read as well
+    for light in &mut lights[9..] {
+        let packed = light.with_extension("fits.gz");
+        gzip_copy(light, &packed);
+        *light = packed;
+    }
+    let (out, warnings) = calibrate_drawn(tmp.path(), &lights);
+    assert_eq!(warnings, Vec::<String>::new());
+    for (n, (_, _, setting, gain)) in nights.into_iter().enumerate() {
+        let of_night = &lights[3 * n..3 * n + 3];
+        let frames: Vec<_> = of_night.iter().map(|l| read_measurement_frame(l).unwrap()).collect();
+        let cells: Vec<_> = frames.windows(2).flat_map(|w| pair_cells(&w[0], &w[1], None)).collect();
+        let want = cells_gain(&cells).unwrap();
+        assert!((want / gain - 1.0).abs() < 0.1, "night {n}, setting {setting}: {want} for {gain}");
+        for file in &out[3 * n..3 * n + 3] {
+            let (record, got) = gain_card(file).expect("the gain is stated");
+            assert!((got / want - 1.0).abs() < 1e-12, "{got} for {want}");
+            assert!(record.contains("e- per 1.0 of this file, measured"), "{record}");
+            assert_eq!(card_order(file).last().map(String::as_str), Some("SLM_GAIN"), "after the scale cards");
+        }
+    }
+}
+
+#[test]
+fn a_light_alone_is_calibrated_without_a_gain_and_told_about_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let light = RawSky { date_obs: "2026-07-05T21:00:00", setting: 100, sky: 300.0, gain: 0.25, extra: vec![] };
+    let nameless = write_u16(&tmp.path().join("Light_1.fits"), SIDE, SIDE, &vec![800; SIDE * SIDE], &[]);
+    let (out, warnings) = calibrate_drawn(tmp.path(), &[light.write(&tmp.path().join("Light_0.fits")), nameless]);
+    assert!(out.iter().all(|f| gain_card(f).is_none()));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    let one = warnings.iter().find(|w| w.contains("2026-07-05")).expect("the night is named");
+    assert!(one.contains("TestCam") && one.contains("pairs of consecutive lights") && one.contains("--gain"), "{one}");
+    let other = warnings.iter().find(|w| w.contains("INSTRUME")).expect("the light without a camera is named");
+    assert!(other.contains("--gain"), "{other}");
+}
+
+#[test]
+fn a_light_that_states_its_gain_keeps_it_on_a_night_that_is_measured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let light = |i: usize, extra: Vec<(&'static str, String)>| {
+        let date_obs = format!("2026-07-05T21:0{i}:00");
+        RawSky { date_obs: &date_obs, setting: 100, sky: 300.0 * (i + 1) as f64, gain: 0.25, extra }
+            .write(&tmp.path().join(format!("Light_{i}.fits")))
+    };
+    let stated = |g: &str| vec![("EGAIN", g.to_string())];
+    // alone, the lights that state their gain: nothing is measured or told
+    let all_state = [light(0, stated("3.0")), light(1, stated("3.0")), light(2, stated("3.0"))];
+    let (out, warnings) = calibrate_drawn(tmp.path(), &all_state);
+    assert_eq!(warnings, Vec::<String>::new());
+    let alone = std::fs::read(&out[0]).unwrap();
+    let (record, gain) = gain_card(&out[0]).unwrap();
+    assert!((gain - 3.0).abs() < 1e-12 && !record.contains("measured"), "{record}");
+    // among lights that state none, or none that is a gain, the same bytes; theirs is measured, from the stating lights too
+    let mixed = [light(0, stated("3.0")), light(1, vec![]), light(2, stated("0.0"))];
+    let (out, warnings) = calibrate_drawn(tmp.path(), &mixed);
+    assert_eq!(warnings, Vec::<String>::new());
+    assert!(std::fs::read(&out[0]).unwrap() == alone, "a light that states its gain keeps every byte");
+    for file in &out[1..] {
+        let (record, gain) = gain_card(file).unwrap();
+        assert!((gain / 0.25 - 1.0).abs() < 0.1 && record.contains("measured"), "{record}");
+    }
+}
+
+#[test]
+fn a_night_that_tells_no_gain_is_warned_about_with_its_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let light = |name: &str, hour: usize, day: usize, sky: f64, gain: f64| {
+        RawSky { date_obs: &format!("2026-07-0{day}T2{hour}:00:00"), setting: 100, sky, gain, extra: vec![] }
+            .write(&tmp.path().join(format!("{name}_{hour}.fits")))
+    };
+    let mut lights: Vec<PathBuf> = (0..4).map(|i| light("Over", i, 5, 1.0e6, 0.25)).collect();
+    // the brighter the sky the less noise: no line of photon noise
+    lights.extend((0..4).map(|i| light("Falling", i, 6, 300.0 * (i + 1) as f64, 0.05 * 8f64.powi(i as i32))));
+    let (out, warnings) = calibrate_drawn(tmp.path(), &lights);
+    assert!(out.iter().all(|f| gain_card(f).is_none()));
+    assert_eq!(warnings.len(), 2, "one a night: {warnings:?}");
+    assert!(warnings[0].contains("2026-07-05") && warnings[0].contains("overexposed"), "{}", warnings[0]);
+    assert!(warnings[1].contains("2026-07-06") && warnings[1].contains("range of sky levels"), "{}", warnings[1]);
+    assert!(warnings.iter().all(|w| w.contains("--gain") && w.contains("4 lights")), "{warnings:?}");
+}
+
+#[test]
+fn a_colour_light_s_gain_is_that_of_its_green_sites_on_the_frame_and_on_its_mosaic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lights: Vec<PathBuf> = (0..5)
+        .map(|i| {
+            RawSky {
+                date_obs: &format!("2026-07-05T21:0{i}:00"),
+                setting: 100,
+                sky: 300.0 * (i + 1) as f64,
+                gain: 0.25,
+                extra: vec![("BAYERPAT", "'RGGB    '".to_string())],
+            }
+            .write(&tmp.path().join(format!("Light_{i}.fits")))
+        })
+        .collect();
+    let (out, warnings) = calibrate_drawn(tmp.path(), &lights);
+    assert_eq!(warnings, Vec::<String>::new());
+    for (i, frame) in out.iter().enumerate() {
+        assert!(frame.ends_with(format!("c_Light_{i}_d.fits")));
+        let (record, gain) = gain_card(frame).unwrap();
+        assert!((gain / 0.25 - 1.0).abs() < 0.1, "{record}");
+        assert_eq!(gain_card(&frame.with_file_name(format!("c_Light_{i}.fits"))).unwrap().0, record);
+    }
+}

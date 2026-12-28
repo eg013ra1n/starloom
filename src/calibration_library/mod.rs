@@ -1,5 +1,6 @@
 //! Calibration library: the parameter types (base) and the light-calibration math (`engine`).
 
+pub mod night_pairs;
 pub mod options;
 pub mod params;
 

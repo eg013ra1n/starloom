@@ -20,6 +20,9 @@
 //! fallback off) has them excluded with Athenaeum's reason, as its run excludes them. [`calibrate`] runs it first, so
 //! a mismatch fails before the first pixel and leaves nothing in the output folder. Every step that decodes a pixel
 //! runs on the context's pool.
+//!
+//! A light whose header states no gain (`EGAIN`) gets `SLM_GAIN` from the camera's gain measured on the lights of its
+//! night and setting (`night_gain`); a night that tells none is warned about, and its lights are written without the card.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,6 +59,7 @@ use crate::pipeline::master::{
     build_master, cfa_of, frame_facts, planes_refusal, scratch_dir, size_of, too_few_frames, MasterKind, MasterReport,
     MIN_MASTER_FRAMES,
 };
+use crate::pipeline::night_gain::night_gains;
 use crate::pipeline::{warn_user, Ctx, FrameKey, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::run_helpers::keeps_mosaic_for_measure;
@@ -532,6 +536,8 @@ struct Job<'a> {
     /// The flat-normalization divisor, resolved once per (flat, mosaic phase) for the run; `Some` when a flat is
     /// applied with normalization on.
     divisor: Option<FlatNormDivisor>,
+    /// The gain measured on the light's night, e- per ADU of the raw file, when its header states none.
+    night_gain: Option<f64>,
 }
 
 /// The masters a group's lights are calibrated with, as files.
@@ -649,6 +655,9 @@ fn calibrate_one(
             .then_some(opts.params.trim_fraction),
     })?;
     outcome.apply_to_cards(&mut base)?;
+    if let Some(gain) = job.night_gain {
+        outcome.apply_measured_gain(&mut base, gain)?;
+    }
     let hot_card = match hot_pixels_replaced {
         Some(n) => Some(Card::new(SLM_CHPX, CardValue::Integer(n as i64))?.with_comment("hot pixels replaced")),
         None => None,
@@ -736,6 +745,9 @@ fn remove_parts(parts: impl IntoIterator<Item = PathBuf>) {
 /// this one). A mosaic of an earlier calibration is replaced with the frame it belongs to; none is ever left beside a
 /// frame it does not describe, because the calibrate that writes a frame writes its mosaic.
 ///
+/// Before the first light is written, the camera's gain of the lights that state none is measured from up to four pairs of
+/// consecutive lights a night and camera setting, and written as `SLM_GAIN`. A night that tells no gain gives one warning.
+///
 /// Lights are calibrated on the context's pool, as many at once as its memory budget allows; everything that decodes
 /// a pixel runs there. A hot-pixel map is measured once per master dark and a flat-normalization divisor resolved
 /// once per (flat, mosaic phase) for the whole run. The command clears the scratch folder (`<work>/.tmp/`) when it
@@ -817,6 +829,7 @@ pub fn calibrate(
     let mut hot_maps: HashMap<FrameKey, Arc<HotPixelMapOutcome>> = HashMap::new();
     let mut divisors: HashMap<DivisorKey, FlatNormDivisor> = HashMap::new();
     let mut run = |finished: &mut Vec<(usize, Done)>, report: &mut CalibrateReport| -> Result<()> {
+        let gains = night_gains(ctx, &all_paths, &all_facts, &order, &mut report.warnings)?;
         let mut index = 0usize;
         for (gi, group) in groups.iter().enumerate() {
             if checked.excluded[gi].is_some() {
@@ -881,6 +894,7 @@ pub fn calibrate(
                         dest: dests[i].clone(),
                         mosaic: mosaics[i].as_ref().map(|m| (part_path(m), m.clone())),
                         divisor: None,
+                        night_gain: gains[i],
                     }
                 })
                 .collect();
