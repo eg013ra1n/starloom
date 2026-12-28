@@ -35,6 +35,7 @@ use crate::stacking::measure::{
     measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
 };
 use crate::stacking::psf_signal;
+use crate::star_measure::domain::ADU_SCALE;
 use crate::star_measure::StarFit;
 use crate::stacking::rej::{process_large_scale, RejBitmap, RejBitmapSet, RejForcedSource};
 use crate::stacking::weights::{best_by_weight, pick_eligible, star_count_ranks, FrameWeight};
@@ -1282,20 +1283,25 @@ fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
 /// What noise the samples of plane `p` are expected to have ([`Rejection::ExpectedNoise`]), from the frames'
 /// measurements. A frame with a stated gain is judged by it alone. One without takes the gain Measure read off its
 /// pixels, none (the sky's noise alone) where there is none, and loses only what the percentile clip would cut too.
-fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], p: usize) -> ExpectedNoise {
-    let of = |&i: &usize| {
+///
+/// `in_counts[k]` = frame `frame_indices[k]` is stacked in the camera's counts ([`RegisteredSource::in_counts`]). Measure
+/// gives such a frame's sky in counts as well, but its noise and its gain per 65535 of them, as a float frame's; here they
+/// are brought to the samples' unit.
+fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], in_counts: &[bool], p: usize) -> ExpectedNoise {
+    let of = |(&i, &counts): (&usize, &bool)| {
         let (m, c) = (&frames[i].measurement, &frames[i].measurement.channels[p]);
+        let unit = if counts { f64::from(ADU_SCALE) } else { 1.0 };
         // the stars' size on the reference grid, where the samples are compared
         let fwhm = c.fwhm_px.map(|w| w * frames[i].map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0);
         FrameNoise {
             sky: c.median as f32,
-            noise: c.noise as f32,
-            per_light: m.gain_e_per_unit.or(c.estimated_gain_e_per_unit).map_or(0.0, |g| 1.0 / g) as f32,
+            noise: (c.noise * unit) as f32,
+            per_light: m.gain_e_per_unit.or(c.estimated_gain_e_per_unit).map_or(0.0, |g| unit / g) as f32,
             percentile: m.gain_e_per_unit.is_none().then_some((PERCENTILE.0 as f32, PERCENTILE.1 as f32)),
             fwhm: fwhm.map(|w| w as f32),
         }
     };
-    let frames: Vec<FrameNoise> = frame_indices.iter().map(of).collect();
+    let frames: Vec<FrameNoise> = frame_indices.iter().zip(in_counts).map(of).collect();
     // Twice its FWHM from the centre a star is down to about a hundredth of its peak.
     let star_reach = frames.iter().filter_map(|f| f.fwhm).map(|w| (2.0 * w).ceil() as usize).max().unwrap_or(0);
     ExpectedNoise { frames, star_reach }
@@ -1508,7 +1514,7 @@ pub(crate) fn integrate_planes<'g>(
         // caller is running the SECOND pass over a group's processed
         // (`.rejl`) bitmaps — owned here for the same borrow reason.
         let forced_plane = forced.map(|f| f.plane_source(p));
-        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, p));
+        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, &src.in_counts(), p));
         let params = StackParams {
             rejection: &rejection_pairs,
             output: &output_pairs,
@@ -2660,10 +2666,13 @@ mod tests {
         assert_eq!(cut(&without), cut(&percentile));
     }
 
+    /// The side of the drawn nebula frames, and the row a satellite is put on.
+    const NEBULA_SIDE: usize = 128;
+    const TRAIL_ROW: usize = 60;
+
     /// `n` frames of a sky of `sky` e- whose left quarter holds a nebula of `light` e- on top, `offset` ADU left in the
     /// level, at 1 e- per ADU, measured from their files; `stated` puts the gain into their headers. A group with no
     /// normalization, the planes alike.
-    const NEBULA_SIDE: usize = 128;
     fn nebula_frames(dir: &std::path::Path, n: usize, (sky, light, offset): (f32, f32, f32), stated: bool) -> Vec<StackFrame> {
         let frame = |i: usize| {
             let mut unit = vec![0f32; NEBULA_SIDE * NEBULA_SIDE];
@@ -2758,6 +2767,103 @@ mod tests {
         }
     }
 
+    /// `frames` once more, their values rounded to whole counts and `plant` sigma of the noise at the place added along
+    /// [`TRAIL_ROW`] of the second: as unsigned 16-bit numbers (`BZERO` 32768), as 32-bit ones, or as floats from 0 to 1.
+    fn in_numbers(dir: &std::path::Path, frames: &[StackFrame], bitpix: i32, stated: bool, plant: f32) -> Vec<StackFrame> {
+        let rewrite = |(i, f): (usize, &StackFrame)| {
+            let level = crate::integration::plane_reader::PlaneReader::open(&f.path).unwrap().read_plane(0).unwrap();
+            let count = |(k, v): (usize, &f32)| {
+                let e = v * 65_535.0;
+                let hit = if i == 1 && k / NEBULA_SIDE == TRAIL_ROW { plant * (e.max(0.0) + 9.0).sqrt() } else { 0.0 };
+                (e + hit).round().clamp(0.0, 65_535.0)
+            };
+            let counts: Vec<f32> = level.iter().enumerate().map(count).collect();
+            let path = dir.join(format!("numbers{i}-{bitpix}-{stated}-{plant}.fits"));
+            let gain = [Card::new("EGAIN", CardValue::Real(1.0)).unwrap()];
+            if bitpix == -32 {
+                let unit: Vec<f32> = counts.iter().map(|v| v / 65_535.0).collect();
+                write_fits_f32(&path, NEBULA_SIDE, NEBULA_SIDE, 1, &unit, if stated { &gain } else { &[] }).unwrap();
+            } else {
+                let zero = if bitpix == 16 { 32_768 } else { 0 };
+                let mut cards: Vec<(&str, String)> = [("SIMPLE", "T".to_string()), ("BITPIX", bitpix.to_string()), ("NAXIS", "2".into())].to_vec();
+                cards.extend(["NAXIS1", "NAXIS2"].map(|k| (k, NEBULA_SIDE.to_string())));
+                cards.extend([("BZERO", zero.to_string()), ("BSCALE", "1".into())]);
+                cards.extend(stated.then(|| ("EGAIN", "1.0".into())));
+                let mut bytes: Vec<u8> = cards.iter().flat_map(|(k, v)| format!("{:<80}", format!("{k:<8}= {v:>20}")).into_bytes()).collect();
+                bytes.extend(format!("{:<80}", "END").bytes());
+                bytes.resize(bytes.len().next_multiple_of(2880), b' ');
+                for &v in &counts {
+                    match bitpix {
+                        16 => bytes.extend(((v as i32 - zero) as i16).to_be_bytes()),
+                        _ => bytes.extend((v as i32).to_be_bytes()),
+                    }
+                }
+                bytes.resize(bytes.len().next_multiple_of(2880), 0);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let measurement = measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
+            StackFrame { path, map: identity_map(), measurement, weight: weight(1.0, 1), exposure_s: 60.0, date_obs: None, frame_id: i as i64, registered_path: None }
+        };
+        frames.iter().enumerate().map(rewrite).collect()
+    }
+
+    /// Issue #155: lights of whole numbers are stacked in their counts. With a stated gain they keep the sky and the nebula
+    /// and lose a satellite of 20 sigma, sample for sample as the same lights in floats from 0 to 1 do.
+    #[test]
+    fn auto_on_whole_numbers_with_a_gain_cuts_what_it_cuts_from_the_same_floats() {
+        let dir = tempfile::tempdir().unwrap();
+        let drawn = nebula_frames(dir.path(), 5, (50.0, 3000.0, 20.0), true);
+        let stack = |bitpix: i32, plant: f32| {
+            let frames = in_numbers(dir.path(), &drawn, bitpix, true, plant);
+            assert!(frames.iter().all(|f| f.measurement.gain_e_per_unit == Some(65_535.0)), "premise: the same stated gain");
+            stack_nebula(&frames, RejectionChoice::Auto)
+        };
+        let cut = |out: &GroupOutput| -> Vec<(f32, f32)> {
+            out.rejection_low.as_ref().unwrap().iter().copied().zip(out.rejection_high.as_ref().unwrap().iter().copied()).collect()
+        };
+        for plant in [0.0, 20.0] {
+            let floats = cut(&stack(-32, plant));
+            for bitpix in [16, 32] {
+                let out = stack(bitpix, plant);
+                let other = cut(&out).iter().zip(&floats).filter(|(a, b)| a != b).count();
+                assert!(other <= 5, "BITPIX {bitpix}, plant {plant}: {other} of {} pixels cut otherwise than as floats", floats.len());
+                if plant == 0.0 {
+                    let (nebula, sky) = nebula_and_sky_cut(&out, 5);
+                    assert!(nebula < 0.005 && sky < 0.005, "BITPIX {bitpix}: {nebula} of the nebula, {sky} of the sky cut");
+                } else {
+                    // the nebula's own border is a step, and a step gives room
+                    let clear = |x: &usize| x.abs_diff(NEBULA_SIDE / 4) > 4;
+                    let high = out.rejection_high.as_ref().unwrap();
+                    let left = (0..NEBULA_SIDE).filter(clear).filter(|x| high[TRAIL_ROW * NEBULA_SIDE + x] < 1.0).count();
+                    assert_eq!(left, 0, "BITPIX {bitpix}: samples of the satellite left");
+                }
+            }
+        }
+    }
+
+    /// Issue #155: without a stated gain they keep the nebula and the sky too, by the gain Measure read off them; it is kept
+    /// in the stated one's unit.
+    #[test]
+    fn auto_on_whole_numbers_without_a_gain_keeps_the_nebula_and_the_sky() {
+        let dir = tempfile::tempdir().unwrap();
+        for levels in [(50.0, 150.0, 0.0), (50.0, 3000.0, 0.0), (50.0, 3000.0, 500.0)] {
+            for n in [3, 5, 7] {
+                let drawn = nebula_frames(dir.path(), n, levels, false);
+                let read = |bitpix: i32| -> Vec<f64> {
+                    let frames = in_numbers(dir.path(), &drawn, bitpix, false, 0.0);
+                    assert!(frames.iter().all(|f| f.measurement.gain_e_per_unit.is_none()), "premise: no frame states a gain");
+                    let (nebula, sky) = nebula_and_sky_cut(&stack_nebula(&frames, RejectionChoice::Auto), n);
+                    assert!(nebula < 0.005 && sky < 0.005, "BITPIX {bitpix}, {n} frames of {levels:?}: {nebula} of the nebula, {sky} of the sky cut");
+                    frames.iter().map(|f| f.measurement.channels[0].estimated_gain_e_per_unit.expect("a gain read off it")).collect()
+                };
+                let (floats, counts, wide) = (read(-32), read(16), read(32));
+                for (f, c) in floats.iter().zip(&counts).chain(floats.iter().zip(&wide)) {
+                    assert!((c / f - 1.0).abs() < 0.02, "{n} frames of {levels:?}: {c} e- per unit from counts, {f} from floats");
+                }
+            }
+        }
+    }
+
     fn bits(out: &GroupOutput) -> Vec<u32> {
         [Some(&out.data), out.rejection_low.as_ref(), out.rejection_high.as_ref()]
             .into_iter()
@@ -2775,7 +2881,7 @@ mod tests {
             assert_eq!(f.measurement.gain_e_per_unit, Some(65_535.0));
             assert_eq!(f.measurement.channels[0].estimated_gain_e_per_unit, None, "a stated gain leaves no estimate");
         }
-        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], 0);
+        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], 0);
         for (noise, f) in model.frames.iter().zip(&frames) {
             let c = &f.measurement.channels[0];
             let (sky, sigma, per_light) = (c.median as f32, c.noise as f32, (1.0f64 / 65_535.0) as f32);
@@ -2802,7 +2908,7 @@ mod tests {
             assert!(old["channels"][0].get("estimatedGainEPerUnit").is_none(), "{old}");
             f.measurement = serde_json::from_value(old).unwrap();
         }
-        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], 0);
+        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], 0);
         assert!(model.frames.iter().all(|f| f.per_light == 0.0 && f.percentile == Some((0.2, 0.1))), "{model:?}");
         let out = stack_nebula(&frames, RejectionChoice::Auto);
         assert_eq!(out.stats.recipe, "Average | Expected noise (4.0/3.0)");

@@ -286,12 +286,12 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
-    /// The gain Measure read off the frame's own pixels because no one stated one, in e- per unit of its samples: the sky
-    /// over its variance (rustafits' `GainSource::SkyRatio`). An estimate, never to be taken for a stated gain
-    /// ([`FrameMeasurement::gain_e_per_unit`]): an offset left in the sky makes it too high, read noise too low. The one
-    /// reader is the rejection by expected noise, which does not trust it alone. The frame's one list's, equal on every
-    /// channel; `None` with a stated gain, where the pixels gave none (a subtracted sky), in a payload written before it, and
-    /// on a frame of whole numbers, whose levels are in the camera's counts and whose [`Self::noise`] is not.
+    /// The gain Measure read off the frame's own pixels because no one stated one, in the unit of a stated one
+    /// ([`FrameMeasurement::gain_e_per_unit`]): the slope of the noise against the level on a frame of whole numbers, else
+    /// the sky over its variance (rustafits' `GainSource::Cells` and `SkyRatio`). An estimate, never to be taken for a
+    /// stated gain: an offset left in the sky makes the second too high, read noise too low. The one reader is the
+    /// rejection by expected noise, which does not trust it alone. The frame's one list's, equal on every channel; `None`
+    /// with a stated gain, where the pixels gave none (a subtracted sky), and in a payload written before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_gain_e_per_unit: Option<f64>,
     /// Wall time of this plane's read. Not part of the cached `metrics` artifact payload — a timing, not a
@@ -469,8 +469,8 @@ pub struct FrameMeasurement {
     pub channels: Vec<ChannelMeasurement>,
     /// Wall time of the whole frame's measurement, in milliseconds.
     pub duration_ms: u64,
-    /// The STATED gain the frame was measured with, the caller's or its header's, in e- per unit of its samples; `None` when
-    /// neither stated one, and in a payload written before this field. Never a gain read off the pixels: that is
+    /// The STATED gain the frame was measured with, the caller's or its header's, in e- per unit of its samples (per 65535
+    /// counts on a frame of whole numbers, as [`ChannelMeasurement::noise`] is); `None` when neither stated one, and in a payload written before this field. Never a gain read off the pixels: that is
     /// [`ChannelMeasurement::estimated_gain_e_per_unit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain_e_per_unit: Option<f64>,
@@ -854,10 +854,7 @@ fn channel_of(
         streak_cover: m.streak_cover,
         rings: m.rings,
         ring_tested: m.ring_tested,
-        estimated_gain_e_per_unit: m
-            .gain
-            .filter(|_| m.gain_source == sm::GainSource::SkyRatio && m.working_scale == s)
-            .map(|g| g * s),
+        estimated_gain_e_per_unit: m.gain.filter(|_| m.gain_source != sm::GainSource::Stated).map(|g| g * s),
         timings: MeasureTimings::default(),
     }
 }
@@ -1917,7 +1914,8 @@ mod tests {
         assert_eq!(dbg_fits(&fits), dbg_fits(&want), "the raw domain's list, not a calibrated one's");
         assert_eq!(got.channels[0].fwhm_px.map(f64::to_bits), m.frame.fwhm_px.map(f64::to_bits));
         assert!(m.gain.is_some(), "premise: the module read a gain off the pixels");
-        assert_eq!((got.gain_e_per_unit, got.channels[0].estimated_gain_e_per_unit), (None, None), "not kept: two units");
+        let kept = m.gain.map(|g| g * 65_535.0);
+        assert_eq!((got.gain_e_per_unit, got.channels[0].estimated_gain_e_per_unit), (None, kept), "in a stated gain's unit");
     }
 
     /// Athenaeum issue #155: a gain read off the pixels is never written as a stated one, nor beside one.

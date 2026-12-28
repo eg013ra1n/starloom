@@ -329,6 +329,13 @@ impl RegisteredSource {
     pub fn channels(&self) -> usize {
         self.channels
     }
+    /// Per frame, whether its samples are whole numbers, the camera's counts, by the file they are read from. A
+    /// materialized copy holds floats, so it reads as `false`: a caller that hands one in made it from a float light
+    /// (Athenaeum brings every light to floats from 0 to 1 first; the `starloom` command hands none in).
+    pub(crate) fn in_counts(&self) -> Vec<bool> {
+        let counts = |kind| matches!(kind, SampleKind::U8 { .. } | SampleKind::I16Be { .. } | SampleKind::I32Be { .. });
+        self.frames.iter().map(|(reader, _)| counts(reader.kind())).collect()
+    }
     /// The plane of the frames this source currently serves.
     pub fn plane(&self) -> usize {
         self.plane

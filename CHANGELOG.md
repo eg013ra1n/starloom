@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loses a sample only when `percentileClip` would cut it too, so a bright nebula stays whole; what `percentileClip` leaves
   of a faint satellite on a bright sky then stays as well. The library's `StackParams` has a new field, `noise`; it is `None`
   for every other rejection. `FrameMeasurement` has one too, `gain_e_per_unit`, the stated gain the frame was measured with,
-  and `ChannelMeasurement` has `estimated_gain_e_per_unit`, the one read off the sky where none is stated.
+  and `ChannelMeasurement` has `estimated_gain_e_per_unit`, the one read off the frame where none is stated.
 - rustafits' `MEASURE_VERSION` goes from 16 to 18, and `MEASURE_STAGE_VERSION` to 12: every star list made before is
   measured again. A mono light or a colour light with its mosaic moves by under 1 % when its gain is known. A debayered
   light without its mosaic lists about 1 % fewer stars, its weight moves by under 1 %. The star list of a master, which the
