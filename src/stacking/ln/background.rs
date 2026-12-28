@@ -74,6 +74,8 @@ pub const MIN_SAMPLES_PER_KNOT_CELL: usize = 8;
 /// λ = this × the median non-zero diagonal of BᵀB. It is there for the coefficients the data reach only through a
 /// B-spline tail: at 1e-4 they carried the tiles' noise into gaps many times over (P-20). At 1e-2 the noise of the
 /// surface where there are tiles is what it was with the first differences (0.19 of one tile's, whole plane seen).
+/// What it follows is a little less: a wave 3 knots long by 0.91 to 0.93 of its height, with the first differences by
+/// 0.97; from 4 knots on the two agree within 1 %.
 pub const BENDING_PENALTY_REL: f64 = 1e-2;
 const MAD_TO_SIGMA_F64: f64 = 1.4826;
 
@@ -408,8 +410,10 @@ impl BackgroundModel {
                 resid[k] = table.tiles[k].value as f64 - surface.eval(x, y);
             }
             let sigma_e = MAD_TO_SIGMA_F64 * mad_f64(accepted_ids.iter().map(|&k| resid[k]));
-            // P-21: tile values are f32, so a residual MAD below a few f32
-            // ulps of the level is rounding, not noise — it is σ_e ≤ 0 here.
+            // P-21: tile values are f32, so a residual MAD below a few f32 ulps of the level is rounding, not noise.
+            // The level is that of the plane fitted, here a difference: near 0 for a frame like its reference. There
+            // the guard catches little more than σ_e = 0, an exact fit, and residuals of rounding size can be
+            // clipped, which matters to synthetic planes only: a real tile's noise is far above both.
             let level = median_f64_sorted(
                 &mut accepted_ids
                     .iter()

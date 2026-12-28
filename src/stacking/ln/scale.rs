@@ -1,6 +1,6 @@
 //! Relative scale between one target frame and the LN reference: the RCR location of the matched stars' PSF-flux
-//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. It enters the additive term (`B = B_ref − s·B_tgt`) and is the
-//! grid's multiplicative `A`.
+//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. It is the grid's multiplicative
+//! `A`, and the additive `B` is the background of `reference − A·frame`.
 //!
 //! Both planes are read the same way: the reference's seeds are the integrated reference's own measured stars
 //! (`reference_seeds`) and the target's are the frame's one stored star list (every kept fit of its `.p0` list,
