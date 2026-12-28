@@ -184,8 +184,9 @@ const GOLDENS: &[Golden] = &[
     Golden { stage: "master_esd", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x0592a4bcfa168b06 },
     Golden { stage: "master_linear_fit_ties", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0xc2a501f402e6ca7c },
     Golden { stage: "master_esd_n78", platform: "x86_64-windows", versions: &[("ENGINE_VERSION", 2)], checksum: 0x948ed0d6396d542f },
+    // x86_64-windows: pipeline at `MEASURE_STAGE_VERSION` 12, `MEASURE_VERSION` 18, `LN_MODEL_VERSION` 12 and `INTEGRATE_VERSION` 6, copied from the Windows job of the 0.5.0 pull request (#9, run 52393571996)
     #[cfg(feature = "pipeline")]
-    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 11), ("MEASURE_VERSION", 16), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 11), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 5), ("SNR_GAIN_VERSION", 5), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x225538b264656add },
+    Golden { stage: "pipeline", platform: "x86_64-windows", versions: &[("PIPELINE_VERSION", 1), ("LIGHT_CAL_VERSION", 2), ("ENGINE_VERSION", 2), ("MEASURE_STAGE_VERSION", 12), ("MEASURE_VERSION", 18), ("ALIGN_VERSION", 4), ("LN_MODEL_VERSION", 12), ("LN_GRID_VERSION", 1), ("FITS_ARTIFACT_VERSION", 5), ("INTEGRATE_VERSION", 6), ("SNR_GAIN_VERSION", 5), ("DRIZZLE_KERNEL_VERSION", 2)], checksum: 0x62e5331027913912 },
 ];
 
 /// The live value of a named version constant.
