@@ -286,14 +286,16 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
-    /// The gain Measure read off the frame's own pixels because no one stated one, in the unit of a stated one
-    /// ([`FrameMeasurement::gain_e_per_unit`]): the slope of the noise against the level on a frame of whole numbers, else
-    /// the sky over its variance (rustafits' `GainSource::Cells` and `SkyRatio`). An estimate, never to be taken for a
-    /// stated gain: an offset left in the sky makes the second too high, read noise too low. The one reader is the
+    /// The gain the frame was measured with when no one stated one in the file's own unit, in the unit of a stated one
+    /// ([`FrameMeasurement::gain_e_per_unit`]) and never to be taken for it. Either a float light's `EGAIN` alone, which is
+    /// per count of the camera: it is up to 16 times too high when the raw values were stored shifted, and a light calibrated
+    /// by another program no longer shows that. Or, without that card, what Measure read off the pixels: the slope of the
+    /// noise against the level on a frame of whole numbers, else the sky over its variance (rustafits' `GainSource::Cells`
+    /// and `SkyRatio`), which an offset left in the sky makes too high and read noise too low. The one reader is the
     /// rejection by expected noise, which does not trust it alone. The frame's one list's, equal on every channel; `None`
     /// with a stated gain, where the pixels gave none (a subtracted sky), and in a payload written before it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_gain_e_per_unit: Option<f64>,
+    pub uncertain_gain_e_per_unit: Option<f64>,
     /// Wall time of this plane's read. Not part of the cached `metrics` artifact payload — a timing, not a
     /// measurement.
     #[serde(skip)]
@@ -469,9 +471,11 @@ pub struct FrameMeasurement {
     pub channels: Vec<ChannelMeasurement>,
     /// Wall time of the whole frame's measurement, in milliseconds.
     pub duration_ms: u64,
-    /// The STATED gain the frame was measured with, the caller's or its header's, in e- per unit of its samples (per 65535
-    /// counts on a frame of whole numbers, as [`ChannelMeasurement::noise`] is); `None` when neither stated one, and in a payload written before this field. Never a gain read off the pixels: that is
-    /// [`ChannelMeasurement::estimated_gain_e_per_unit`].
+    /// The gain the frame was measured with when it was STATED in the unit of the file itself, in e- per unit of its samples
+    /// (per 65535 counts on a frame of whole numbers, as [`ChannelMeasurement::noise`] is): the caller's, the header's
+    /// [`GAIN_CARD`], or the `EGAIN` of a frame of whole numbers. `None` without one, and in a payload written before this
+    /// field. A float light's `EGAIN` alone and a gain read off the pixels are
+    /// [`ChannelMeasurement::uncertain_gain_e_per_unit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain_e_per_unit: Option<f64>,
 }
@@ -854,7 +858,7 @@ fn channel_of(
         streak_cover: m.streak_cover,
         rings: m.rings,
         ring_tested: m.ring_tested,
-        estimated_gain_e_per_unit: m.gain.filter(|_| m.gain_source != sm::GainSource::Stated).map(|g| g * s),
+        uncertain_gain_e_per_unit: m.gain.filter(|_| m.gain_source != sm::GainSource::Stated).map(|g| g * s),
         timings: MeasureTimings::default(),
     }
 }
@@ -1037,7 +1041,7 @@ pub fn measure_frame_full(
     let n = reader.channels();
     // What the file is: the camera's counts (an integer sample format) or a calibrated plane (a float one). A frame
     // starloom calibrated is always float, so a calibrated mosaic never meets a raw domain.
-    let (domain, raw) = file_domain(path, &reader, gain)?;
+    let (domain, raw, bare_egain) = file_domain(path, &reader, gain)?;
     // An integer file is the camera's own counts: the calibrated mosaic (a float plane in unit-range units) is not the
     // file's domain, so the file's own read decides (its green sites if it is a Bayer file, else its plane 1 or only
     // plane) and the mosaic is left unread, said once.
@@ -1144,7 +1148,7 @@ pub fn measure_frame_full(
                 None => read(plane),
             }
         })?;
-    Ok(assemble_frame(path, opts, w, h, planes, &read_ms, start.elapsed()))
+    Ok(assemble_frame(path, bare_egain, w, h, planes, &read_ms, start.elapsed()))
 }
 
 /// Plane `p` of a raw file: a mono file's plane, a mosaic's (its green sites are read from the same samples) or a colour
@@ -1169,16 +1173,22 @@ fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
 ///   the data's units (e- per ADU of the 16-bit camera times 65535 per unit).
 ///
 /// The host's gain wins when given, in either domain (e- per ADU for a raw file, per calibrated unit for a float one).
+///
+/// The last item is whether the gain is such an `EGAIN` alone, which is not stated in the file's own unit
+/// ([`ChannelMeasurement::uncertain_gain_e_per_unit`]).
 pub(crate) fn file_domain(
     path: &Path,
     reader: &PlaneReader,
     gain: Option<f64>,
-) -> Result<(sm::Domain, Option<sm::raw::RawFrame>), IntegrationError> {
+) -> Result<(sm::Domain, Option<sm::raw::RawFrame>, bool), IntegrationError> {
     use astroimage::stored::SampleKind;
     match reader.kind() {
         SampleKind::F32Be { .. } | SampleKind::F64Be { .. } | SampleKind::F32Le => {
-            let gain_e_per_unit = gain.or_else(|| header_gain_per_unit(path));
-            Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None))
+            let (gain_e_per_unit, bare_egain) = match gain {
+                Some(_) => (gain, false),
+                None => header_gain_per_unit(path).map_or((None, false), |(g, bare)| (Some(g), bare)),
+            };
+            Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None, bare_egain))
         }
         SampleKind::U8 { .. } | SampleKind::I16Be { .. } | SampleKind::I32Be { .. } => {
             let mut frame = sm::raw::read_raw_frame(path).map_err(|e| {
@@ -1188,18 +1198,20 @@ pub(crate) fn file_domain(
             if let (Some(g), sm::Domain::RawAdu { gain_e_per_adu, .. }) = (gain, &mut frame.domain) {
                 *gain_e_per_adu = Some(g);
             }
-            Ok((frame.domain, Some(frame)))
+            Ok((frame.domain, Some(frame), false))
         }
     }
 }
 
-/// A float file's stated gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the
-/// header has neither, is unreadable (logged) or the figure is not positive.
-fn header_gain_per_unit(path: &Path) -> Option<f64> {
+/// A float file's gain by its header, in e- per calibrated unit, and whether it is the camera's `EGAIN` alone:
+/// [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the header has neither, is unreadable (logged) or the figure is
+/// not positive.
+fn header_gain_per_unit(path: &Path) -> Option<(f64, bool)> {
     match astroimage::header::read_header_key_map(path) {
         Ok(map) => {
             let stated = |key| map.number(key).filter(|g| g.is_finite() && *g > 0.0);
-            stated(GAIN_CARD).or_else(|| stated("EGAIN").map(|g| g * f64::from(ADU_SCALE)))
+            let bare = || stated("EGAIN").map(|g| (g * f64::from(ADU_SCALE), true));
+            stated(GAIN_CARD).map(|g| (g, false)).or_else(bare)
         }
         Err(e) => {
             warn!(path = %path.display(), error = %format!("{e:#}"), "measure: the header could not be read; no stated gain");
@@ -1253,10 +1265,10 @@ fn read_guarded(
 
 
 /// The measured planes as the frame's [`FrameMeasurement`] and its one list of fits, with the frame adapter's per-plane
-/// log line (`"frame plane measured"`).
+/// log line (`"frame plane measured"`). `bare_egain` = the gain it was measured with is no stated one ([`file_domain`]).
 fn assemble_frame(
     path: &Path,
-    _opts: &MeasureOptions,
+    bare_egain: bool,
     w: usize,
     h: usize,
     planes: Vec<MeasuredPlane>,
@@ -1287,9 +1299,13 @@ fn assemble_frame(
             duration_ms = measured.wall_ms,
             "frame plane measured"
         );
+        let stated = pm.gain.filter(|_| pm.gain_source == sm::GainSource::Stated).map(|g| g * f64::from(ADU_SCALE));
+        if bare_egain {
+            m.uncertain_gain_e_per_unit = stated;
+        }
         if plane == 0 {
             list = pm.fits;
-            gain_e_per_unit = pm.gain.filter(|_| pm.gain_source == sm::GainSource::Stated).map(|g| g * f64::from(ADU_SCALE));
+            gain_e_per_unit = stated.filter(|_| !bare_egain);
         }
         channels.push(m);
     }
@@ -1841,7 +1857,8 @@ mod tests {
         let raw = dir.path().join("raw16.fits");
         write_u16_fits(&raw, 64, 64, &adu, &[("EGAIN", "0.25")]);
         let reader = PlaneReader::open(&raw).unwrap();
-        let (domain, frame) = file_domain(&raw, &reader, None).unwrap();
+        let (domain, frame, bare) = file_domain(&raw, &reader, None).unwrap();
+        assert!(!bare, "whole numbers show their shift");
         assert!(frame.is_some(), "the module's reader gave the plane");
         match domain {
             sm::Domain::RawAdu { gain_e_per_adu, .. } => assert_eq!(gain_e_per_adu, Some(0.25), "the header's EGAIN"),
@@ -1856,22 +1873,19 @@ mod tests {
         let cards = vec![crate::fits_writer::Card::new("EGAIN", crate::fits_writer::CardValue::Real(0.25)).unwrap()];
         crate::fits_writer::write_fits_f32(&float, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
         let reader = PlaneReader::open(&float).unwrap();
-        let (domain, frame) = file_domain(&float, &reader, None).unwrap();
+        let (domain, frame, bare) = file_domain(&float, &reader, None).unwrap();
+        assert!(bare, "the camera's figure, not the file's");
         assert!(frame.is_none());
         assert_eq!(domain, sm::Domain::Calibrated { gain_e_per_unit: Some(0.25 * ADU_SCALE as f64), ceiling: None });
-        assert_eq!(
-            file_domain(&float, &reader, Some(7.0)).unwrap().0,
-            sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }
-        );
+        let (domain, _, bare) = file_domain(&float, &reader, Some(7.0)).unwrap();
+        assert_eq!((domain, bare), (sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }, false));
         // `SLM_GAIN` is e- per 1.0 of the file, read before the camera's `EGAIN`.
         let cards = ["EGAIN", "SLM_GAIN"]
             .map(|k| crate::fits_writer::Card::new(k, crate::fits_writer::CardValue::Real(4096.0)).unwrap());
         crate::fits_writer::write_fits_f32(&float, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
         let reader = PlaneReader::open(&float).unwrap();
-        assert_eq!(
-            file_domain(&float, &reader, None).unwrap().0,
-            sm::Domain::Calibrated { gain_e_per_unit: Some(4096.0), ceiling: None }
-        );
+        let (domain, _, bare) = file_domain(&float, &reader, None).unwrap();
+        assert_eq!((domain, bare), (sm::Domain::Calibrated { gain_e_per_unit: Some(4096.0), ceiling: None }, false));
     }
 
     /// A calibrated file's ceiling is its `SLM_CEIL` card, in the file's unit; another program's card states nothing,
@@ -1915,12 +1929,13 @@ mod tests {
         assert_eq!(got.channels[0].fwhm_px.map(f64::to_bits), m.frame.fwhm_px.map(f64::to_bits));
         assert!(m.gain.is_some(), "premise: the module read a gain off the pixels");
         let kept = m.gain.map(|g| g * 65_535.0);
-        assert_eq!((got.gain_e_per_unit, got.channels[0].estimated_gain_e_per_unit), (None, kept), "in a stated gain's unit");
+        assert_eq!((got.gain_e_per_unit, got.channels[0].uncertain_gain_e_per_unit), (None, kept), "in a stated gain's unit");
     }
 
-    /// Athenaeum issue #155: a gain read off the pixels is never written as a stated one, nor beside one.
+    /// Athenaeum issue #155: a gain read off the pixels, or a float light's `EGAIN` alone, is never written as a stated one,
+    /// nor beside one. The `EGAIN` measures the frame as a stated gain of its size does.
     #[test]
-    fn an_estimated_gain_is_kept_apart_from_a_stated_one() {
+    fn an_uncertain_gain_is_kept_apart_from_a_stated_one() {
         use crate::fits_writer::{write_fits_f32, Card, CardValue};
         let (field, w, h) = fixture_field(21, 1.0, 0.002);
         let dir = tempfile::tempdir().unwrap();
@@ -1932,12 +1947,22 @@ mod tests {
         let none = measured("none.fits", &[]);
         let c = &none.channels[0];
         assert_eq!(none.gain_e_per_unit, None);
-        let read = c.estimated_gain_e_per_unit.expect("a sky and a noise give one");
+        let read = c.uncertain_gain_e_per_unit.expect("a sky and a noise give one");
         assert!((read / (c.median / (c.noise * c.noise)) - 1.0).abs() < 1e-9, "the sky over its variance: {read}");
-        let stated = measured("stated.fits", &[Card::new("EGAIN", CardValue::Real(0.5)).unwrap()]);
-        assert_eq!((stated.gain_e_per_unit, stated.channels[0].estimated_gain_e_per_unit), (Some(32_767.5), None));
+        let card = |key: &str, gain: f64| [Card::new(key, CardValue::Real(gain)).unwrap()];
+        let stated = measured("stated.fits", &card("SLM_GAIN", 32_767.5));
+        assert_eq!((stated.gain_e_per_unit, stated.channels[0].uncertain_gain_e_per_unit), (Some(32_767.5), None));
+        let bare = measured("bare.fits", &card("EGAIN", 0.5));
+        assert_eq!((bare.gain_e_per_unit, bare.channels[0].uncertain_gain_e_per_unit), (None, Some(32_767.5)));
+        let figures = |m: &FrameMeasurement| {
+            let mut c = m.channels[0].clone();
+            c.uncertain_gain_e_per_unit = None;
+            serde_json::to_string(&c).unwrap()
+        };
+        assert_eq!(figures(&bare), figures(&stated), "no figure depends on where the gain was found");
+        assert_ne!(figures(&bare), figures(&none), "premise: the figures read the gain");
         let text = serde_json::to_string(&stated).unwrap();
-        assert!(text.contains("\"gainEPerUnit\"") && !text.contains("estimatedGainEPerUnit"), "{text}");
+        assert!(text.contains("\"gainEPerUnit\"") && !text.contains("uncertainGainEPerUnit"), "{text}");
     }
 
     /// Task 11x B6: an INTEGER three-plane file is measured, not refused: its star list is plane 1's with the module's

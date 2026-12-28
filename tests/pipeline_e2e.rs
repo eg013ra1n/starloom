@@ -1227,7 +1227,7 @@ fn frames_without_gain_get_one_warning_and_gain_changes_snr() {
     let c = cfg();
     let gain_warnings = |env: &Env| env.progress.all().iter().filter(|w| w.contains("--gain")).count();
 
-    // Two frames with neither card state no gain: one warning.
+    // Two frames without a card state no gain: one warning.
     let plain = star_frames(&tmp.path().join("plain"), 2, &[]);
     let env = Env::new();
     let work_a = tmp.path().join("work_a");
@@ -1260,12 +1260,13 @@ fn frames_without_gain_get_one_warning_and_gain_changes_snr() {
     let from_header = stars_column(&work_c.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
     assert_eq!(from_header, given, "EGAIN 2 x SLM_CSCL 0.25 = 0.5");
 
-    // EGAIN alone is a stated gain too, e- per ADU of a 16-bit camera: the measurement reads it, and nothing is warned of.
+    // EGAIN alone on a float frame is the camera's, not the file's: the measurement reads it, as an uncertain one, and says so.
     let another = star_frames(&tmp.path().join("another"), 2, &[real_card("EGAIN", 2.0)]);
     let env = Env::new();
     let d = measure(&env.ctx(&tmp.path().join("work_d")), &c, &another, None, true).unwrap();
-    assert_eq!(d.frames[0].measurement.as_ref().unwrap().gain_e_per_unit, Some(2.0 * 65_535.0));
-    assert_eq!(gain_warnings(&env), 0, "{:?}", env.progress.all());
+    let m = d.frames[0].measurement.as_ref().unwrap();
+    assert_eq!((m.gain_e_per_unit, m.channels[0].uncertain_gain_e_per_unit), (None, Some(2.0 * 65_535.0)));
+    assert_eq!(gain_warnings(&env), 1, "{:?}", env.progress.all());
 }
 
 #[test]

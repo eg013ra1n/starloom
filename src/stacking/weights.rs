@@ -1140,7 +1140,7 @@ mod tests {
                     streak_cover: 0.0,
                     rings: None,
                     ring_tested: None,
-                    estimated_gain_e_per_unit: None,
+                    uncertain_gain_e_per_unit: None,
                     timings: MeasureTimings::default(),
                 })
                 .collect(),

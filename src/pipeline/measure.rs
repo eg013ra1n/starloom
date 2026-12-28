@@ -428,7 +428,7 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 /// order (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
 /// `gain` is `--gain`, for every frame: e- per calibrated unit of a float file, e- per ADU of an integer one. Without it a frame's gain is
-/// `SLM_GAIN`, else `EGAIN`, from its header, and a run with frames that have neither says so once.
+/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have neither says so once.
 /// `stars_csv` adds a CSV of every accepted star per plane.
 ///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
@@ -677,13 +677,13 @@ fn build(
         bail!("no frame could be measured: {}", reasons.join("; "));
     }
 
-    // The gain each frame was measured with, not the header's cards: the measurement reads more of them than [`header_gain`].
+    // By the gain each frame was measured with: a frame of whole numbers states it by EGAIN alone, unknown to [`header_gain`].
     let measured: Vec<&FrameMeasurement> = report.frames.iter().filter_map(|f| f.measurement.as_ref()).collect();
     let unstated = measured.iter().filter(|m| m.gain_e_per_unit.is_none()).count();
     if unstated > 0 {
         warn(&format!(
-            "{unstated} of {} frames state no gain (neither SLM_GAIN nor EGAIN is in their headers), so it was estimated from \
-             their pixels where they allow it; give --gain to state it",
+            "{unstated} of {} frames state no gain in their own unit (SLM_GAIN, or EGAIN with SLM_CSCL), so they were measured \
+             with an uncertain one (EGAIN alone, else estimated from the pixels); give --gain to state it",
             measured.len()
         ));
     }
@@ -1350,7 +1350,7 @@ mod tests {
             }
             assert_eq!(header_gain(path), None, "{}: a raw light has no SLM_CSCL", cells[label]);
             let reader = crate::integration::plane_reader::PlaneReader::open(path).unwrap();
-            let (domain, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
+            let (domain, _, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
             let host = domain.gain_e_per_working_adu();
             // the record holds the header's `EGAIN`; a camera written shifted into 16 bits is read in the file's ADU
             let shift = astroimage::scale::of_path(path).unwrap().scale.shift;

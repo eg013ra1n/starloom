@@ -1288,10 +1288,11 @@ fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
 /// limits, so it loses a sample only where both would cut it. The model takes all that a sample stands off by for noise or
 /// for the seeing, so what it is not told of cuts sound samples, the more the brighter the light.
 ///
-/// A guess is not knowledge: a gain read off the pixels, or a level taken from the sky, does not count.
+/// A guess is not knowledge: a gain read off the pixels, or a scale taken from the sky, does not count.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Known {
-    /// The gain is a stated one: the photon noise of the light above the sky.
+    /// The gain is stated in the unit of the file itself: the photon noise of the light above the sky. A float light's
+    /// `EGAIN` alone is not ([`ChannelMeasurement::uncertain_gain_e_per_unit`]).
     gain: bool,
     /// The frames are compared by the stars' light: the rejection normalizes them by their local grids, and every frame
     /// has one ([`locally_normalized`]). A pair for the whole frame takes its scale from the sky, so a nebula keeps the
@@ -1327,8 +1328,8 @@ fn fwhm_on_the_grid(frame: &StackFrame, p: usize) -> Option<f64> {
 }
 
 /// What noise the samples of plane `p` are expected to have ([`Rejection::ExpectedNoise`]), from the frames'
-/// measurements, and which of the frames it judges alone ([`Known`]). A frame without a stated gain takes the one Measure
-/// read off its pixels, or none (the sky's noise alone) where there is none.
+/// measurements, and which of the frames it judges alone ([`Known`]). A frame without a stated gain takes the uncertain one
+/// it was measured with, or none (the sky's noise alone) where there is none.
 ///
 /// `in_counts[k]` = frame `frame_indices[k]` is stacked in the camera's counts ([`RegisteredSource::in_counts`]). Measure
 /// gives such a frame's sky in counts as well, but its noise and its gain per 65535 of them, as a float frame's; here they
@@ -1341,7 +1342,7 @@ fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], in_counts: &[b
         FrameNoise {
             sky: c.median as f32,
             noise: (c.noise * unit) as f32,
-            per_light: m.gain_e_per_unit.or(c.estimated_gain_e_per_unit).map_or(0.0, |g| unit / g) as f32,
+            per_light: m.gain_e_per_unit.or(c.uncertain_gain_e_per_unit).map_or(0.0, |g| unit / g) as f32,
             percentile: (!known.all()).then_some((PERCENTILE.0 as f32, PERCENTILE.1 as f32)),
             fwhm: fwhm_on_the_grid(&frames[i], p).map(|w| w as f32),
         }
@@ -2751,7 +2752,7 @@ mod tests {
                 .map(|(k, u)| (level(k) + offset + u * (level(k) + 9.0).sqrt()) / 65_535.0)
                 .collect();
             let path = dir.join(format!("nebula{i}-{sky}-{light}-{offset}-{stated}.fits"));
-            let gain = [Card::new("EGAIN", CardValue::Real(1.0)).unwrap()];
+            let gain = [Card::new("SLM_GAIN", CardValue::Real(65_535.0)).unwrap()];
             write_fits_f32(&path, NEBULA_SIDE, NEBULA_SIDE, 1, &data, if stated { &gain } else { &[] }).unwrap();
             let measurement = measured_with_fwhm(&path);
             StackFrame {
@@ -2860,7 +2861,7 @@ mod tests {
             };
             let counts: Vec<f32> = level.iter().enumerate().map(count).collect();
             let path = dir.join(format!("numbers{i}-{bitpix}-{stated}-{plant}.fits"));
-            let gain = [Card::new("EGAIN", CardValue::Real(1.0)).unwrap()];
+            let gain = [Card::new("SLM_GAIN", CardValue::Real(65_535.0)).unwrap()];
             if bitpix == -32 {
                 let unit: Vec<f32> = counts.iter().map(|v| v / 65_535.0).collect();
                 write_fits_f32(&path, NEBULA_SIDE, NEBULA_SIDE, 1, &unit, if stated { &gain } else { &[] }).unwrap();
@@ -2935,7 +2936,7 @@ mod tests {
                     assert!(frames.iter().all(|f| f.measurement.gain_e_per_unit.is_none()), "premise: no frame states a gain");
                     let (nebula, sky) = nebula_and_sky_cut(&stack_nebula(&frames, RejectionChoice::Auto), n);
                     assert!(nebula < 0.005 && sky < 0.005, "BITPIX {bitpix}, {n} frames of {levels:?}: {nebula} of the nebula, {sky} of the sky cut");
-                    frames.iter().map(|f| f.measurement.channels[0].estimated_gain_e_per_unit.expect("a gain read off it")).collect()
+                    frames.iter().map(|f| f.measurement.channels[0].uncertain_gain_e_per_unit.expect("a gain read off it")).collect()
                 };
                 let (floats, counts, wide) = (read(-32), read(16), read(32));
                 for (f, c) in floats.iter().zip(&counts).chain(floats.iter().zip(&wide)) {
@@ -2960,7 +2961,7 @@ mod tests {
         let mut frames = nebula_frames(dir.path(), 5, (50.0, 3000.0, 0.0), true);
         for f in &frames {
             assert_eq!(f.measurement.gain_e_per_unit, Some(65_535.0));
-            assert_eq!(f.measurement.channels[0].estimated_gain_e_per_unit, None, "a stated gain leaves no estimate");
+            assert_eq!(f.measurement.channels[0].uncertain_gain_e_per_unit, None, "a stated gain leaves no estimate");
         }
         let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], true, 0);
         for (noise, f) in model.frames.iter().zip(&frames) {
@@ -2972,7 +2973,7 @@ mod tests {
         let (nebula, sky) = nebula_and_sky_cut(&out, 5);
         assert!(nebula < 0.005 && sky < 0.005 && nebula + sky > 0.0, "{nebula} {sky}");
         for f in &mut frames {
-            f.measurement.channels[0].estimated_gain_e_per_unit = Some(1.0);
+            f.measurement.channels[0].uncertain_gain_e_per_unit = Some(1.0);
         }
         assert_eq!(bits(&stack_nebula(&frames, RejectionChoice::Auto)), bits(&out));
     }
@@ -2986,7 +2987,7 @@ mod tests {
         for f in &mut frames {
             let mut old = serde_json::to_value(&f.measurement).unwrap();
             assert!(old.as_object_mut().unwrap().remove("gainEPerUnit").is_some(), "premise: the field is written now");
-            assert!(old["channels"][0].get("estimatedGainEPerUnit").is_none(), "{old}");
+            assert!(old["channels"][0].get("uncertainGainEPerUnit").is_none(), "{old}");
             f.measurement = serde_json::from_value(old).unwrap();
         }
         let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], true, 0);
@@ -3106,6 +3107,28 @@ mod tests {
             for (fact, n) in [("FWHM", without_fwhm), ("gain", without_gain)] {
                 assert!(if stays { n <= 4.0 } else { n >= 20.0 }, "{n} of 28 cut, frame {i} without a {fact}");
             }
+        }
+    }
+
+    /// Issue #155: a float light that another program calibrated keeps the camera's `EGAIN` and has lost the shift the raw
+    /// values were stored with, so the figure is up to 16 times too high. It is no gain in the file's own unit: with every
+    /// frame normalized and measured the nebula and the sky keep their samples, and the log counts the frames.
+    #[test]
+    fn a_bare_egain_on_a_float_light_is_no_known_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        for levels in [(100.0, 300.0, 0.0), (100.0, 3000.0, 0.0)] {
+            let mut frames = nebula_frames(dir.path(), 5, levels, false);
+            for (i, f) in frames.iter_mut().enumerate() {
+                let data = crate::integration::plane_reader::PlaneReader::open(&f.path).unwrap().read_plane(0).unwrap();
+                f.path = dir.path().join(format!("bare{i}-{}.fits", levels.1));
+                let card = [Card::new("EGAIN", CardValue::Real(16.0)).unwrap()];
+                write_fits_f32(&f.path, NEBULA_SIDE, NEBULA_SIDE, 1, &data, &card).unwrap();
+                f.measurement = measured_with_fwhm(&f.path);
+            }
+            let (out, log) = crate::test_support::capture_logs(|| stack_nebula(&frames, RejectionChoice::Auto));
+            let (nebula, sky) = nebula_and_sky_cut(&out, 5);
+            assert!(nebula < 0.005 && sky < 0.005, "{levels:?}: {nebula} of the nebula, {sky} of the sky cut");
+            assert!(log.contains("no_stated_gain=5 no_local_normalization=0 no_fwhm=0"), "{log}");
         }
     }
 
