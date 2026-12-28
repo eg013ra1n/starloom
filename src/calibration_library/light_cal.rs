@@ -302,6 +302,19 @@ impl LightCalOutcome {
         cards.extend(scale_cards(egain.zip(self.gain_factor).map(|(e, k)| e * k), self.ceiling)?);
         Ok(())
     }
+
+    /// States in `cards` the gain measured from the light's night, `gain` in e- per ADU of the raw file (the pairs of
+    /// [`night_pairs`](crate::calibration_library::night_pairs)), as [`GAIN_CARD`] with a comment that says so. Call it
+    /// after [`Self::apply_to_cards`]: a gain the light states stays, and so does the header of an output whose unit is not
+    /// the light's.
+    pub fn apply_measured_gain(&self, cards: &mut Vec<Card>, gain: f64) -> Result<(), crate::fits_writer::FitsWriteError> {
+        if self.gain_factor.is_some() && !cards.iter().any(|c| c.keyword == GAIN_CARD) {
+            // the file's ADU, not the sensor's: the divisor alone, no shift
+            let card = Card::new(GAIN_CARD, CardValue::Real(gain * self.scale_divisor))?;
+            cards.push(card.with_comment("e- per 1.0 of this file, measured"));
+        }
+        Ok(())
+    }
 }
 
 /// The cards that state a float file's scale: [`GAIN_CARD`] (e- per 1.0 of the file) for a finite positive `gain`, and

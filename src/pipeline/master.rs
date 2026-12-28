@@ -30,7 +30,7 @@ use crate::calibration_library::light_cal::preload_master_plane;
 use crate::integration::engine::{frame_scale, integrate_bias_like, integrate_flat, EngineProgress, FlatPrecal};
 use crate::integration::io_policy::IoPolicy;
 use crate::integration::recipe::resolve_recipe;
-use crate::pipeline::cards::{common_cards, SLM_N, SLM_REC, SLM_TMAX, SLM_TMIN};
+use crate::pipeline::cards::{card_with_optional_comment, common_cards, SLM_N, SLM_REC, SLM_TMAX, SLM_TMIN};
 use crate::pipeline::config::config_hash;
 use crate::pipeline::formats::TMP_DIR;
 use crate::pipeline::inputs::{parse_date_obs, FlatPrecalSource};
@@ -280,7 +280,7 @@ impl Consolidated {
 }
 
 fn card(keyword: &str, value: CardValue, comment: &str) -> Result<Card> {
-    Ok(Card::new(keyword, value)?.with_comment(comment))
+    card_with_optional_comment(keyword, value, comment)
 }
 
 /// The recipe as `SLM_REC` spells it: exactly what Athenaeum writes in its recipe card (`ATH_REJ`), the recipe's own

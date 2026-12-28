@@ -3,7 +3,8 @@
 //! compile-time constant. Parallelism: rayon over the pixels of the current band via the shared image pool.
 
 use super::banded::{BandPlanes, BandSource, SampleScale, ScaleFeed, Told};
-use super::combine::{self, combine_pixel, IntegrationRecipe};
+use super::combine::{self, combine_pixel, IntegrationRecipe, Rejection};
+use super::expected_noise::{self, ExpectedNoise, RowLimits, RowPair};
 use super::io_policy::IoPolicy;
 use super::registered_source::RegisteredSource;
 use super::source::{FrameSource, RejectionBitSink, RejectionBitSource};
@@ -565,6 +566,9 @@ fn run_banded<S: FrameSource + ?Sized>(
     io: IoPolicy,
 ) -> Result<IntegrationOutput, IntegrationError> {
     use rayon::prelude::*;
+    if matches!(recipe.rejection, Rejection::ExpectedNoise { .. }) {
+        return Err(IntegrationError::BadInput("calibration frames cannot be rejected by expected noise".into()));
+    }
     let (w, h, n) = (src.width(), src.height(), src.frame_count());
     let mut out = vec![0f32; w * h];
     let rejected = AtomicUsize::new(0);
@@ -887,6 +891,9 @@ pub struct StackParams<'a, 'f> {
     /// A pixel no frame covers is NaN instead of 0.0 (a project's LN reference on its grid). Implies the count. A
     /// pixel whose finite samples were all range-rejected is covered and stays 0.0.
     pub empty_as_nan: bool,
+    /// What noise each frame's samples are expected to have: given exactly when the recipe rejects by it
+    /// ([`Rejection::ExpectedNoise`]).
+    pub noise: Option<&'a ExpectedNoise>,
 }
 
 /// `base.rejected_fraction` counts ALGORITHM rejections only, exactly like
@@ -1072,6 +1079,21 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
             pos[i] = Some(k);
         }
         pos
+    };
+    let expected_noise = match (recipe.rejection, params.noise) {
+        (Rejection::ExpectedNoise { sigma_low, sigma_high }, Some(model)) if model.frames.len() == n => {
+            let grids = if params.local_for_rejection { local_factories.as_slice() } else { &[] };
+            let range = (params.range_low, params.range_high);
+            let factor = model.factor(src, params.rejection, grids, range, io.read_concurrency, cancel)?;
+            tracing::debug!(noise_factor = factor, star_reach = model.star_reach, "expected noise compared with the frames");
+            Some((model, (sigma_low as f32, sigma_high as f32), factor))
+        }
+        (Rejection::ExpectedNoise { .. }, _) => {
+            return Err(IntegrationError::BadInput(format!(
+                "the rejection by expected noise needs the noise of all {n} frames"
+            )));
+        }
+        _ => None,
     };
     let mut out = vec![0f32; w * h];
     let rejected = AtomicUsize::new(0);
@@ -1268,6 +1290,31 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
                         *slot = src.forced_row(i, y_abs);
                     }
                 }
+                // The rejection by expected noise reads the row's medians before any pixel of it is judged: a star's
+                // light is told by its height over the row around it. `None` for every other rejection.
+                let mut row_pairs: Vec<RowPair<'_>> = Vec::new();
+                let mut limits: Vec<(f32, f32)> = Vec::new();
+                let row_limits = expected_noise.map(|(model, sigmas, factor)| {
+                    limits.resize(n, (0.0, 0.0));
+                    row_pairs.extend((0..n).map(|i| match local_pos_by_frame[i] {
+                        Some(k) if params.local_for_rejection => RowPair::Local(&local_state[k].2, &local_state[k].3),
+                        _ => RowPair::Same(params.rejection[i]),
+                    }));
+                    let mut rows = vec![0f32; n * width];
+                    planes.decode_row_into(row_in_band, &mut rows);
+                    let range = (params.range_low, params.range_high);
+                    for (i, row) in rows.chunks_exact_mut(width).enumerate() {
+                        if range != (None, None) {
+                            row.iter_mut().filter(|raw| !expected_noise::in_range(**raw, range)).for_each(|raw| *raw = f32::NAN);
+                        }
+                        if let Some(words) = forced_rows.get(i).copied().flatten() {
+                            let forced = |x: usize| (words[x / 64] >> (x % 64)) & 1 != 0;
+                            row.iter_mut().enumerate().filter(|(x, _)| forced(*x)).for_each(|(_, raw)| *raw = f32::NAN);
+                        }
+                        row_pairs[i].apply(row);
+                    }
+                    RowLimits::new(model, factor, sigmas, &rows, &row_pairs)
+                });
                 for (x, out_px) in out_row.iter_mut().enumerate() {
                     work.clear();
                     combine::mask_clear(&mut mask);
@@ -1456,14 +1503,30 @@ pub fn integrate_stack<'p, 'f, S: FrameSource + ?Sized>(
                             }
                         }
                     } else {
-                        let (val, rej_count, work_sorted) = combine::combine_pixel_weighted(
-                            &mut work,
-                            &out_vals,
-                            params.weights,
-                            recipe,
-                            &mut mask,
-                            &mut scratch,
-                        );
+                        let (val, rej_count, work_sorted) = if let Some(row) = &row_limits {
+                            if !row.is_quiet(x) {
+                                row.at(x, &work, &row_pairs, &mut limits);
+                            }
+                            combine::combine_pixel_within(
+                                &mut work,
+                                row.centre(x),
+                                (!row.is_quiet(x)).then_some(limits.as_slice()),
+                                &out_vals,
+                                params.weights,
+                                recipe.combination,
+                                &mut mask,
+                                &mut scratch,
+                            )
+                        } else {
+                            combine::combine_pixel_weighted(
+                                &mut work,
+                                &out_vals,
+                                params.weights,
+                                recipe,
+                                &mut mask,
+                                &mut scratch,
+                            )
+                        };
                         // Perf tier A Task 0: this thread's iteration/
                         // evaluation counts for exactly this pixel stack —
                         // zero for every rejection algorithm but
@@ -1752,6 +1815,7 @@ pub fn integrate_registered(
         forced_rejection: None,
         coverage: false,
         empty_as_nan: false,
+        noise: None,
     };
     Ok(integrate_stack(src, &params, recipe, pool, cancel, progress, io)?.base)
 }
@@ -2907,6 +2971,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let progress = EngineProgress { on_band: &nop(), on_combine: &nop() };
         // sigma_high 1.0, not the brief's 2.0 (measured deviation, Task 3):
@@ -2974,6 +3039,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let stack = integrate_stack(&src, &params, recipe, &pool(), &AtomicBool::new(false),
             EngineProgress { on_band: &nop(), on_combine: &nop() }, io(1 << 20)).unwrap();
@@ -3015,7 +3081,7 @@ mod tests {
                 range_low: Some(0.0), range_high: None, rejection_maps: true,
                 local: None, local_for_rejection: false, local_for_output: false,
                 rejection_bits: None, forced_rejection: None,
-                coverage, empty_as_nan: false,
+                coverage, empty_as_nan: false, noise: None,
             };
             integrate_stack(&src, &params, recipe, &pool(), &AtomicBool::new(false),
                 EngineProgress { on_band: &nop(), on_combine: &nop() }, io(1 << 20)).unwrap()
@@ -3078,7 +3144,7 @@ mod tests {
                 range_low: Some(0.0), range_high: None, rejection_maps: false,
                 local: None, local_for_rejection: false, local_for_output: false,
                 rejection_bits: None, forced_rejection: None,
-                coverage: false, empty_as_nan,
+                coverage: false, empty_as_nan, noise: None,
             };
             integrate_stack(&src, &params, recipe, &pool(), &AtomicBool::new(false),
                 EngineProgress { on_band: &nop(), on_combine: &nop() }, io(1 << 20)).unwrap()
@@ -3127,7 +3193,7 @@ mod tests {
             range_low: None, range_high: None, rejection_maps: false,
             local: None, local_for_rejection: false, local_for_output: false,
             rejection_bits: None, forced_rejection: None,
-            coverage: true, empty_as_nan: true,
+            coverage: true, empty_as_nan: true, noise: None,
         };
         let out = integrate_stack(&src, &params, IntegrationRecipe::average(Rejection::None), &pool(),
             &AtomicBool::new(false), EngineProgress { on_band: &nop(), on_combine: &nop() }, io(4096)).unwrap();
@@ -3174,6 +3240,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out = integrate_stack(
             &src,
@@ -3226,6 +3293,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out = integrate_stack(
             &src,
@@ -3312,6 +3380,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         // budget: `per_row_bytes` for 2 f32 frames at width 16 is
         // 2*16*4 + 16*8 = 256; 2_000 / 256 -> 7-row bands, so 12 rows run
@@ -3369,6 +3438,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let worker_pool = pool();
         let threads = worker_pool.current_num_threads() as u32;
@@ -3459,6 +3529,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out_global = integrate_stack(
             &src,
@@ -3510,6 +3581,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out_local = integrate_stack(
             &src,
@@ -3623,6 +3695,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out_none = integrate_stack(
             &src,
@@ -3784,6 +3857,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out = integrate_stack(
             &src,
@@ -3905,6 +3979,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out_none = integrate_stack(
             &src,
@@ -4006,6 +4081,7 @@ mod tests {
             forced_rejection: Some(&forced),
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out = integrate_stack(
             &src,
@@ -4120,6 +4196,7 @@ mod tests {
             forced_rejection: Some(&forced),
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         integrate_stack(
             &src,
@@ -4166,6 +4243,7 @@ mod tests {
             forced_rejection: Some(&forced),
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let out = integrate_stack(
             &src,
@@ -4213,6 +4291,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let run = |params: &StackParams<'_, '_>| {
             integrate_stack(

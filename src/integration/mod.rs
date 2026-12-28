@@ -6,6 +6,7 @@ pub mod banded;
 pub mod cfa;
 pub mod combine;
 pub mod engine;
+pub mod expected_noise;
 pub mod io_policy;
 pub mod plane_reader;
 pub mod recipe;

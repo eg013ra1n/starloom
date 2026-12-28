@@ -133,7 +133,8 @@ fn number_as_written(map: &HeaderKeyMap, key: &str) -> Option<f64> {
 }
 
 /// A calibrated frame's gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` times `SLM_CSCL` (P2-R7), when the
-/// cards are present and the figure is a positive number; otherwise none, and the SNR has no shot term. An unreadable header is logged and gives none.
+/// cards are present and the figure is a positive number; otherwise none, and the measurement looks for a gain itself. An unreadable
+/// header is logged and gives none.
 fn header_gain(path: &Path) -> Option<f64> {
     let map = match read_header_key_map(path) {
         Ok(map) => map,
@@ -145,7 +146,7 @@ fn header_gain(path: &Path) -> Option<f64> {
     let gain = number_as_written(&map, GAIN_CARD)
         .or_else(|| number_as_written(&map, "EGAIN").zip(slm_cscl(&map)).map(|(egain, cscl)| egain * cscl));
     if gain.is_none() {
-        tracing::debug!(path = %path.display(), "snr: no gain in the header; the shot term is omitted");
+        tracing::debug!(path = %path.display(), "snr: neither SLM_GAIN nor EGAIN with SLM_CSCL in the header; the measurement looks for the gain itself");
     }
     gain.filter(|g| g.is_finite() && *g > 0.0)
 }
@@ -427,7 +428,7 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 /// order (`DATE-OBS` of the raw light, then input position), and the manifest entry records that order.
 ///
 /// `gain` is `--gain`, for every frame: e- per calibrated unit of a float file, e- per ADU of an integer one. Without it a frame's gain is
-/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have none says so once.
+/// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have neither says so once.
 /// `stars_csv` adds a CSV of every accepted star per plane.
 ///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
@@ -524,16 +525,6 @@ fn run(
         warn(&format!("{}: {reason}; the frame is excluded", m.file.display()));
     }
     let measurable: Vec<usize> = (0..members.len()).filter(|&i| members[i].unreadable.is_none()).collect();
-    if gain.is_none() {
-        let missing = measurable.iter().filter(|&&i| members[i].gain.is_none()).count();
-        if missing > 0 {
-            warn(&format!(
-                "{missing} of {} frames have no gain (neither SLM_GAIN nor EGAIN with SLM_CSCL is in their headers), so their SNR has no \
-                 shot term; give --gain to set one",
-                measurable.len()
-            ));
-        }
-    }
 
     let final_dir = measure_dir(work);
     let part_dir = part_path(&final_dir);
@@ -684,6 +675,17 @@ fn build(
             refuse!("no frame could be measured: {}", reasons.join("; "));
         }
         bail!("no frame could be measured: {}", reasons.join("; "));
+    }
+
+    // By the gain each frame was measured with: a frame of whole numbers states it by EGAIN alone, unknown to [`header_gain`].
+    let measured: Vec<&FrameMeasurement> = report.frames.iter().filter_map(|f| f.measurement.as_ref()).collect();
+    let unstated = measured.iter().filter(|m| m.gain_e_per_unit.is_none()).count();
+    if unstated > 0 {
+        warn(&format!(
+            "{unstated} of {} frames state no gain in their own unit (SLM_GAIN, or EGAIN with SLM_CSCL), so they were measured \
+             with an uncertain one (EGAIN alone, else estimated from the pixels); give --gain to state it",
+            measured.len()
+        ));
     }
 
     // Weights and selection over what was measured; the stored measurements stay as the module made them.
@@ -985,7 +987,7 @@ mod tests {
             streak_cover: if gross { 0.9 } else { 0.0 },
             ..ChannelMeasurement::default()
         };
-        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0 }
+        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0, gain_e_per_unit: None }
     }
 
     /// Athenaeum issue #29, Codex r1: the CLI's fold leaves a gross frame out of the donation and out of the take, as the
@@ -1348,7 +1350,7 @@ mod tests {
             }
             assert_eq!(header_gain(path), None, "{}: a raw light has no SLM_CSCL", cells[label]);
             let reader = crate::integration::plane_reader::PlaneReader::open(path).unwrap();
-            let (domain, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
+            let (domain, _, _) = crate::stacking::measure::file_domain(path, &reader, None).unwrap();
             let host = domain.gain_e_per_working_adu();
             // the record holds the header's `EGAIN`; a camera written shifted into 16 bits is read in the file's ADU
             let shift = astroimage::scale::of_path(path).unwrap().scale.shift;

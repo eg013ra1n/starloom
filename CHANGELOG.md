@@ -5,6 +5,79 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-29
+
+**What you gain.** Stacks of 3 to 7 frames keep the samples that belong to the picture and lose satellites and cosmic rays
+better. Local normalization keeps the light of faint stars in clusters and in the Milky Way. `calibrate` finds the camera's
+gain by itself where the files state none.
+
+**What breaks.** For the command: nothing to change; run `measure` and `normalize` again on a working folder of 0.4.0. For the
+library:
+
+| Gone or changed | Now |
+| ---- | ---- |
+| `MEMBRANE_PENALTY_REL` | `BENDING_PENALTY_REL` |
+| `TileNoise::from_model`, `TileTable::measure_masked`, `TileTable::restricted`, `LnFrameOutcome::samples_shared` | gone |
+| `shared_refit`, `PairSurfaces`, `CleaningParams`, `CLEANING` | gone |
+| `TileTable::measure` | no longer takes `&CleaningParams` |
+| `normalize_frame` | no longer takes the reference's background models |
+| `LnReferenceForDetection` | a new field, `noise` |
+| `Rejection` | a new variant, `ExpectedNoise`: a `match` over every method needs it |
+| `StackParams` | a new field, `noise` (`None` for every rejection but `ExpectedNoise`) |
+| `FrameMeasurement`, `ChannelMeasurement` | new fields `gain_e_per_unit` and `uncertain_gain_e_per_unit` |
+| rustafits 2, solvemyastro 0.4 | rustafits 3, solvemyastro 0.5 |
+
+### Added
+
+- **`calibrate` and `run` measure the camera's gain** when the raw lights state none (no `EGAIN`), from the lights themselves,
+  for each night and camera setting, and write it as `SLM_GAIN`, which `measure` reads (Athenaeum issue #160). A night that
+  does not tell it gives a warning with the reason, never an error. Lights that state a gain come out as before, and
+  `measure --gain` still wins. In the library: `calibration_library::night_pairs` (which lights are compared) and
+  `LightCalOutcome::apply_measured_gain`. No version moves: the pixels of a calibrated light are the same.
+
+### Changed
+
+- **Auto rejection cuts by the expected noise under 8 frames**, not by a percentile of the pixel's brightness
+  (`INTEGRATE_VERSION` 6, `Rejection::ExpectedNoise`; Athenaeum issue #155). On a dim sky the percentile clip cut sound
+  samples: 17 to 21 % on four H-alpha frames and over half on six with a sky near zero, whose masters were 20 to 24 %
+  noisier than with no rejection. Now 0.1 to 0.3 % go and the noise is within 1 %. Cosmic rays, hot pixels and all but the
+  faintest satellites leave less behind, and the star cores of the sharpest frame stay whole. `percentileClip` stays a
+  choice, with the same numbers. A group with a frame of no measured noise still takes it. **The noise decides alone only
+  for a frame of which everything it rests on is known**: a gain stated in the file's own unit (`--gain`, `SLM_GAIN`,
+  `EGAIN` with `SLM_CSCL`), a measured FWHM, and local normalization of the whole group. Any other loses a sample only
+  when `percentileClip` would cut it too, so a bright nebula stays whole; what `percentileClip` leaves of a faint satellite
+  on it then stays as well. The library's `StackParams` has a new field, `noise`; it is `None` for every other rejection.
+  `FrameMeasurement` has one too, `gain_e_per_unit`, the stated gain the frame was measured with, and
+  `ChannelMeasurement` has `uncertain_gain_e_per_unit`, the one used where none is stated: a float light's bare `EGAIN`,
+  which may be per count of a 12- or 14-bit camera, or an estimate from the pixels.
+- rustafits' `MEASURE_VERSION` goes from 16 to 18, and `MEASURE_STAGE_VERSION` to 12: every star list made before is
+  measured again. A mono light or a colour light with its mosaic moves by under 1 % when its gain is known. A debayered
+  light without its mosaic lists about 1 % fewer stars, its weight moves by under 1 %. The star list of a master, which the
+  SNR gain reads, is longer (6 and 17 % on two masters, faint real stars).
+
+### Fixed
+
+- **Local normalization keeps the light of faint stars** (`LN_MODEL_VERSION` 12; issue #7). Where many faint stars stand
+  close, a globular cluster or the Milky Way, a master normalized locally lost 12 to 13 % of their light and had a dark patch
+  there. Now it is 1 % or less. A strong gradient, such as the Moon's, is followed to the corners: 2 ADU off at 300 ADU
+  across the frame, where it was 13. A master that uses local normalization in the rejection only, the default, looks the
+  same. `normalize` takes about 9 % more time. In the library `normalize_frame` no longer takes the reference's background
+  models, and `shared_refit`, `PairSurfaces`, `CleaningParams` and `CLEANING` are gone.
+- **Frames whose stars are drawn out at a slant** are dropped by `max_streak_share` as those along the pixel rows are. A slanted
+  trail was counted as several stars, and a frame of 20 px trails entered the stack at most angles. The bars are the same.
+  `streak_cover` tells a frame of few stars as well: a cell of the field no longer needs five judged stars, but two streaks
+  that are not one satellite.
+- **Lights that another program aligned** are measured on the pixels their image covers. The black border was taken for
+  sky: with a quarter of the frame empty the noise read a third of its value, and the light weighed far too much. This
+  needs a rustafits that has `star_measure::domain::covered_pixels`.
+- **`starloom register --write-registered`** no longer fails when the reference's file name is longer than about 45
+  characters, nor `starloom master` on a camera, telescope or filter name as long. The card keeps the name and leaves its
+  comment out.
+- **The warning of `measure` about the gain** said that the SNR had no photon term. It has one, by an uncertain gain, and the
+  warning now says so; it no longer names files of whole numbers that state `EGAIN`.
+- **Raw lights without a stated gain** have it read from their background without the stars in it, which made it too low.
+  **Calibrated ones** no longer take one from a background that was subtracted.
+
 ## [0.4.0] — 2026-12-27
 
 **What you gain.** Frames with few stars register, such as a narrowband frame under a bright moon. Frames with soft or

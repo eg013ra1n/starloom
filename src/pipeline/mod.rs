@@ -15,7 +15,8 @@
 //! - [`cards`]: the `SLM_*` cards every file the pipeline writes carries.
 //! - [`master`] and [`calibrate`](mod@calibrate): the first two stages. [`build_master`] integrates raw bias, dark or
 //!   flat frames into a master; [`calibrate()`](calibrate::calibrate) turns raw lights into calibrated frames, refusing
-//!   a mismatch from the headers before any pixel is read ([`preflight`]). Raw frames may be compressed.
+//!   a mismatch from the headers before any pixel is read ([`preflight`]). Raw frames may be compressed. The camera's
+//!   gain of lights that state none is measured from the lights themselves, night by night.
 //! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (one pass: one star
 //!   list per frame), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
 //!   turns stored measurements into weights and a selection under any config.
@@ -105,6 +106,7 @@ pub mod frame_key;
 pub mod inputs;
 pub mod master;
 pub mod measure;
+mod night_gain;
 pub mod normalize;
 pub mod register;
 pub mod run;

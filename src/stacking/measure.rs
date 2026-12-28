@@ -108,8 +108,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// every fit of the star list carries its disc sums at fixed radii in place of the 3 FWHM sum (`.athf` 5): the lists
 /// move, no figure of a channel does. 11 = the block's floor asks nothing of a star's shape: on a frame where many of
 /// the first ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list
-/// of such a frame moves; every other list is the same bits.
-pub const MEASURE_STAGE_VERSION: u32 = 11;
+/// of such a frame moves; every other list is the same bits. 12 = a light that another program aligned is measured on the
+/// pixels its image covers, and a mono one as interpolated pixels. A light that fills its canvas is not touched by this; what
+/// rustafits' `MEASURE_VERSION` 18 moves on it is told there.
+pub const MEASURE_STAGE_VERSION: u32 = 12;
 
 /// Wall time of one plane's read. Skipped by serde: the cached `metrics` artifact payload must not change shape, and
 /// a timing is not a measurement.
@@ -272,8 +274,9 @@ pub struct ChannelMeasurement {
     /// no seed was judged and in a payload written before it. Equal on every channel.
     pub streak_share: Option<f64>,
     /// The frame's streak cover (rustafits' `PlaneMeasurement::streak_cover`): the cells of the field's 8 × 8
-    /// grid that hold at least 5 judged seeds with a weighted streak share over one half, as a share of all 64 cells (the
-    /// share of the field's area where streaks are the majority; one line reads at most 15 / 64). 0 in a payload written
+    /// grid with a weighted streak share over one half and streaks that are not all on one straight line, as a share of all
+    /// 64 cells (the share of the field's area where streaks are the majority; the pieces of one line streak no cell, and
+    /// with a streak beside it in every cell it crosses it reads at most 15 / 64). 0 in a payload written
     /// before it. Equal on every channel.
     pub streak_cover: f64,
     /// The ring stars of the frame's ring census (rustafits' `PlaneMeasurement::rings`: a core darker than the ring
@@ -283,6 +286,16 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
+    /// The gain the frame was measured with when no one stated one in the file's own unit, in the unit of a stated one
+    /// ([`FrameMeasurement::gain_e_per_unit`]) and never to be taken for it. Either a float light's `EGAIN` alone, which is
+    /// per count of the camera: it is up to 16 times too high when the raw values were stored shifted, and a light calibrated
+    /// by another program no longer shows that. Or, without that card, what Measure read off the pixels: the slope of the
+    /// noise against the level on a frame of whole numbers, else the sky over its variance (rustafits' `GainSource::Cells`
+    /// and `SkyRatio`), which an offset left in the sky makes too high and read noise too low. The one reader is the
+    /// rejection by expected noise, which does not trust it alone. The frame's one list's, equal on every channel; `None`
+    /// with a stated gain, where the pixels gave none (a subtracted sky), and in a payload written before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncertain_gain_e_per_unit: Option<f64>,
     /// Wall time of this plane's read. Not part of the cached `metrics` artifact payload — a timing, not a
     /// measurement.
     #[serde(skip)]
@@ -458,6 +471,13 @@ pub struct FrameMeasurement {
     pub channels: Vec<ChannelMeasurement>,
     /// Wall time of the whole frame's measurement, in milliseconds.
     pub duration_ms: u64,
+    /// The gain the frame was measured with when it was STATED in the unit of the file itself, in e- per unit of its samples
+    /// (per 65535 counts on a frame of whole numbers, as [`ChannelMeasurement::noise`] is): the caller's, the header's
+    /// [`GAIN_CARD`], or the `EGAIN` of a frame of whole numbers. `None` without one, and in a payload written before this
+    /// field. A float light's `EGAIN` alone and a gain read off the pixels are
+    /// [`ChannelMeasurement::uncertain_gain_e_per_unit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_e_per_unit: Option<f64>,
 }
 
 impl FrameMeasurement {
@@ -838,6 +858,7 @@ fn channel_of(
         streak_cover: m.streak_cover,
         rings: m.rings,
         ring_tested: m.ring_tested,
+        uncertain_gain_e_per_unit: m.gain.filter(|_| m.gain_source != sm::GainSource::Stated).map(|g| g * s),
         timings: MeasureTimings::default(),
     }
 }
@@ -868,7 +889,8 @@ fn plane_of(m: &sm::PlaneMeasurement, channel: ChannelMeasurement, fits: Vec<Sta
 
 /// Measure one mono plane as one White plane by the one path (the star limit `opts.max_stars`, the calibrated domain,
 /// no stated gain), mapped onto [`ChannelMeasurement`]. Detection, fitting, the background model and MRS run on an
-/// ADU-scaled copy; the sample statistics run on the native data.
+/// ADU-scaled copy; the sample statistics run on the native data. The plane is read whole: the empty border of a light
+/// that another program aligned is found where a file is read ([`measure_frame_full`]).
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 pub fn measure_plane(
@@ -892,18 +914,10 @@ pub fn measure_plane_detailed(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
     // One plane, never cancelled and never read twice: the closure cannot fail.
-    let planes: Result<Vec<MeasuredPlane>, std::convert::Infallible> = measure_planes_diagnosed(
-        1,
-        w,
-        h,
-        opts,
-        pool,
-        sm::PixelNoise::White,
-        None,
-        None,
-        |_| Ok(Cow::Borrowed(data)),
-    );
-    match planes {
+    let measure = || -> Result<Vec<MeasuredPlane>, std::convert::Infallible> {
+        measure_planes_diagnosed(1, w, h, opts, pool, sm::PixelNoise::White, None, None, |_| Ok(Cow::Borrowed(data)))
+    };
+    match measure() {
         Ok(mut v) => v.remove(0).measurement,
         Err(never) => match never {},
     }
@@ -1008,6 +1022,10 @@ impl<'a> ReadGuard<'a> {
 /// a Bayer file on its green sites, a colour file on its plane 1, a mono file on its plane; a `mosaic` given with it is
 /// not used (logged). Only a real read error refuses a frame.
 ///
+/// A light that another program aligned holds exact zeros where its image does not reach. They are no sky: the stars, the
+/// sky and the noise come from the pixels the image covers ([`sm::domain::covered_pixels`]). A mosaic is a sensor's own
+/// frame and has none.
+///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 pub fn measure_frame_full(
     path: &Path,
@@ -1023,7 +1041,7 @@ pub fn measure_frame_full(
     let n = reader.channels();
     // What the file is: the camera's counts (an integer sample format) or a calibrated plane (a float one). A frame
     // starloom calibrated is always float, so a calibrated mosaic never meets a raw domain.
-    let (domain, raw) = file_domain(path, &reader, gain)?;
+    let (domain, raw, bare_egain) = file_domain(path, &reader, gain)?;
     // An integer file is the camera's own counts: the calibrated mosaic (a float plane in unit-range units) is not the
     // file's domain, so the file's own read decides (its green sites if it is a Bayer file, else its plane 1 or only
     // plane) and the mosaic is left unread, said once.
@@ -1090,32 +1108,47 @@ pub fn measure_frame_full(
             _ => None,
         })
     });
-    // `cancel` is checked before each read; a plane is read at most twice, so one plane is held at a time.
+    // `cancel` is checked before each read; a plane is read at most twice. One plane is held at a time, two while the
+    // border of a colour light is read.
     let mut read_ms = vec![0u64; n];
     let mut guard = ReadGuard::new(path);
     let _span = tracing::debug_span!("measure_frame", path = %path.display()).entered();
-    let planes = measure_planes_in_domain(
-        n,
-        w,
-        h,
-        opts,
-        pool,
-        frame_pixel_noise(n),
-        domain,
-        mosaic_ref,
-        &|_| None,
-        |plane| match raw.as_ref().and_then(|r| raw_plane(r, plane)) {
-            Some(data) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(IntegrationError::Cancelled);
-                }
-                guard.check()?;
-                Ok(Cow::Borrowed(data))
+    let mut read = |plane: usize| match raw.as_ref().and_then(|r| raw_plane(r, plane)) {
+        Some(data) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(IntegrationError::Cancelled);
             }
-            None => read_guarded(&reader, &mut guard, cancel, &mut read_ms, plane),
-        },
-    )?;
-    Ok(assemble_frame(path, opts, w, h, planes, &read_ms, start.elapsed()))
+            guard.check()?;
+            Ok(Cow::Borrowed(data))
+        }
+        None => read_guarded(&reader, &mut guard, cancel, &mut read_ms, plane),
+    };
+    // The list's plane is read first and kept for the list: a light without a border costs no second read.
+    let list_p = list_plane(n);
+    let mut list_data = None;
+    let covered = if mosaic_ref.is_some() {
+        None
+    } else {
+        let list = list_data.insert(read(list_p)?);
+        sm::domain::covered_pixels(n, w, h, |k| match k {
+            0 => Ok(Cow::Borrowed(&**list)),
+            k if k <= list_p => read(k - 1),
+            k => read(k),
+        })?
+    };
+    if let Some(c) = &covered {
+        let share = c.iter().filter(|&&c| c).count() as f64 / c.len() as f64;
+        debug!(path = %path.display(), covered_share = share, "measure: the light does not fill its canvas");
+    }
+    let noise = light_pixel_noise(n, covered.is_some());
+    let planes =
+        measure_planes_in_domain(n, w, h, opts, pool, noise, domain, mosaic_ref, &|_| covered.as_deref(), |plane| {
+            match list_data.take_if(|_| plane == list_p) {
+                Some(data) => Ok(data),
+                None => read(plane),
+            }
+        })?;
+    Ok(assemble_frame(path, bare_egain, w, h, planes, &read_ms, start.elapsed()))
 }
 
 /// Plane `p` of a raw file: a mono file's plane, a mosaic's (its green sites are read from the same samples) or a colour
@@ -1140,16 +1173,22 @@ fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
 ///   the data's units (e- per ADU of the 16-bit camera times 65535 per unit).
 ///
 /// The host's gain wins when given, in either domain (e- per ADU for a raw file, per calibrated unit for a float one).
+///
+/// The last item is whether the gain is such an `EGAIN` alone, which is not stated in the file's own unit
+/// ([`ChannelMeasurement::uncertain_gain_e_per_unit`]).
 pub(crate) fn file_domain(
     path: &Path,
     reader: &PlaneReader,
     gain: Option<f64>,
-) -> Result<(sm::Domain, Option<sm::raw::RawFrame>), IntegrationError> {
+) -> Result<(sm::Domain, Option<sm::raw::RawFrame>, bool), IntegrationError> {
     use astroimage::stored::SampleKind;
     match reader.kind() {
         SampleKind::F32Be { .. } | SampleKind::F64Be { .. } | SampleKind::F32Le => {
-            let gain_e_per_unit = gain.or_else(|| header_gain_per_unit(path));
-            Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None))
+            let (gain_e_per_unit, bare_egain) = match gain {
+                Some(_) => (gain, false),
+                None => header_gain_per_unit(path).map_or((None, false), |(g, bare)| (Some(g), bare)),
+            };
+            Ok((sm::Domain::Calibrated { gain_e_per_unit, ceiling: header_ceiling(path) }, None, bare_egain))
         }
         SampleKind::U8 { .. } | SampleKind::I16Be { .. } | SampleKind::I32Be { .. } => {
             let mut frame = sm::raw::read_raw_frame(path).map_err(|e| {
@@ -1159,18 +1198,20 @@ pub(crate) fn file_domain(
             if let (Some(g), sm::Domain::RawAdu { gain_e_per_adu, .. }) = (gain, &mut frame.domain) {
                 *gain_e_per_adu = Some(g);
             }
-            Ok((frame.domain, Some(frame)))
+            Ok((frame.domain, Some(frame), false))
         }
     }
 }
 
-/// A float file's stated gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the
-/// header has neither, is unreadable (logged) or the figure is not positive.
-fn header_gain_per_unit(path: &Path) -> Option<f64> {
+/// A float file's gain by its header, in e- per calibrated unit, and whether it is the camera's `EGAIN` alone:
+/// [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the header has neither, is unreadable (logged) or the figure is
+/// not positive.
+fn header_gain_per_unit(path: &Path) -> Option<(f64, bool)> {
     match astroimage::header::read_header_key_map(path) {
         Ok(map) => {
             let stated = |key| map.number(key).filter(|g| g.is_finite() && *g > 0.0);
-            stated(GAIN_CARD).or_else(|| stated("EGAIN").map(|g| g * f64::from(ADU_SCALE)))
+            let bare = || stated("EGAIN").map(|g| (g * f64::from(ADU_SCALE), true));
+            stated(GAIN_CARD).map(|g| (g, false)).or_else(bare)
         }
         Err(e) => {
             warn!(path = %path.display(), error = %format!("{e:#}"), "measure: the header could not be read; no stated gain");
@@ -1193,9 +1234,10 @@ fn header_ceiling(path: &Path) -> Option<f64> {
 }
 
 /// The Measure stage measures calibrated sensor frames (ruling C-10): one plane is white, a debayered 3-plane frame
-/// is mixed.
-fn frame_pixel_noise(n: usize) -> sm::PixelNoise {
+/// is mixed. A mono light with an empty border (`moved`) was aligned by another program, and its pixels are interpolated.
+fn light_pixel_noise(n: usize, moved: bool) -> sm::PixelNoise {
     match n {
+        1 if moved => sm::PixelNoise::Resampled,
         1 => sm::PixelNoise::White,
         3 => sm::PixelNoise::Mixed,
         _ => sm::PixelNoise::Unknown,
@@ -1223,10 +1265,10 @@ fn read_guarded(
 
 
 /// The measured planes as the frame's [`FrameMeasurement`] and its one list of fits, with the frame adapter's per-plane
-/// log line (`"frame plane measured"`).
+/// log line (`"frame plane measured"`). `bare_egain` = the gain it was measured with is no stated one ([`file_domain`]).
 fn assemble_frame(
     path: &Path,
-    _opts: &MeasureOptions,
+    bare_egain: bool,
     w: usize,
     h: usize,
     planes: Vec<MeasuredPlane>,
@@ -1235,6 +1277,7 @@ fn assemble_frame(
 ) -> (FrameMeasurement, Vec<StarFit>) {
     let mut channels = Vec::with_capacity(planes.len());
     let mut list: Vec<StarFit> = Vec::new();
+    let mut gain_e_per_unit = None;
     for (plane, measured) in planes.into_iter().enumerate() {
         let pm = measured.measurement;
         let mut m = pm.channel;
@@ -1256,8 +1299,13 @@ fn assemble_frame(
             duration_ms = measured.wall_ms,
             "frame plane measured"
         );
+        let stated = pm.gain.filter(|_| pm.gain_source == sm::GainSource::Stated).map(|g| g * f64::from(ADU_SCALE));
+        if bare_egain {
+            m.uncertain_gain_e_per_unit = stated;
+        }
         if plane == 0 {
             list = pm.fits;
+            gain_e_per_unit = stated.filter(|_| !bare_egain);
         }
         channels.push(m);
     }
@@ -1267,6 +1315,7 @@ fn assemble_frame(
             height: h,
             channels,
             duration_ms: elapsed.as_millis() as u64,
+            gain_e_per_unit,
         },
         list,
     )
@@ -1567,7 +1616,7 @@ mod tests {
         assert!(ch.stars_fitted >= 4.0, "the stars are fitted: {}", ch.stars_fitted);
         assert_eq!((ch.fwhm_px, ch.eccentricity, ch.beta), (None, None, None));
         // The frame says it is not measured: the figures are absent, never a 0.0.
-        let fm = FrameMeasurement { width: 480, height: 320, channels: vec![ch.clone()], duration_ms: 0 };
+        let fm = FrameMeasurement { width: 480, height: 320, channels: vec![ch.clone()], duration_ms: 0, gain_e_per_unit: None };
         assert_eq!((fm.mean_fwhm_px_measured(), fm.mean_eccentricity_measured()), (None, None));
         assert!(!fm.is_measured());
     }
@@ -1731,6 +1780,74 @@ mod tests {
         plane.iter().map(|&v| (v * 65535.0).round().clamp(0.0, 65535.0) as u16).collect()
     }
 
+    /// Athenaeum issue #143: a light that another program aligned holds exact zeros around its image. The noise, the sky and
+    /// the stars are the image's, whatever share of the canvas is empty: read off a mono file and a colour file.
+    /// The plane read whole, as it was before, is printed beside them and is far off.
+    #[test]
+    fn an_aligned_light_is_measured_on_its_image() {
+        use crate::test_support::{add_noise, moffat_field, MoffatStar};
+        const SIGMA: f64 = 0.001;
+        let (w, h) = (1000usize, 700usize);
+        let stars: Vec<MoffatStar> = (0..130)
+            .map(|k| MoffatStar {
+                x: 62.3 + 70.0 * (k % 13) as f64 + 0.37 * (k % 7) as f64,
+                y: 35.2 + 68.0 * (k / 13) as f64 + 0.29 * (k % 5) as f64,
+                amp: 0.02 + 0.004 * (k % 11) as f64,
+                alpha_x: 2.4,
+                alpha_y: 2.4,
+                theta: 0.0,
+            })
+            .collect();
+        let sky = moffat_field(w, h, &stars, 2.5, 0.02);
+        let noisy = |seed: u64| {
+            let mut d = sky.clone();
+            add_noise(&mut d, SIGMA as f32, seed);
+            d
+        };
+        let planes = [noisy(1), noisy(2), noisy(3)];
+        let opts = MeasureOptions::for_test(1_000_000);
+        let cancel = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, planes: &[Vec<f32>]| {
+            let path = dir.path().join(name);
+            crate::fits_writer::write_fits_f32(&path, w, h, planes.len(), &planes.concat(), &[]).unwrap();
+            measure_frame(&path, &opts, None, &cancel).unwrap().channels
+        };
+        let whole = measure_plane(&planes[0], w, h, &opts, None);
+        for empty in [0.0, 0.12, 0.19, 0.24, 0.26, 0.40] {
+            // moved to the right: the left of the canvas is empty
+            let border = (empty * w as f64).round() as usize;
+            let cut = planes.clone().map(|mut p| {
+                p.iter_mut().enumerate().filter(|(i, _)| i % w < border).for_each(|(_, v)| *v = 0.0);
+                p
+            });
+            let old: Result<_, std::convert::Infallible> =
+                measure_planes_diagnosed(1, w, h, &opts, None, sm::PixelNoise::White, None, None, |_| {
+                    Ok(Cow::Borrowed(&cut[0][..]))
+                });
+            let old = old.unwrap().remove(0).measurement.channel;
+            let mono = file("mono.fits", &cut[..1]).remove(0);
+            println!(
+                "{:.0} % empty: noise of the plane read whole {:.2}, of its image {:.2}; weight {:.2} and {:.2} of the full frame's",
+                100.0 * empty,
+                old.noise / SIGMA,
+                mono.noise / SIGMA,
+                old.psf_signal_weight / whole.psf_signal_weight,
+                mono.psf_signal_weight / whole.psf_signal_weight,
+            );
+            if border == 0 {
+                let same = ChannelMeasurement { timings: old.timings.clone(), ..mono.clone() };
+                assert_eq!(format!("{old:?}"), format!("{same:?}"), "a light that fills its canvas is what it was");
+            }
+            let there = stars.iter().filter(|s| s.x > border as f64 + 8.0).count();
+            for c in file("colour.fits", &cut).iter().chain([&mono]) {
+                assert!((c.noise / SIGMA - 1.0).abs() < 0.03, "{empty}: noise {}", c.noise);
+                assert!((c.median / 0.02 - 1.0).abs() < 0.02, "{empty}: sky {}", c.median);
+                assert!((0..=2).contains(&(c.stars_detected as i64 - there as i64)), "{empty}: {} of {there}", c.stars_detected);
+            }
+        }
+    }
+
     /// Task 11x A3 (DOMAIN r1 / r2): an integer file is the camera's counts, `RawAdu`; a float file is `Calibrated`;
     /// the host's gain wins in either domain.
     #[test]
@@ -1740,7 +1857,8 @@ mod tests {
         let raw = dir.path().join("raw16.fits");
         write_u16_fits(&raw, 64, 64, &adu, &[("EGAIN", "0.25")]);
         let reader = PlaneReader::open(&raw).unwrap();
-        let (domain, frame) = file_domain(&raw, &reader, None).unwrap();
+        let (domain, frame, bare) = file_domain(&raw, &reader, None).unwrap();
+        assert!(!bare, "whole numbers show their shift");
         assert!(frame.is_some(), "the module's reader gave the plane");
         match domain {
             sm::Domain::RawAdu { gain_e_per_adu, .. } => assert_eq!(gain_e_per_adu, Some(0.25), "the header's EGAIN"),
@@ -1755,22 +1873,19 @@ mod tests {
         let cards = vec![crate::fits_writer::Card::new("EGAIN", crate::fits_writer::CardValue::Real(0.25)).unwrap()];
         crate::fits_writer::write_fits_f32(&float, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
         let reader = PlaneReader::open(&float).unwrap();
-        let (domain, frame) = file_domain(&float, &reader, None).unwrap();
+        let (domain, frame, bare) = file_domain(&float, &reader, None).unwrap();
+        assert!(bare, "the camera's figure, not the file's");
         assert!(frame.is_none());
         assert_eq!(domain, sm::Domain::Calibrated { gain_e_per_unit: Some(0.25 * ADU_SCALE as f64), ceiling: None });
-        assert_eq!(
-            file_domain(&float, &reader, Some(7.0)).unwrap().0,
-            sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }
-        );
+        let (domain, _, bare) = file_domain(&float, &reader, Some(7.0)).unwrap();
+        assert_eq!((domain, bare), (sm::Domain::Calibrated { gain_e_per_unit: Some(7.0), ceiling: None }, false));
         // `SLM_GAIN` is e- per 1.0 of the file, read before the camera's `EGAIN`.
         let cards = ["EGAIN", "SLM_GAIN"]
             .map(|k| crate::fits_writer::Card::new(k, crate::fits_writer::CardValue::Real(4096.0)).unwrap());
         crate::fits_writer::write_fits_f32(&float, 8, 8, 1, &[0.1f32; 64], &cards).unwrap();
         let reader = PlaneReader::open(&float).unwrap();
-        assert_eq!(
-            file_domain(&float, &reader, None).unwrap().0,
-            sm::Domain::Calibrated { gain_e_per_unit: Some(4096.0), ceiling: None }
-        );
+        let (domain, _, bare) = file_domain(&float, &reader, None).unwrap();
+        assert_eq!((domain, bare), (sm::Domain::Calibrated { gain_e_per_unit: Some(4096.0), ceiling: None }, false));
     }
 
     /// A calibrated file's ceiling is its `SLM_CEIL` card, in the file's unit; another program's card states nothing,
@@ -1812,6 +1927,42 @@ mod tests {
         assert!(want.len() > 100, "{} fits", want.len());
         assert_eq!(dbg_fits(&fits), dbg_fits(&want), "the raw domain's list, not a calibrated one's");
         assert_eq!(got.channels[0].fwhm_px.map(f64::to_bits), m.frame.fwhm_px.map(f64::to_bits));
+        assert!(m.gain.is_some(), "premise: the module read a gain off the pixels");
+        let kept = m.gain.map(|g| g * 65_535.0);
+        assert_eq!((got.gain_e_per_unit, got.channels[0].uncertain_gain_e_per_unit), (None, kept), "in a stated gain's unit");
+    }
+
+    /// Athenaeum issue #155: a gain read off the pixels, or a float light's `EGAIN` alone, is never written as a stated one,
+    /// nor beside one. The `EGAIN` measures the frame as a stated gain of its size does.
+    #[test]
+    fn an_uncertain_gain_is_kept_apart_from_a_stated_one() {
+        use crate::fits_writer::{write_fits_f32, Card, CardValue};
+        let (field, w, h) = fixture_field(21, 1.0, 0.002);
+        let dir = tempfile::tempdir().unwrap();
+        let measured = |name: &str, cards: &[Card]| {
+            let path = dir.path().join(name);
+            write_fits_f32(&path, w, h, 1, &field, cards).unwrap();
+            measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
+        };
+        let none = measured("none.fits", &[]);
+        let c = &none.channels[0];
+        assert_eq!(none.gain_e_per_unit, None);
+        let read = c.uncertain_gain_e_per_unit.expect("a sky and a noise give one");
+        assert!((read / (c.median / (c.noise * c.noise)) - 1.0).abs() < 1e-9, "the sky over its variance: {read}");
+        let card = |key: &str, gain: f64| [Card::new(key, CardValue::Real(gain)).unwrap()];
+        let stated = measured("stated.fits", &card("SLM_GAIN", 32_767.5));
+        assert_eq!((stated.gain_e_per_unit, stated.channels[0].uncertain_gain_e_per_unit), (Some(32_767.5), None));
+        let bare = measured("bare.fits", &card("EGAIN", 0.5));
+        assert_eq!((bare.gain_e_per_unit, bare.channels[0].uncertain_gain_e_per_unit), (None, Some(32_767.5)));
+        let figures = |m: &FrameMeasurement| {
+            let mut c = m.channels[0].clone();
+            c.uncertain_gain_e_per_unit = None;
+            serde_json::to_string(&c).unwrap()
+        };
+        assert_eq!(figures(&bare), figures(&stated), "no figure depends on where the gain was found");
+        assert_ne!(figures(&bare), figures(&none), "premise: the figures read the gain");
+        let text = serde_json::to_string(&stated).unwrap();
+        assert!(text.contains("\"gainEPerUnit\"") && !text.contains("uncertainGainEPerUnit"), "{text}");
     }
 
     /// Task 11x B6: an INTEGER three-plane file is measured, not refused: its star list is plane 1's with the module's

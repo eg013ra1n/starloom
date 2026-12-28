@@ -7,7 +7,7 @@ It is two things in one crate:
 - **a command**, `starloom`, that goes from a folder of raw frames to a master;
 - **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-Coming from 0.3.0? This is a breaking release: see [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030) in the changelog.
+Coming from 0.4? The command is used as before: run `measure` and `normalize` again on a folder you have. A program that uses the library finds what changed in the table of [0.5.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
 
 ## Install
 
@@ -48,7 +48,7 @@ It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help
 
 ```toml
 [dependencies]
-starloom = "0.4"
+starloom = "0.5"
 ```
 
 This takes the default layers, `stack` and `ts`. See [The library](#the-library).
@@ -101,7 +101,7 @@ starloom stack --drizzle -w work
 
 1. `facts` prints what the headers say: size, exposure, filter, gain. It writes nothing.
 2. `master` makes the master dark and the master flat. `--synthetic-bias 500` subtracts 500 DN from every flat; use your camera's own offset, or `--precal` with a master bias or dark flat.
-3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame.
+3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame. When the lights state no camera gain, it measures it from them.
 4. `measure` lists the stars of every frame and weighs the frames. Look into `work/measure/measure.csv`: FWHM, eccentricity, weight, and why a frame was left out.
 5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight.
 6. `normalize` works out how the background and brightness of each frame differ from a reference made of the best frames.
@@ -117,7 +117,7 @@ starloom stack --drizzle -w work
 | ---- | ---- | ---- |
 | `facts FILES` | prints the header facts of frames, one JSON object per line with `--json` | stdout only |
 | `master <bias\|dark\|flat> FILES` | integrates raw frames into a master. Flats: `--precal FILE` or `--synthetic-bias DN`. `--recipe JSON`, `-o FILE` | `masters/<kind>.fits` |
-| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file. The bias is used only when there is no dark. `--no-debayer`, `--no-hot-pixels`, `--format fits\|xisf` | `calibrated/c_<stem>.fits` |
+| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file. The bias is used only when there is no dark. Measures the camera's gain when the lights state none. `--no-debayer`, `--no-hot-pixels`, `--format fits\|xisf` | `calibrated/c_<stem>.fits` |
 | `measure [FRAMES]` | measures the stars of calibrated frames and weighs the frames. `--gain`, `--stars` | `measure/measure.json`, `measure.csv`, `measure/fits/*.athf` |
 | `register [FRAMES]` | registers every frame onto one reference, then weighs again. `--reference FILE\|auto`, `--write-registered`, `--measure` | `register/transforms.json`, `register/weights.json` |
 | `normalize [FRAMES]` | builds the local normalization of every frame, when the config asks for it (the default does). `--measure`, `--transforms` | `ln/normalize.json`, `ln/*.athln` |
@@ -137,11 +137,13 @@ Every command takes these:
 | `--memory SIZE` | the memory a stage may plan for, such as `16GB`; by default the machine's RAM |
 | `-v`, `-vv` | more on stderr |
 
-**Rejection.** `stack --rejection` takes a method by name with its default parameters: `auto`, `none`, `percentileClip` (0.2/0.1), `sigmaClip` (4/3), `winsorizedSigma` (4/3), `linearFitClip` (5/3.5), `minMax` (1/1), `esd` (0.3/0.05/1.5), `rcr` (0.5). A JSON object sets the parameters: `--rejection '{"method":"sigmaClip","sigmaLow":3,"sigmaHigh":3}'`. `auto` picks percentile clipping under 8 frames, Winsorized sigma from 8 to 19 and ESD from 20.
+**Rejection.** `stack --rejection` takes a method by name with its default parameters: `auto`, `none`, `percentileClip` (0.2/0.1), `sigmaClip` (4/3), `winsorizedSigma` (4/3), `linearFitClip` (5/3.5), `minMax` (1/1), `esd` (0.3/0.05/1.5), `rcr` (0.5). A JSON object sets the parameters: `--rejection '{"method":"sigmaClip","sigmaLow":3,"sigmaHigh":3}'`. `auto` cuts by the noise a sample is expected to have under 8 frames, and picks Winsorized sigma from 8 to 19 and ESD from 20. Under 8 frames the noise decides alone only for a frame of which everything it rests on is known: its gain is stated in the file's own unit (**Gain**, below), its FWHM was measured, and `normalize` gave every frame of the group a grid. Any other frame loses a sample only when `percentileClip` would cut it too: a bright nebula stays whole, but so does a faint satellite on it, and the log says which fact is missing. `percentileClip` cuts by a share of a pixel's brightness, not by its noise: where the sky is dim it cuts sound samples.
 
 **Weights.** `stack --weights` takes `psfSignalWeight` (the default), `psfSnr`, `noise`, `formula`, `exposure`, `keyword` or `none`. It weighs again from the stored measurements; nothing is measured twice.
 
-**Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the SNR has no photon term, and a warning names the frames. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), which is the camera's e-/ADU times 65535 for a 16-bit camera: 0.25 e-/ADU is `--gain 16383.75`.
+**Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the gain is estimated from the pixels. An `EGAIN` alone on a float file (no `SLM_CSCL`) is used too, but it is uncertain, as an estimate is: a light calibrated by another program may state it per count of a 12- or 14-bit camera. A warning says how many frames have only an uncertain gain. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), which is the camera's e-/ADU times 65535 for a 16-bit camera: 0.25 e-/ADU is `--gain 16383.75`.
+
+Many cameras state no gain in their files (no `EGAIN`: QHY, ToupTek, DWARF). `calibrate`, and so `run`, then measures it from your raw lights, one gain for each night and camera setting, and writes it into the calibrated files; `measure` picks it up by itself. It takes about a second a night, and a night runs from noon to noon UTC. It needs three lights in a row of one target, filter and exposure, and comes out better from five or more, spread over a night whose sky changes: read from eight lights of a night, it came within 5 % of the gain from flats on six nights of two cameras. When a night does not tell it (too few lights, a sky that hardly changes, overexposed frames), a warning says which night and why, and the lights are calibrated without it; give the gain to `measure --gain` then. `--gain` always wins over the file. A gain your camera states is never measured or changed.
 
 **Quote your globs** (`--dark 'darks/*.fits'`). The command then expands them the same way on every platform. An unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
 
@@ -176,7 +178,7 @@ Each file the working folder holds is tagged with its version and refused when a
 
 ## Header cards
 
-Every FITS or XISF file the command writes says what made it. It carries `SLM_VER` (the crate version), `SLM_CFG` (the hash of the whole algorithm config) and `SLM_PLV` (`PIPELINE_VERSION`), and never an `ATH_*` card. Masters carry `SLM_REC` (the integration recipe) and a flat `SLM_FNRM`, `SLM_FNR`, `SLM_FNG`, `SLM_FNB`, and all of them `SLM_FULL` (the stored number that stands for 1.0). Frames of different formats within a master, and a flat's pre-calibration master, are combined in the first frame's unit; a float dark or bias that states no scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is subtracted from. A master flat's constants are read back from those cards, and a flat without them is recomputed from its pixels. Calibrated lights carry what was applied to them (`SLM_CDRK`, `SLM_CFLT` and `SLM_CBIA` hold the master's file name; `SLM_CSCL` the full scale of the light's counts (255, 65535 or 4294967295; a float light is brought to 16-bit counts); `SLM_CEIL` the camera's ceiling, when the light shows one; `EGAIN` as the camera wrote it, and `SLM_GAIN`, e- per 1.0 of the file's own values, when the raw light states a gain; `SLM_LCV`; `SLM_CHPX` when the hot-pixel pass ran; `SLM_CDBM` after a debayer). Master lights carry `SLM_REF` (the registration reference) and `SLM_MSV`, `SLM_MV`, `SLM_ALV`, `SLM_LNV`, `SLM_INV` (the measure-stage, rustafits measure, align, LN-model and integrate versions); drizzle outputs add `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV`. The gain a measurement uses is `--gain`, else `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, else none (the SNR then has no shot term, and one warning names the frames and `--gain`).
+Every FITS or XISF file the command writes says what made it. It carries `SLM_VER` (the crate version), `SLM_CFG` (the hash of the whole algorithm config) and `SLM_PLV` (`PIPELINE_VERSION`), and never an `ATH_*` card. Masters carry `SLM_REC` (the integration recipe) and a flat `SLM_FNRM`, `SLM_FNR`, `SLM_FNG`, `SLM_FNB`, and all of them `SLM_FULL` (the stored number that stands for 1.0). Frames of different formats within a master, and a flat's pre-calibration master, are combined in the first frame's unit; a float dark or bias that states no scale and reads as the unit range is taken as 16-bit counts when it would otherwise scatter more than the frame it is subtracted from. A master flat's constants are read back from those cards, and a flat without them is recomputed from its pixels. Calibrated lights carry what was applied to them (`SLM_CDRK`, `SLM_CFLT` and `SLM_CBIA` hold the master's file name; `SLM_CSCL` the full scale of the light's counts (255, 65535 or 4294967295; a float light is brought to 16-bit counts); `SLM_CEIL` the camera's ceiling, when the light shows one; `EGAIN` as the camera wrote it, and `SLM_GAIN`, e- per 1.0 of the file's own values, when the raw light states a gain or its night gave one (the comment then says `measured`); `SLM_LCV`; `SLM_CHPX` when the hot-pixel pass ran; `SLM_CDBM` after a debayer). Master lights carry `SLM_REF` (the registration reference) and `SLM_MSV`, `SLM_MV`, `SLM_ALV`, `SLM_LNV`, `SLM_INV` (the measure-stage, rustafits measure, align, LN-model and integrate versions); drizzle outputs add `SLM_DRZ`, `SLM_DRZP`, `SLM_DRZK` and `SLM_DZV`. The gain a measurement uses is `--gain`, else `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, else none (the SNR then has no shot term, and one warning names the frames and `--gain`).
 
 ## Compressed raw input
 
@@ -202,6 +204,7 @@ This section is for readers who also use Athenaeum. The command follows its stac
 - a Bayer drizzle needs the calibrated mosaics, which `calibrate` always keeps beside each debayered frame (`--keep-mosaic` is accepted and says it is implied), and is refused without them; no drizzle coverage map is written;
 - frames are ordered by DATE-OBS, then by input position; frame paths are compared as `Path`s on Linux and macOS, and on Windows without regard to letter case (the drive letter included) or to `/` against `\`: `D:\Lights\L_01.FITS` typed at one stage and `d:/lights/l_01.fits` at the next are one frame, and the manifest and the reports keep the spelling first recorded;
 - `run --reference FILE` needs the file to exist before calibration: give a calibrated frame, or use `auto`;
+- the gain of lights that state none is measured by Athenaeum's rule, but from the lights you give the command; Athenaeum reads every light of that night and camera setting in its catalog, of any target and filter. From part of a night the two can differ by several per cent, and with them the SNR and, a little, the weights;
 - no list of frames you keep or exclude by hand: give the command the frames you want;
 - no cache, no staleness checks, no artifact reuse, no crop, no normalized-frame files, and no user-configured header rules.
 
@@ -222,7 +225,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 The default is `stack` and `ts`. To take less, or more:
 
 ```toml
-starloom = { version = "0.4", default-features = false, features = ["engine"] }
+starloom = { version = "0.5", default-features = false, features = ["engine"] }
 ```
 
 Finding the map between two frames from their star lists:
@@ -250,17 +253,17 @@ A stage version is a public constant. When a change moves the output of a stage,
 | Constant | Value | Layer | What it covers |
 | ---- | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
-| `MEASURE_STAGE_VERSION` | 11 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
+| `MEASURE_STAGE_VERSION` | 12 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
 | `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
-| `LN_MODEL_VERSION` | 11 | `stack` | local normalization; `SLM_LNV` |
-| `INTEGRATE_VERSION` | 5 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
+| `LN_MODEL_VERSION` | 12 | `stack` | local normalization; `SLM_LNV` |
+| `INTEGRATE_VERSION` | 6 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
 | `SNR_GAIN_VERSION` | 5 | `stack` | how much the SNR of the master beats that of the best frame |
 | `DRIZZLE_KERNEL_VERSION` | 2 | `stack` | drizzle; `SLM_DZV` |
 | `ENGINE_VERSION` | 2 | `engine` | the per-pixel combine, for calibration masters and master lights |
 | `FITS_ARTIFACT_VERSION` | 5 | `stack` | the `.athf` star list file |
 | `LN_GRID_VERSION` | 1 | `stack` | the `.athln` normalization file |
 | `PIPELINE_VERSION` | 1 | `pipeline` | the command's stages; `SLM_PLV` |
-| `MEASURE_VERSION` | 16 | `rustafits` | the star fit itself; `SLM_MV` |
+| `MEASURE_VERSION` | 18 | `rustafits` | the star fit itself; `SLM_MV` |
 
 ## Developing starloom
 
@@ -334,7 +337,12 @@ The deringing clamps of the cubic and Lanczos kernels, the bicubic B-spline eval
 
 ### Normalization
 
-Local normalization (a per-pixel scale and offset on a coarse grid, a robust background model per frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and uses the thin-plate spline and the robust Chauvenet location listed here.
+| What it gives us | Paper |
+| ---- | ---- |
+| The background's surface: cubic B-splines on a coarse grid of knots, held by the differences of their coefficients | Eilers, P. H. C., Marx, B. D. (1996). Flexible smoothing with B-splines and penalties. Statistical Science 11, 89. [doi:10.1214/ss/1038425655](https://doi.org/10.1214/ss/1038425655) |
+| The bending energy those differences stand for, which costs a plane nothing | Duchon, J. (1977). Splines minimizing rotation-invariant semi-norms in Sobolev spaces. In: Constructive Theory of Functions of Several Variables, Lecture Notes in Mathematics 571, 85. Springer |
+
+Local normalization itself (a per-pixel scale and offset on a coarse grid, the background of the difference between the reference and the scaled frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and also uses the thin-plate spline and the robust Chauvenet location listed here.
 
 ### Rejection
 
@@ -343,6 +351,8 @@ Local normalization (a per-pixel scale and offset on a coarse grid, a robust bac
 | ESD rejection: Rosner's statistic and critical values, with a stop of starloom's own (below) | Rosner, B. (1983). Percentage Points for a Generalized ESD Many-Outlier Procedure. Technometrics 25, 165. [doi:10.1080/00401706.1983.10487848](https://doi.org/10.1080/00401706.1983.10487848) |
 | Robust Chauvenet rejection, and the robust location used for the flux ratios of local normalization | Maples, M. P., Reichart, D. E., Konz, N. C., Berger, T. A., Trotter, A. S., Martin, J. R., Dutton, D. A., Paggen, M. L., Joyner, R. E., Salemi, C. P. (2018). Robust Chauvenet Outlier Rejection. The Astrophysical Journal Supplement Series 238, 2. [doi:10.3847/1538-4365/aad23d](https://doi.org/10.3847/1538-4365/aad23d), [arXiv:1807.05276](https://arxiv.org/abs/1807.05276) |
 | Winsorizing (clamping the tails to a cut-off) in the winsorized sigma clip | Huber, P. J. (1981). Robust Statistics. Wiley. [doi:10.1002/0471725250](https://doi.org/10.1002/0471725250) |
+| The noise a sample is expected to have, in the clip `auto` takes under 8 frames: the variance of the sky and the photons of the light on top of it (the CCD equation) | Newberry, M. V. (1991). Signal-to-noise considerations for sky-subtracted CCD data. Publications of the Astronomical Society of the Pacific 103, 122. [doi:10.1086/132801](https://doi.org/10.1086/132801) |
+| The noise of the median itself, from its influence function | Hampel, F. R. (1974). The Influence Curve and Its Role in Robust Estimation. Journal of the American Statistical Association 69, 383. [doi:10.1080/01621459.1974.10482962](https://doi.org/10.1080/01621459.1974.10482962) |
 | The inverse error function behind the Chauvenet quantiles | Giles, M. (2012). Approximating the erfinv Function. In: GPU Computing Gems Jade Edition, 109. Elsevier. [doi:10.1016/B978-0-12-385963-1.00010-1](https://doi.org/10.1016/B978-0-12-385963-1.00010-1) |
 | The Student's t density in the angle form behind the ESD critical values (26.7.1), the normal quantile (26.2.23) and the Cornish–Fisher terms (26.7.5) that start their root search | Abramowitz, M., Stegun, I. A. (eds.) (1964). Handbook of Mathematical Functions with Formulas, Graphs, and Mathematical Tables. National Bureau of Standards, Applied Mathematics Series 55 |
 | The ratio of two gamma functions half an integer apart (the t density's normaliser above ν = 64) | NIST Digital Library of Mathematical Functions, §5.11, Asymptotic Expansions. [dlmf.nist.gov/5.11](https://dlmf.nist.gov/5.11) |
@@ -353,6 +363,8 @@ Local normalization (a per-pixel scale and offset on a coarse grid, a robust bac
 **ESD is not Rosner's generalized ESD.** It stops at the first test that fails; the paper takes the largest test that passes. What the stop buys: on long stacks the star cores of the sharpest frames stay whole (on 92 mono frames the median core peak is 1.00 of the unrejected stack; Rosner's rule 0.80, the linear fit 0.94). On 24 colour frames of mixed seeing it cuts a few more cores than the linear fit does. What it costs: equal outliers mask each other. They are removed up to about one frame in ten to twelve (2 of 24, 3 of 30, 8 of 92, 13 of 160) and stay above that, where the linear fit still removes most of 13 of 92, so a hot pixel that falls on one spot in many undithered frames stays. `auto` takes it from 20 frames; `linearFitClip` stays a choice.
 
 The ESD critical value is read from the sine of the t quantile's angle, `λ = (m−1)·sin θ/√m`, so it needs no cap on `t`, and the t tail is the series `S = (2/ν)·₂F₁(1−ν/2, 1; ν/2+1; −w)`, `w = (1 − sin θ)/(1 + sin θ)`: finite and positive for even `ν`, free of cancellation in both tails. That series was derived for this crate; we did not find it in the literature we searched (which is not a claim that it is new; the search is listed in [docs/methods-0.3.0.md](docs/methods-0.3.0.md)). The quantile is the root of the series by Halley's method in `ln t`. The least-absolute-deviation line of the linear-fit clip is a standard exact method (the two papers above); our own parts are its integer first-order test at a vertex with more than two points on the line, and the rule that picks one canonical line (the midpoint of the optimal slopes, then of the optimal intercepts) when the minimum is not unique, so the answer does not depend on where the search starts.
+
+**The clip by expected noise** (3 to 7 frames under `auto`) follows two programs' published descriptions; both were read, no code was taken. IRAF's `ccdclip` (`imcombine`, help page) clips by the CCD equation about the median until nothing more goes; we take its noise terms, from the measured sky noise and the gain, and its loop. AstroDrizzle's `driz_cr` (DrizzlePac, `drizCR.py`) tolerates 1.2 times the step between neighbouring pixels of the median image (`driz_cr_scale`); we take that number, in quadrature with the noise. Two parts are our own: the seeing's share of a star's light, `(FWHM_median / FWHM)²`, in place of `ccdclip`'s fixed sensitivity term, and the factor that says how much of the measured noise is left after the debayer and the resampling, read off the differences between the group's own frames. Siril and PixInsight advise the percentile clip for such small sets; its limits do not know the noise.
 
 Min/max, percentile and sigma clipping have no paper. They are the usual clipping rules of the stacking literature, and the exact loops (the rejection loop of the linear fit around its line, the 1.134 winsorizing correction) are written down in math reference §3.4.
 

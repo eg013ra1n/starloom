@@ -2,7 +2,8 @@
 
 use anyhow::{anyhow, Result};
 
-use crate::fits_writer::{Card, CardValue};
+use crate::fits_writer::card::format_card;
+use crate::fits_writer::{Card, CardValue, FitsWriteError};
 use crate::pipeline::versions::{all_versions, VERSION_CARDS};
 use crate::pipeline::PIPELINE_VERSION;
 
@@ -63,6 +64,17 @@ pub fn version_card(card: &str) -> Result<Card> {
     Ok(Card::new(card, CardValue::Integer(i64::from(value)))?.with_comment(key))
 }
 
+/// A card that keeps `comment` only when the whole card fits one 80-column record (Athenaeum's
+/// `card_with_optional_comment`): for a value whose length is the user's, a file's name or the camera's.
+pub(crate) fn card_with_optional_comment(keyword: &str, value: CardValue, comment: &str) -> Result<Card> {
+    let with = Card::new(keyword, value.clone())?.with_comment(comment);
+    match format_card(&with) {
+        Ok(records) if records.len() == 1 => Ok(with),
+        Ok(_) | Err(FitsWriteError::CommentTooLong(_)) => Ok(Card::new(keyword, value)?),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The three cards of every pipeline file: [`SLM_VER`] (this crate's version), [`SLM_CFG`] (`cfg_hash`, from
 /// [`config_hash`](crate::pipeline::config_hash)) and [`SLM_PLV`] ([`PIPELINE_VERSION`]), in that order.
 pub fn common_cards(cfg_hash: &str) -> Result<Vec<Card>> {
@@ -92,5 +104,16 @@ mod tests {
         assert!(matches!(&cards[0].value, Some(CardValue::Str(v)) if v == env!("CARGO_PKG_VERSION")));
         assert!(matches!(&cards[1].value, Some(CardValue::Str(v)) if v == "0123456789abcdef"));
         assert!(matches!(&cards[2].value, Some(CardValue::Integer(1))));
+    }
+
+    #[test]
+    fn a_long_name_drops_the_comment_and_keeps_the_value() {
+        let card = |name: &str| {
+            card_with_optional_comment("SLM_REF", CardValue::Str(name.to_string()), "registration reference").unwrap()
+        };
+        let long = "x".repeat(60);
+        assert!(card(&long).comment.is_none());
+        assert!(matches!(card(&long).value, Some(CardValue::Str(v)) if v == long));
+        assert_eq!(card("c_Light_0001.fits").comment.as_deref(), Some("registration reference"));
     }
 }

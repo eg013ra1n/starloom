@@ -19,7 +19,7 @@ use crate::stacking::integrate::LnStarSelection;
 use crate::stacking::psf_signal::StarFit;
 
 /// One side of a pair: the plane the scale reads (sanitized of NaN),
-/// and its background model's noise.
+/// and its local noise.
 #[derive(Clone, Copy)]
 pub struct SelectionSide<'a> {
     /// The side's plane, row-major, `width × height`, in normalized units.
@@ -28,7 +28,7 @@ pub struct SelectionSide<'a> {
     pub width: usize,
     /// Plane height in pixels.
     pub height: usize,
-    /// The side's background model noise: local sigma per tile.
+    /// The side's local noise: sigma per tile.
     pub noise: &'a TileNoise,
     /// Per fit of this side, whether the sensor clipped the star in a frame the plane is made of: the LN reference's
     /// side only ([`super::PreparedReferenceChannel::clipped`]). `None` on every target side, whose clipped stars are

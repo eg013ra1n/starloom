@@ -403,15 +403,12 @@ pub struct SelectionConfig {
     /// frames: a trailed one read 0.465, the usable ones 0.30 at most). `None` = the trail bar is off.
     pub max_streak_share: Option<f64>,
     /// The gross trail bar's cover: the share of the field's area (of the 8 × 8 equal cells, all 64 counted) where
-    /// the streaks are the majority, a cell counting at 5 judged seeds or more (`ChannelMeasurement::streak_cover`),
+    /// the streaks are the majority and not all on one straight line (`ChannelMeasurement::streak_cover`),
     /// so a satellite, a comet's tail or a tree edge (streaks on a line or in a region) does not make a frame
-    /// trailed: a straight line crosses at most 15 cells of the grid, so one line reads at most 15 / 64 = 0.234
-    /// whatever the field's density; the bound is per line, so two parallel trails can read up to about 30 / 64
-    /// (0.47) and a sparse field crossed by two satellites can read as grossly trailed (measured satellite frames
-    /// read 0.17 at most). Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30 (measured gross
-    /// trails read 0.34 at least). A sparse field (few cells with 5 judged seeds) cannot read as grossly trailed by
-    /// one line: it is left to the label and the user, the safe side. Read only when [`Self::max_streak_share`] is
-    /// set.
+    /// trailed: one line streaks no cell by itself, and it crosses at most 15 cells of the grid, so with a trailed star
+    /// or a galaxy beside it in each of them it reads at most 15 / 64 = 0.234 whatever the field's density. Two satellites
+    /// streak only the cells they share. Range 0.25 to 0.8 (below 15 / 64 one line can fire the bar); default 0.30
+    /// (measured gross trails read 0.34 at least). Read only when [`Self::max_streak_share`] is set.
     pub streak_cover: f64,
     /// The gross defocus bar: a frame whose ring census tested at least [`GROSS_DEFOCUS_MIN_TESTED`] stars is grossly
     /// defocused when more than this share of them are rings (`ChannelMeasurement::rings` of `ring_tested`; the test
@@ -1143,9 +1140,11 @@ mod tests {
                     streak_cover: 0.0,
                     rings: None,
                     ring_tested: None,
+                    uncertain_gain_e_per_unit: None,
                     timings: MeasureTimings::default(),
                 })
                 .collect(),
+            gain_e_per_unit: None,
         }
     }
     fn input(m: &FrameMeasurement) -> WeightInput<'_> {

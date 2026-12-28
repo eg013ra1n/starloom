@@ -1,6 +1,6 @@
 //! Relative scale between one target frame and the LN reference: the RCR location of the matched stars' PSF-flux
-//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. It enters the additive term (`B = B_ref − s·B_tgt`) and is the
-//! grid's multiplicative `A`.
+//! ratios, `s = RCR_loc(flux_ref,k / flux_tgt,k)`. It is the grid's multiplicative
+//! `A`, and the additive `B` is the background of `reference − A·frame`.
 //!
 //! Both planes are read the same way: the reference's seeds are the integrated reference's own measured stars
 //! (`reference_seeds`) and the target's are the frame's one stored star list (every kept fit of its `.p0` list,
@@ -25,7 +25,7 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::aperture::{self, ApertureSide, FiniteMask};
-use super::background::{TileNoise, TileTable, CLEANING};
+use super::background::{TileNoise, TileTable};
 use super::selection::{self, SelectionRule, SelectionSide};
 use super::LnError;
 use crate::geometry::kdtree::KdTree2;
@@ -262,8 +262,7 @@ pub struct ScaleTimings {
 }
 
 /// What the scale estimator needs beyond the two fit lists: the selection and both sides' planes and noise. Built per
-/// frame and channel by `normalize_frame` (the reference side from the group's, or on a project member the
-/// restricted, background model — P-7).
+/// frame and channel by `normalize_frame`.
 pub struct ScaleInputs<'a> {
     /// The star selection: peak signal-to-noise cut and star cap.
     pub selection: LnStarSelection,
@@ -1805,9 +1804,9 @@ pub fn relative_scale(
 ) -> Result<ScaleResult, LnError> {
     let prepared = PreparedReferenceChannel::build(reference, width, height, measure, None);
     let ref_noise =
-        TileNoise::from_table(&TileTable::measure(reference, width, height, &CLEANING, None));
+        TileNoise::from_table(&TileTable::measure(reference, width, height, None));
     let tgt_noise =
-        TileNoise::from_table(&TileTable::measure(target, width, height, &CLEANING, None));
+        TileNoise::from_table(&TileTable::measure(target, width, height, None));
     let (ref_present, tgt_present) = (
         FiniteMask::from_plane(reference, width, height),
         FiniteMask::from_plane(target, width, height),
@@ -3171,7 +3170,7 @@ mod tests {
     }
 
     fn noise_of(plane: &[f32]) -> TileNoise {
-        TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, &CLEANING, None))
+        TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, None))
     }
 
     /// Athenaeum issue #80 through the production scale call: the reference stars marked clipped are left out, and
@@ -3863,7 +3862,7 @@ mod tests {
         let measure = MeasureOptions::for_test(9000);
         let present = FiniteMask::all(w, h);
         let noise_of_plane =
-            |p: &[f32]| TileNoise::from_table(&TileTable::measure(p, w, h, &CLEANING, None));
+            |p: &[f32]| TileNoise::from_table(&TileTable::measure(p, w, h, None));
         let mut out = Vec::new();
         for (target_flux, truth) in [(0.8, 1.25), (1.25, 0.8)] {
             let all_arms: [(&str, LnFluxEstimator, LnAperture, LnStarSelection); 3] = [

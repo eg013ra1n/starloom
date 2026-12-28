@@ -19,7 +19,6 @@ use starloom::stacking::drizzle::{drizzle_group, DrizzleFrame, DrizzleInput, Dri
 use starloom::stacking::integrate::{
     integrate_group, GroupInput, GroupProgress, IntegrationConfig, LocalNormalizationConfig, NormalizationConfig, StackFrame,
 };
-use starloom::stacking::ln::background::{BackgroundModel, TileTable, CLEANING};
 use starloom::stacking::ln::{build_reference, normalize_frame, LnReferenceForDetection, LnScaleSeeds};
 use starloom::stacking::measure::{measure_frame_full, measure_planes_diagnosed, MeasureOptions};
 use starloom::stacking::psf_signal::StarFit;
@@ -143,13 +142,12 @@ fn read(paths: &[PathBuf], dir: &Path, (cw, ch, deg): (usize, usize, f64), pool:
     let reference = build_reference(&input, &included, 6, pool, &cancel, io, &|_, _| {}).unwrap();
     let cfg = LocalNormalizationConfig { enabled: true, scale: 256, ..Default::default() };
     let for_detection = LnReferenceForDetection::build_masked(&reference, &opts, Some(pool), &[]);
-    let models = vec![BackgroundModel::fit(TileTable::measure(&reference.planes[0], cw, ch, &CLEANING, Some(pool)), cfg.scale).expect("a background")];
     let ln: Vec<_> = frames
         .iter()
         .zip(&lists)
         .map(|(f, list)| {
             normalize_frame(
-                &reference, &for_detection, &models, f, LnScaleSeeds::Measured(list), &cfg, cfg.scale, &opts,
+                &reference, &for_detection, f, LnScaleSeeds::Measured(list), &cfg, cfg.scale, &opts,
                 Interpolation::BicubicBSpline, 0.3, &dir.join(format!("f{}.athln", f.frame_id)), Some(pool), &cancel,
             )
             .map(|o| (o.scale, o.matches))
