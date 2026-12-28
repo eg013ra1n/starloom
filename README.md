@@ -250,7 +250,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | Constant | Value | Layer | What it covers |
 | ---- | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
-| `MEASURE_STAGE_VERSION` | 11 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
+| `MEASURE_STAGE_VERSION` | 12 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
 | `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
 | `LN_MODEL_VERSION` | 11 | `stack` | local normalization; `SLM_LNV` |
 | `INTEGRATE_VERSION` | 5 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
@@ -260,7 +260,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | `FITS_ARTIFACT_VERSION` | 5 | `stack` | the `.athf` star list file |
 | `LN_GRID_VERSION` | 1 | `stack` | the `.athln` normalization file |
 | `PIPELINE_VERSION` | 1 | `pipeline` | the command's stages; `SLM_PLV` |
-| `MEASURE_VERSION` | 17 | `rustafits` | the star fit itself; `SLM_MV` |
+| `MEASURE_VERSION` | 18 | `rustafits` | the star fit itself; `SLM_MV` |
 
 ## Developing starloom
 
