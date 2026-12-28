@@ -45,13 +45,12 @@ use std::sync::Mutex;
 use anyhow::{anyhow, bail, Context, Result};
 use astroimage::header::{header_key_map, header_text, FrameFacts};
 
-use crate::fits_writer::card::format_card;
-use crate::fits_writer::{write_fits_f32, write_image_f32, Card, CardValue, FitsWriteError, OutputFormat, XisfBounds};
+use crate::fits_writer::{write_fits_f32, write_image_f32, Card, CardValue, OutputFormat, XisfBounds};
 use crate::integration::engine::EngineProgress;
 use crate::integration::plane_reader::PlaneReader;
 use crate::integration::IntegrationError;
 use crate::pipeline::calibrate::{card_from_kv, encode_ident, file_name_of};
-use crate::pipeline::cards::version_card;
+use crate::pipeline::cards::{card_with_optional_comment, version_card};
 use crate::pipeline::drizzle::{self, DrizzleReport};
 use crate::pipeline::formats::{
     commit_stage, part_path, Entry, FrameStatus, MeasureReport, NormalizeFrame, NormalizeReport, NormalizeStatus,
@@ -710,17 +709,6 @@ fn ln_grids(
     Ok(LnPlan { grids: Some(grids), dropped })
 }
 
-/// A string card that keeps `comment` only when the whole card fits one 80-column record (Athenaeum's
-/// `card_with_optional_comment`).
-fn card_with_optional_comment(keyword: &str, value: &str, comment: &str) -> Result<Card> {
-    let with = Card::new(keyword, CardValue::Str(value.to_string()))?.with_comment(comment);
-    match format_card(&with) {
-        Ok(records) if records.len() == 1 => Ok(with),
-        Ok(_) | Err(FitsWriteError::CommentTooLong(_)) => Ok(Card::new(keyword, CardValue::Str(value.to_string()))?),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// The anchor's copy-through cards ([`MASTER_COPY_THROUGH`]), read from its header and sorted by keyword, as
 /// Athenaeum's `source_cards_from_file` reads them.
 fn copy_through_cards(path: &Path) -> Result<Vec<Card>> {
@@ -761,7 +749,7 @@ fn master_cards(cfg: &AlgorithmConfig, members: &[StackFrame], anchor: usize, re
     }
     cards.extend(header_cards(reference)?.into_iter().filter(|c| is_wcs(&c.keyword)));
     cards.extend(common_cards(&config_hash(cfg))?);
-    cards.push(card_with_optional_comment(SLM_REF, &encode_ident(&file_name_of(reference)), "registration reference")?);
+    cards.push(card_with_optional_comment(SLM_REF, CardValue::Str(encode_ident(&file_name_of(reference))), "registration reference")?);
     for card in MASTER_VERSION_CARDS {
         cards.push(version_card(card)?);
     }
@@ -844,16 +832,6 @@ mod tests {
             assert!(version_card(card).is_ok(), "{card}");
         }
         assert!(!MASTER_VERSION_CARDS.contains(&"SLM_DZV") && !MASTER_VERSION_CARDS.contains(&"SLM_LCV"));
-    }
-
-    #[test]
-    fn a_long_reference_name_drops_the_comment_and_keeps_the_value() {
-        let long = "x".repeat(60);
-        let card = card_with_optional_comment(SLM_REF, &long, "registration reference").unwrap();
-        assert!(card.comment.is_none());
-        assert!(matches!(card.value, Some(CardValue::Str(ref v)) if *v == long));
-        let short = card_with_optional_comment(SLM_REF, "c_Light_0001.fits", "registration reference").unwrap();
-        assert_eq!(short.comment.as_deref(), Some("registration reference"));
     }
 
     #[test]

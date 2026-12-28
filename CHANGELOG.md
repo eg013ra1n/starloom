@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lights that another program aligned** are measured on the pixels their image covers. The black border was taken for
   sky: with a quarter of the frame empty the noise read a third of its value, and the light weighed far too much. This
   needs a rustafits that has `star_measure::domain::covered_pixels`.
+- **`starloom register --write-registered`** no longer fails when the reference's file name is longer than about 45
+  characters, nor `starloom master` on a camera, telescope or filter name as long. The card keeps the name and leaves its
+  comment out.
 - **Raw lights without a stated gain** have it read from their background without the stars in it, which made it too low.
   **Calibrated ones** no longer take one from a background that was subtracted.
 

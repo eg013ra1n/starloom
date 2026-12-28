@@ -32,6 +32,7 @@ use crate::fits_writer::{write_fits_f32_streaming_with, Card, CardValue, Durabil
 use crate::geometry::header_pixel_scale_arcsec;
 use crate::integration::plane_reader::PlaneReader;
 use crate::pipeline::calibrate::{card_from_kv, encode_ident, file_name_of};
+use crate::pipeline::cards::card_with_optional_comment;
 use crate::pipeline::formats::{
     commit_stage, part_path, Entry, MeasureFrame, MeasureReport, TransformFrame, TransformsReport, WeightsReport, NOT_REGISTERED,
     REGISTRATION_FAILED, TRANSFORMS_FILE, WEIGHTS_FILE,
@@ -282,7 +283,7 @@ fn registered_cards(source: &Path, to: &RegisteredOut<'_>) -> Result<Vec<Card>> 
     }
     cards.extend(to.wcs.iter().cloned());
     cards.extend(common_cards(to.cfg_hash)?);
-    cards.push(Card::new(SLM_REF, CardValue::Str(encode_ident(to.reference_name)))?.with_comment("registration reference"));
+    cards.push(card_with_optional_comment(SLM_REF, CardValue::Str(encode_ident(to.reference_name)), "registration reference")?);
     Ok(cards)
 }
 

@@ -1861,7 +1861,9 @@ fn register_accepts_a_reference_outside_the_frames() {
     let work = tmp.path().join("work");
     let frames = shifted_frames(&tmp.path().join("cal"))[..5].to_vec();
     let wcs = [real_card("CRVAL1", 83.82), real_card("CRVAL2", -5.39), str_card("CTYPE1", "RA---TAN")];
-    let outside = field_frame(&tmp.path().join("elsewhere").join("reference.fits"), &grid_stars(), 1.0, 1.0, 1.0, 99, &wcs);
+    // As long as a capture program makes it: the card's comment no longer fits beside it.
+    let name = "NGC7000_Light_Ha_300s_gain100_-10C_2026-12-28T01-02-03_0001.fits";
+    let outside = field_frame(&tmp.path().join("elsewhere").join(name), &grid_stars(), 1.0, 1.0, 1.0, 99, &wcs);
     let c = cfg();
     let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
     let report = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(outside.clone()), &c, true).unwrap();
@@ -1889,7 +1891,7 @@ fn register_accepts_a_reference_outside_the_frames() {
         assert_eq!(path, &register_dir(&work).join("registered").join(format!("c_Light_{k:04}.fits")));
         let cards = keys(path);
         assert_eq!(cards.get("CTYPE1").map(String::as_str), Some("RA---TAN"));
-        assert!(cards.contains_key("CRVAL1") && cards.contains_key("SLM_VER") && cards.get("SLM_REF").map(String::as_str) == Some("reference.fits"));
+        assert!(cards.contains_key("CRVAL1") && cards.contains_key("SLM_VER") && cards.get("SLM_REF").map(String::as_str) == Some(name));
         no_ath_cards(path);
         let (w, h, data) = read_plane(path, &tmp.path().join(format!("scratch{k}")));
         assert_eq!((w, h), (768, 512));
