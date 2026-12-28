@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Frames whose stars are drawn out at a slant** are dropped by `max_streak_share` as those along the pixel rows are. A slanted
-  trail was counted as several stars, and a frame of 20 px trails entered the stack at most angles. The bars are the same. This
-  needs a rustafits with `MEASURE_VERSION` 18.
+  trail was counted as several stars, and a frame of 20 px trails entered the stack at most angles. The bars are the same.
+  `streak_cover` tells a frame of few stars as well: a cell of the field no longer needs five judged stars, but two streaks
+  that are not one satellite. This needs a rustafits with `MEASURE_VERSION` 18.
 - **Lights that another program aligned** are measured on the pixels their image covers. The black border was taken for
   sky: with a quarter of the frame empty the noise read a third of its value, and the light weighed far too much. This
   needs a rustafits that has `star_measure::domain::covered_pixels`.
