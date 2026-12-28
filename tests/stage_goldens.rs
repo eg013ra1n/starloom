@@ -534,6 +534,7 @@ fn compute(pool: &Arc<rayon::ThreadPool>) -> Vec<Computed> {
                 height: 256,
                 channels: vec![Default::default()],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: weight(1.0),
             exposure_s: 180.0,

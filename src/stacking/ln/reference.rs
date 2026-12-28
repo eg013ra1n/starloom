@@ -503,6 +503,7 @@ mod tests {
             height: 64,
             channels: vec![ChannelMeasurement::default(); 2],
             duration_ms: 0,
+            gain_e_per_unit: None,
         };
         let included: Vec<usize> = (0..6).collect();
         let integration = IntegrationConfig::default();
@@ -632,6 +633,7 @@ mod tests {
                     height: H,
                     channels: vec![ChannelMeasurement::default(); C],
                     duration_ms: 0,
+                    gain_e_per_unit: None,
                 },
                 weight: FrameWeight {
                     channels: vec![1.0; C],

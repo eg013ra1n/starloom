@@ -1638,6 +1638,7 @@ mod tests {
                 height: H,
                 channels: vec![Default::default()],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight {
                 channels: vec![1.0],
@@ -1804,6 +1805,7 @@ mod tests {
                 height: H,
                 channels: vec![Default::default()],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight {
                 channels: vec![1.0],
@@ -1977,6 +1979,7 @@ mod tests {
                     height: H,
                     channels: vec![Default::default()],
                     duration_ms: 0,
+                    gain_e_per_unit: None,
                 },
                 weight: FrameWeight {
                     channels: vec![1.0],
@@ -2126,6 +2129,7 @@ mod tests {
                 height: H,
                 channels: vec![Default::default()],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight {
                 channels: vec![1.0],
@@ -2410,6 +2414,7 @@ mod tests {
                 height: H,
                 channels: vec![Default::default()],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight {
                 channels: vec![1.0],
@@ -2531,6 +2536,7 @@ mod tests {
                 height: FX_H,
                 channels: vec![Default::default(); planes],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight {
                 channels: vec![1.0; planes],

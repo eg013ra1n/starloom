@@ -686,6 +686,7 @@ mod tests {
                 height: 48,
                 channels: vec![ChannelMeasurement { stars_fitted: stars, ..Default::default() }],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             }),
             weight: Some(FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None }),
             included: true,

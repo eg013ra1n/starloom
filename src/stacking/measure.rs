@@ -460,6 +460,10 @@ pub struct FrameMeasurement {
     pub channels: Vec<ChannelMeasurement>,
     /// Wall time of the whole frame's measurement, in milliseconds.
     pub duration_ms: u64,
+    /// The stated gain the frame was measured with, the caller's or its header's, in e- per unit of its samples; `None` when
+    /// neither stated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_e_per_unit: Option<f64>,
 }
 
 impl FrameMeasurement {
@@ -1180,7 +1184,7 @@ pub(crate) fn file_domain(
 
 /// A float file's stated gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the
 /// header has neither, is unreadable (logged) or the figure is not positive.
-pub(crate) fn header_gain_per_unit(path: &Path) -> Option<f64> {
+fn header_gain_per_unit(path: &Path) -> Option<f64> {
     match astroimage::header::read_header_key_map(path) {
         Ok(map) => {
             let stated = |key| map.number(key).filter(|g| g.is_finite() && *g > 0.0);
@@ -1250,6 +1254,7 @@ fn assemble_frame(
 ) -> (FrameMeasurement, Vec<StarFit>) {
     let mut channels = Vec::with_capacity(planes.len());
     let mut list: Vec<StarFit> = Vec::new();
+    let mut gain_e_per_unit = None;
     for (plane, measured) in planes.into_iter().enumerate() {
         let pm = measured.measurement;
         let mut m = pm.channel;
@@ -1273,6 +1278,7 @@ fn assemble_frame(
         );
         if plane == 0 {
             list = pm.fits;
+            gain_e_per_unit = pm.gain.filter(|_| pm.gain_source == sm::GainSource::Stated).map(|g| g * f64::from(ADU_SCALE));
         }
         channels.push(m);
     }
@@ -1282,6 +1288,7 @@ fn assemble_frame(
             height: h,
             channels,
             duration_ms: elapsed.as_millis() as u64,
+            gain_e_per_unit,
         },
         list,
     )
@@ -1582,7 +1589,7 @@ mod tests {
         assert!(ch.stars_fitted >= 4.0, "the stars are fitted: {}", ch.stars_fitted);
         assert_eq!((ch.fwhm_px, ch.eccentricity, ch.beta), (None, None, None));
         // The frame says it is not measured: the figures are absent, never a 0.0.
-        let fm = FrameMeasurement { width: 480, height: 320, channels: vec![ch.clone()], duration_ms: 0 };
+        let fm = FrameMeasurement { width: 480, height: 320, channels: vec![ch.clone()], duration_ms: 0, gain_e_per_unit: None };
         assert_eq!((fm.mean_fwhm_px_measured(), fm.mean_eccentricity_measured()), (None, None));
         assert!(!fm.is_measured());
     }
@@ -1802,7 +1809,8 @@ mod tests {
                 mono.psf_signal_weight / whole.psf_signal_weight,
             );
             if border == 0 {
-                assert_eq!(format!("{old:?}"), format!("{mono:?}"), "a light that fills its canvas is what it was");
+                let same = ChannelMeasurement { timings: old.timings.clone(), ..mono.clone() };
+                assert_eq!(format!("{old:?}"), format!("{same:?}"), "a light that fills its canvas is what it was");
             }
             let there = stars.iter().filter(|s| s.x > border as f64 + 8.0).count();
             for c in file("colour.fits", &cut).iter().chain([&mono]) {

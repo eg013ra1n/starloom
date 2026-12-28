@@ -1146,6 +1146,7 @@ mod tests {
                     timings: MeasureTimings::default(),
                 })
                 .collect(),
+            gain_e_per_unit: None,
         }
     }
     fn input(m: &FrameMeasurement) -> WeightInput<'_> {

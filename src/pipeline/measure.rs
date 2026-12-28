@@ -985,7 +985,7 @@ mod tests {
             streak_cover: if gross { 0.9 } else { 0.0 },
             ..ChannelMeasurement::default()
         };
-        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0 }
+        FrameMeasurement { width: 10, height: 10, channels: vec![plane], duration_ms: 0, gain_e_per_unit: None }
     }
 
     /// Athenaeum issue #29, Codex r1: the CLI's fold leaves a gross frame out of the donation and out of the take, as the

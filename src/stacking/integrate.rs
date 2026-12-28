@@ -32,7 +32,7 @@ use crate::stacking::common_set;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
 use crate::stacking::measure::{
-    header_gain_per_unit, measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
+    measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
 };
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
@@ -1275,45 +1275,24 @@ fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
     }
 }
 
-/// By what share of a star's light a frame of FWHM `fwhm` may stand under and over the group's typical one: a star's peak
-/// goes as `1 / FWHM²` when its light is kept, and what the peak has more the wings have less, so both ways count. No
-/// share for a frame, or a group, with no measured stars.
-fn star_shares(fwhm: Option<f64>, typical: Option<f64>) -> (f64, f64) {
-    let (Some(f), Some(t)) = (fwhm, typical) else { return (0.0, 0.0) };
-    let more = (t / f).max(f / t).powi(2);
-    (1.0 - 1.0 / more, more - 1.0)
-}
-
 /// What noise the samples of plane `p` are expected to have ([`Rejection::ExpectedNoise`]), from the frames'
-/// measurements: `gains[k]` is frame `frame_indices[k]`'s gain, in electrons per unit of its samples.
-fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], p: usize, gains: &[Option<f64>]) -> ExpectedNoise {
-    // the stars' size on the reference grid, where the samples are compared
-    let fwhm = |i: usize| {
-        let f = &frames[i];
-        f.measurement.channels[p].fwhm_px.map(|w| w * f.map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0)
+/// measurements.
+fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], p: usize) -> ExpectedNoise {
+    let of = |&i: &usize| {
+        let (m, c) = (&frames[i].measurement, &frames[i].measurement.channels[p]);
+        // the stars' size on the reference grid, where the samples are compared
+        let fwhm = c.fwhm_px.map(|w| w * frames[i].map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0);
+        FrameNoise {
+            sky: c.median as f32,
+            noise: c.noise as f32,
+            per_light: m.gain_e_per_unit.map_or(0.0, |g| 1.0 / g) as f32,
+            fwhm: fwhm.map(|w| w as f32),
+        }
     };
-    let mut widths: Vec<f64> = frame_indices.iter().filter_map(|&i| fwhm(i)).collect();
-    widths.sort_by(f64::total_cmp);
-    let typical = (!widths.is_empty()).then(|| (widths[(widths.len() - 1) / 2] + widths[widths.len() / 2]) / 2.0);
-    ExpectedNoise {
-        frames: frame_indices
-            .iter()
-            .zip(gains)
-            .map(|(&i, gain)| {
-                let c = &frames[i].measurement.channels[p];
-                let (star_low, star_high) = star_shares(fwhm(i), typical);
-                FrameNoise {
-                    sky: c.median as f32,
-                    noise: c.noise as f32,
-                    per_light: gain.map_or(0.0, |g| 1.0 / g) as f32,
-                    star_low: star_low as f32,
-                    star_high: star_high as f32,
-                }
-            })
-            .collect(),
-        // Twice its FWHM from the centre a star is down to about a hundredth of its peak.
-        star_reach: widths.last().map_or(0, |w| (2.0 * w).ceil() as usize),
-    }
+    let frames: Vec<FrameNoise> = frame_indices.iter().map(of).collect();
+    // Twice its FWHM from the centre a star is down to about a hundredth of its peak.
+    let star_reach = frames.iter().filter_map(|f| f.fwhm).map(|w| (2.0 * w).ceil() as usize).max().unwrap_or(0);
+    ExpectedNoise { frames, star_reach }
 }
 
 /// The per-plane engine loop shared by [`integrate_group`] and the LN
@@ -1470,11 +1449,6 @@ pub(crate) fn integrate_planes<'g>(
     .with_pool(Arc::clone(pool));
 
     let by_expected_noise = matches!(recipe.rejection, Rejection::ExpectedNoise { .. });
-    let gains: Vec<Option<f64>> = if by_expected_noise {
-        frame_indices.iter().map(|&i| header_gain_per_unit(&frames[i].path)).collect()
-    } else {
-        Vec::new()
-    };
 
     for p in 0..input.channels {
         if cancel.load(Ordering::Relaxed) {
@@ -1528,7 +1502,7 @@ pub(crate) fn integrate_planes<'g>(
         // caller is running the SECOND pass over a group's processed
         // (`.rejl`) bitmaps — owned here for the same borrow reason.
         let forced_plane = forced.map(|f| f.plane_source(p));
-        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, p, &gains));
+        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, p));
         let params = StackParams {
             rejection: &rejection_pairs,
             output: &output_pairs,
@@ -2537,6 +2511,7 @@ mod tests {
             height: 10,
             channels: vec![ChannelMeasurement::default(); channels],
             duration_ms: 0,
+            gain_e_per_unit: None,
         }
     }
 
@@ -2597,17 +2572,6 @@ mod tests {
                 sigma_high: 2.5
             }
         );
-    }
-
-    /// A star's peak goes as 1 / FWHM² with its light kept: 4 px against a typical 5 px stands 56 % over at the centre,
-    /// and by the same share of the other frame's light under it in the wings; no star measured, no share.
-    #[test]
-    fn a_frames_share_of_a_stars_light_follows_its_fwhm() {
-        let (low, high) = star_shares(Some(4.0), Some(5.0));
-        assert!((high - 0.5625).abs() < 1e-12 && (low - 0.36).abs() < 1e-12, "{low} {high}");
-        assert_eq!(star_shares(Some(5.0), Some(4.0)), (low, high));
-        assert_eq!(star_shares(Some(5.0), Some(5.0)), (0.0, 0.0));
-        assert_eq!(star_shares(None, Some(5.0)), (0.0, 0.0));
     }
 
     /// Issue #155: four frames of a dim sky (20 e- over 3 e- of other noise) under Auto lose under 1 % of their samples,

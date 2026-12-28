@@ -42,10 +42,8 @@ pub struct FrameNoise {
     pub noise: f32,
     /// The photon variance per unit of light above the sky, `1 / gain`; 0 when the gain is not known.
     pub per_light: f32,
-    /// The share of a star's light by which this frame may stand under the median for its seeing.
-    pub star_low: f32,
-    /// The share of a star's light by which this frame may stand over the median for its seeing.
-    pub star_high: f32,
+    /// The FWHM of its stars, in pixels of the output; `None` when none was measured.
+    pub fwhm: Option<f32>,
 }
 
 /// The expected noise of every frame of a stack, in the source's frame order, on one plane.
@@ -245,18 +243,30 @@ impl<'m> RowLimits<'m> {
             limits[i as usize].0 = s;
             inverse_sum += 1.0 / s;
         }
+        // the typical seeing of the frames that have this pixel: at a border the sharp ones may be missing
+        let mut widths: Vec<f32> = work.iter().filter_map(|&(_, i)| self.model.frames[i as usize].fwhm).collect();
+        let typical = (!widths.is_empty()).then(|| median(&mut widths));
         let of_median = std::f32::consts::FRAC_PI_2 * work.len() as f32 / (inverse_sum * inverse_sum);
         for &(_, i) in work {
-            let f = &self.model.frames[i as usize];
+            let (star_low, star_high) = star_shares(self.model.frames[i as usize].fwhm, typical);
             let s = limits[i as usize].0;
             let deviation = self.factor * (s * s + (of_median - 2.0 * s / inverse_sum).max(0.0)).sqrt();
             let within = |sigma: f32, share: f32| {
                 let noise = sigma * deviation;
                 share * light + (noise * noise + slope * slope).sqrt()
             };
-            limits[i as usize] = (within(self.sigmas.0, f.star_low), within(self.sigmas.1, f.star_high));
+            limits[i as usize] = (within(self.sigmas.0, star_low), within(self.sigmas.1, star_high));
         }
     }
+}
+
+/// By what share of a star's light a frame of FWHM `fwhm` may stand under and over the typical one: a star's peak goes as
+/// `1 / FWHM²` when its light is kept, and what the peak has more the wings have less, so both ways count. No share for a
+/// frame, or a group, with no measured stars.
+fn star_shares(fwhm: Option<f32>, typical: Option<f32>) -> (f32, f32) {
+    let (Some(f), Some(t)) = (fwhm, typical) else { return (0.0, 0.0) };
+    let more = (t / f).max(f / t).powi(2);
+    (1.0 - 1.0 / more, more - 1.0)
 }
 
 /// Whether a raw sample passes the user's range limits.
@@ -399,8 +409,7 @@ mod tests {
             }
             frames.push(data);
             pairs.push(NormalizationPair { scale: 1.0 / through, offset: SKY_E - sky / through });
-            let more = (fwhm(i) / 4.0).max(4.0 / fwhm(i)).powi(2);
-            noise.push(FrameNoise { sky, noise: deviation, per_light: 1.0, star_low: 1.0 - 1.0 / more, star_high: more - 1.0 });
+            noise.push(FrameNoise { sky, noise: deviation, per_light: 1.0, fwhm: Some(fwhm(i)) });
         }
         let model = ExpectedNoise { frames: noise, star_reach: 10 };
         Drawn { frames: Frames(frames), pairs, model }
@@ -513,10 +522,50 @@ mod tests {
         assert_eq!(factor(&nothing), 1.0);
     }
 
+    /// A star's peak goes as 1 / FWHM² with its light kept: 4 px against a typical 5 px stands 56 % over at the centre, and by
+    /// the same share of the other frame's light under it in the wings; no star measured, no share.
+    #[test]
+    fn a_frames_share_of_a_stars_light_follows_its_fwhm() {
+        let (low, high) = star_shares(Some(4.0), Some(5.0));
+        assert!((high - 0.5625).abs() < 1e-6 && (low - 0.36).abs() < 1e-6, "{low} {high}");
+        assert_eq!(star_shares(Some(5.0), Some(4.0)), (low, high));
+        assert_eq!(star_shares(Some(5.0), Some(5.0)), (0.0, 0.0));
+        assert_eq!(star_shares(None, Some(5.0)), (0.0, 0.0));
+    }
+
+    /// Codex on #155: of five frames, three sharp and two soft, two sharp ones do not reach a star at the border. The one that
+    /// does stands far over the median of the soft ones, and keeps its core.
+    #[test]
+    fn a_star_at_the_border_is_judged_by_the_seeing_of_the_frames_that_have_it() {
+        let widths = [3.0f32, 3.0, 3.0, 6.0, 6.0];
+        let frame = |w: f32| FrameNoise { sky: 0.0, noise: 0.0001, per_light: 0.0, fwhm: Some(w) };
+        let model = ExpectedNoise { frames: widths.map(frame).to_vec(), star_reach: 12 };
+        let pairs = [RowPair::Same(NormalizationPair::IDENTITY); 5];
+        // a row through the star's centre: the light goes as 1 / FWHM² at the peak
+        let light = |w: f32, x: usize| {
+            let r = (x as f32 - 20.0) / (w / 2.354_82);
+            0.1 * (3.0 / w).powi(2) * (-r * r / 2.0).exp()
+        };
+        let rows: Vec<f32> = widths
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &w)| (0..41).map(move |x| if i == 1 || i == 2 { f32::NAN } else { light(w, x) }))
+            .collect();
+        let row = RowLimits::new(&model, 1.0, (4.0, 3.0), &rows, &pairs);
+        assert!(!row.is_quiet(20));
+        let work = [0usize, 3, 4].map(|i| (rows[i * 41 + 20], i as u16));
+        let mut limits = vec![(0.0, 0.0); 5];
+        row.at(20, &work, &pairs, &mut limits);
+        for (v, i) in work {
+            let (low, high) = limits[i as usize];
+            assert!(row.centre(20) - v <= low && v - row.centre(20) <= high, "frame {i}: {v} about {}, {low} {high}", row.centre(20));
+        }
+    }
+
     /// A frame much better than the others is given their median's noise too; frames alike keep their own.
     #[test]
     fn a_much_better_frame_is_not_judged_by_its_own_noise_alone() {
-        let frame = |noise| FrameNoise { sky: 0.0, noise, per_light: 0.0, star_low: 0.0, star_high: 0.0 };
+        let frame = |noise| FrameNoise { sky: 0.0, noise, per_light: 0.0, fwhm: None };
         let limit = |noises: &[f32]| {
             let model = ExpectedNoise { frames: noises.iter().map(|&s| frame(s)).collect(), star_reach: 2 };
             let pairs = vec![RowPair::Same(NormalizationPair::IDENTITY); noises.len()];

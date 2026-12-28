@@ -224,7 +224,7 @@ mod tests {
             aperture_correction: Some(1.07),
             ..ChannelMeasurement::default()
         };
-        FrameMeasurement { width: 64, height: 48, channels: vec![channel], duration_ms: 12 }
+        FrameMeasurement { width: 64, height: 48, channels: vec![channel], duration_ms: 12, gain_e_per_unit: None }
     }
 
     fn measure_report(dir: &Path) -> MeasureReport {

@@ -741,6 +741,7 @@ mod tests {
                 height: 48,
                 channels: vec![ChannelMeasurement { stars_fitted: stars, median: 0.1, ..Default::default() }],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight { channels: vec![1.0], normalized: vec![1.0], mean: 1.0, normalized_mean: 1.0, missing: None },
             exposure_s: 60.0,
@@ -778,6 +779,7 @@ mod tests {
                     ..Default::default()
                 }],
                 duration_ms: 0,
+                gain_e_per_unit: None,
             },
             weight: FrameWeight { channels: vec![weight], normalized: vec![weight], mean: weight, normalized_mean: weight, missing: None },
             exposure_s: 60.0,
