@@ -870,8 +870,8 @@ fn plane_of(m: &sm::PlaneMeasurement, channel: ChannelMeasurement, fits: Vec<Sta
 
 /// Measure one mono plane as one White plane by the one path (the star limit `opts.max_stars`, the calibrated domain,
 /// no stated gain), mapped onto [`ChannelMeasurement`]. Detection, fitting, the background model and MRS run on an
-/// ADU-scaled copy; the sample statistics run on the native data. A light that another program aligned is read on its
-/// image, without the empty border ([`light_pixel_noise`]).
+/// ADU-scaled copy; the sample statistics run on the native data. The plane is read whole: the empty border of a light
+/// that another program aligned is found where a file is read ([`measure_frame_full`]).
 ///
 /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
 pub fn measure_plane(
@@ -896,12 +896,7 @@ pub fn measure_plane_detailed(
 ) -> PlaneMeasurement {
     // One plane, never cancelled and never read twice: the closure cannot fail.
     let measure = || -> Result<Vec<MeasuredPlane>, std::convert::Infallible> {
-        let covered = sm::domain::covered_pixels(1, w, h, |_| Ok::<_, std::convert::Infallible>(Cow::Borrowed(data)))?;
-        let domain = sm::Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
-        let noise = light_pixel_noise(1, covered.is_some());
-        measure_planes_in_domain(1, w, h, opts, pool, noise, domain, None, &|_| covered.as_deref(), |_| {
-            Ok(Cow::Borrowed(data))
-        })
+        measure_planes_diagnosed(1, w, h, opts, pool, sm::PixelNoise::White, None, None, |_| Ok(Cow::Borrowed(data)))
     };
     match measure() {
         Ok(mut v) => v.remove(0).measurement,
@@ -1752,7 +1747,7 @@ mod tests {
     }
 
     /// Athenaeum issue #143: a light that another program aligned holds exact zeros around its image. The noise, the sky and
-    /// the stars are the image's, whatever share of the canvas is empty: read off a plane, a mono file and a colour file.
+    /// the stars are the image's, whatever share of the canvas is empty: read off a mono file and a colour file.
     /// The plane read whole, as it was before, is printed beside them and is far off.
     #[test]
     fn an_aligned_light_is_measured_on_its_image() {
@@ -1797,21 +1792,20 @@ mod tests {
                     Ok(Cow::Borrowed(&cut[0][..]))
                 });
             let old = old.unwrap().remove(0).measurement.channel;
-            let plane = measure_plane(&cut[0], w, h, &opts, None);
             let mono = file("mono.fits", &cut[..1]).remove(0);
             println!(
                 "{:.0} % empty: noise of the plane read whole {:.2}, of its image {:.2}; weight {:.2} and {:.2} of the full frame's",
                 100.0 * empty,
                 old.noise / SIGMA,
-                plane.noise / SIGMA,
+                mono.noise / SIGMA,
                 old.psf_signal_weight / whole.psf_signal_weight,
-                plane.psf_signal_weight / whole.psf_signal_weight,
+                mono.psf_signal_weight / whole.psf_signal_weight,
             );
             if border == 0 {
-                assert_eq!(format!("{old:?}"), format!("{plane:?}"), "a light that fills its canvas is what it was");
+                assert_eq!(format!("{old:?}"), format!("{mono:?}"), "a light that fills its canvas is what it was");
             }
             let there = stars.iter().filter(|s| s.x > border as f64 + 8.0).count();
-            for c in file("colour.fits", &cut).iter().chain([&plane, &mono]) {
+            for c in file("colour.fits", &cut).iter().chain([&mono]) {
                 assert!((c.noise / SIGMA - 1.0).abs() < 0.03, "{empty}: noise {}", c.noise);
                 assert!((c.median / 0.02 - 1.0).abs() < 0.02, "{empty}: sky {}", c.median);
                 assert!((0..=2).contains(&(c.stars_detected as i64 - there as i64)), "{empty}: {} of {there}", c.stars_detected);
