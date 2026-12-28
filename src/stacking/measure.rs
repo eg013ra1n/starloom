@@ -1180,7 +1180,7 @@ pub(crate) fn file_domain(
 
 /// A float file's stated gain in e- per calibrated unit: [`GAIN_CARD`], else `EGAIN` x [`ADU_SCALE`]; `None` when the
 /// header has neither, is unreadable (logged) or the figure is not positive.
-fn header_gain_per_unit(path: &Path) -> Option<f64> {
+pub(crate) fn header_gain_per_unit(path: &Path) -> Option<f64> {
     match astroimage::header::read_header_key_map(path) {
         Ok(map) => {
             let stated = |key| map.number(key).filter(|g| g.is_finite() && *g > 0.0);

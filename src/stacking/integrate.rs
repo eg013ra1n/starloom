@@ -18,6 +18,7 @@ use crate::integration::combine::{Combination, IntegrationRecipe, Rejection};
 use crate::integration::engine::{
     integrate_stack, EngineProgress, LocalNormRow, LocalNormRowFactory, StackOutput, StackParams,
 };
+use crate::integration::expected_noise::{ExpectedNoise, FrameNoise};
 use crate::integration::io_policy::IoPolicy;
 use crate::integration::registered_source::{MaterializedFrame, RegisteredFrame, RegisteredSource};
 use crate::integration::source::{RejectionBitSink, RejectionBitSource};
@@ -31,7 +32,7 @@ use crate::stacking::common_set;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
 use crate::stacking::measure::{
-    measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
+    header_gain_per_unit, measure_planes_covered, ChannelMeasurement, FrameMeasurement, MeasureOptions, PlaneMeasurement,
 };
 use crate::stacking::psf_signal;
 use crate::star_measure::StarFit;
@@ -318,7 +319,8 @@ pub enum RejectionChoice {
     Auto,
     /// Keep every sample.
     None,
-    /// Percentile clipping around the median.
+    /// Percentile clipping around the median. Its limits are shares of the pixel's brightness, not of its noise: where the
+    /// sky is dim they cut sound samples.
     PercentileClip {
         /// Reject a sample this fraction of the median's magnitude below the median (dimensionless, e.g. 0.2 = 20 %).
         low: f64,
@@ -398,7 +400,8 @@ impl RejectionChoice {
         })
     }
 
-    /// `n < 8` → percentile 0.2/0.1; `8 ≤ n < 20` → Winsorized 4.0/3.0; `n ≥ 20` → ESD as [`RejectionChoice::seeded`]
+    /// `n < 8` → expected noise 4.0/3.0 ([`Rejection::ExpectedNoise`]; the percentile clip 0.2/0.1 before, which cut the
+    /// noise of a dim sky); `8 ≤ n < 20` → Winsorized 4.0/3.0; `n ≥ 20` → ESD as [`RejectionChoice::seeded`]
     /// has it (linear fit 5.0/3.5 before). Every other choice passes its parameters through unchanged. Min/max and
     /// RCR are user choices only.
     ///
@@ -409,9 +412,9 @@ impl RejectionChoice {
         match self {
             RejectionChoice::Auto => {
                 if n < 8 {
-                    Rejection::PercentileClip {
-                        low: 0.2,
-                        high: 0.1,
+                    Rejection::ExpectedNoise {
+                        sigma_low: 4.0,
+                        sigma_high: 3.0,
                     }
                 } else if n < 20 {
                     Rejection::WinsorizedSigma {
@@ -589,11 +592,12 @@ pub const SNR_GAIN_VERSION: u32 = 5;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it
 /// enters no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens`
-/// test fails until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose. 5 = the master's
+/// test fails until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose. 6 = Auto rejects by
+/// expected noise, not by the percentile clip, under 8 frames. 5 = the master's
 /// statistics (noise, sky, star figures) read the covered pixels only; no pixel of the master moves. 4 = Auto rejects
 /// by ESD, not the linear fit, from 20 frames. 3 = no range floor by default: a sample at or below zero enters the
 /// combine.
-pub const INTEGRATE_VERSION: u32 = 5;
+pub const INTEGRATE_VERSION: u32 = 6;
 
 /// The least number of stars the master's PSF SNR and the SNR gain are read on; their `reason` names "under 20 paired".
 const SNR_GAIN_MIN_STARS: usize = 20;
@@ -1271,6 +1275,47 @@ fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
     }
 }
 
+/// By what share of a star's light a frame of FWHM `fwhm` may stand under and over the group's typical one: a star's peak
+/// goes as `1 / FWHM²` when its light is kept, and what the peak has more the wings have less, so both ways count. No
+/// share for a frame, or a group, with no measured stars.
+fn star_shares(fwhm: Option<f64>, typical: Option<f64>) -> (f64, f64) {
+    let (Some(f), Some(t)) = (fwhm, typical) else { return (0.0, 0.0) };
+    let more = (t / f).max(f / t).powi(2);
+    (1.0 - 1.0 / more, more - 1.0)
+}
+
+/// What noise the samples of plane `p` are expected to have ([`Rejection::ExpectedNoise`]), from the frames'
+/// measurements: `gains[k]` is frame `frame_indices[k]`'s gain, in electrons per unit of its samples.
+fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], p: usize, gains: &[Option<f64>]) -> ExpectedNoise {
+    // the stars' size on the reference grid, where the samples are compared
+    let fwhm = |i: usize| {
+        let f = &frames[i];
+        f.measurement.channels[p].fwhm_px.map(|w| w * f.map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0)
+    };
+    let mut widths: Vec<f64> = frame_indices.iter().filter_map(|&i| fwhm(i)).collect();
+    widths.sort_by(f64::total_cmp);
+    let typical = (!widths.is_empty()).then(|| (widths[(widths.len() - 1) / 2] + widths[widths.len() / 2]) / 2.0);
+    ExpectedNoise {
+        frames: frame_indices
+            .iter()
+            .zip(gains)
+            .map(|(&i, gain)| {
+                let c = &frames[i].measurement.channels[p];
+                let (star_low, star_high) = star_shares(fwhm(i), typical);
+                FrameNoise {
+                    sky: c.median as f32,
+                    noise: c.noise as f32,
+                    per_light: gain.map_or(0.0, |g| 1.0 / g) as f32,
+                    star_low: star_low as f32,
+                    star_high: star_high as f32,
+                }
+            })
+            .collect(),
+        // Twice its FWHM from the centre a star is down to about a hundredth of its peak.
+        star_reach: widths.last().map_or(0, |w| (2.0 * w).ceil() as usize),
+    }
+}
+
 /// The per-plane engine loop shared by [`integrate_group`] and the LN
 /// reference builder (`stacking::ln::reference::build_reference`, M2 Task
 /// 4): for every plane, builds the rejection/output normalization pairs of
@@ -1424,6 +1469,13 @@ pub(crate) fn integrate_planes<'g>(
     )?
     .with_pool(Arc::clone(pool));
 
+    let by_expected_noise = matches!(recipe.rejection, Rejection::ExpectedNoise { .. });
+    let gains: Vec<Option<f64>> = if by_expected_noise {
+        frame_indices.iter().map(|&i| header_gain_per_unit(&frames[i].path)).collect()
+    } else {
+        Vec::new()
+    };
+
     for p in 0..input.channels {
         if cancel.load(Ordering::Relaxed) {
             warn!(plane = p, "group integration cancelled");
@@ -1476,6 +1528,7 @@ pub(crate) fn integrate_planes<'g>(
         // caller is running the SECOND pass over a group's processed
         // (`.rejl`) bitmaps — owned here for the same borrow reason.
         let forced_plane = forced.map(|f| f.plane_source(p));
+        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, p, &gains));
         let params = StackParams {
             rejection: &rejection_pairs,
             output: &output_pairs,
@@ -1492,6 +1545,7 @@ pub(crate) fn integrate_planes<'g>(
             forced_rejection: forced_plane.as_ref().map(|f| f as &dyn RejectionBitSource),
             coverage: coverage.count && p == 0,
             empty_as_nan: coverage.empty_as_nan,
+            noise: noise.as_ref(),
         };
         // `EngineProgress` itself is not `Copy` — only its two `&dyn Fn`
         // fields are — so it must be rebuilt (not read) from
@@ -1763,10 +1817,17 @@ pub fn integrate_group(
         }
     }
 
-    let recipe = IntegrationRecipe {
+    let mut recipe = IntegrationRecipe {
         combination: input.integration.combination,
         rejection: input.integration.rejection.resolve(included_count),
     };
+    if matches!(recipe.rejection, Rejection::ExpectedNoise { .. }) {
+        let without = |i: &&usize| frames[**i].measurement.channels.iter().any(|c| !(c.noise > 0.0 && c.noise.is_finite()));
+        if let Some(&i) = included.iter().find(without) {
+            warn!(path = %frames[i].path.display(), "a frame has no measured noise; rejecting by the percentile clip");
+            recipe.rejection = Rejection::PercentileClip { low: 0.2, high: 0.1 };
+        }
+    }
     info!(frames = included_count, recipe = %recipe.describe(), "group integration started");
 
     // The included frame with the highest normalized-mean weight (spec
@@ -2490,16 +2551,16 @@ mod tests {
     fn auto_rule_follows_the_group_size() {
         assert_eq!(
             RejectionChoice::Auto.resolve(3),
-            Rejection::PercentileClip {
-                low: 0.2,
-                high: 0.1
+            Rejection::ExpectedNoise {
+                sigma_low: 4.0,
+                sigma_high: 3.0
             }
         );
         assert_eq!(
             RejectionChoice::Auto.resolve(7),
-            Rejection::PercentileClip {
-                low: 0.2,
-                high: 0.1
+            Rejection::ExpectedNoise {
+                sigma_low: 4.0,
+                sigma_high: 3.0
             }
         );
         assert_eq!(
@@ -2538,6 +2599,87 @@ mod tests {
         );
     }
 
+    /// A star's peak goes as 1 / FWHM² with its light kept: 4 px against a typical 5 px stands 56 % over at the centre,
+    /// and by the same share of the other frame's light under it in the wings; no star measured, no share.
+    #[test]
+    fn a_frames_share_of_a_stars_light_follows_its_fwhm() {
+        let (low, high) = star_shares(Some(4.0), Some(5.0));
+        assert!((high - 0.5625).abs() < 1e-12 && (low - 0.36).abs() < 1e-12, "{low} {high}");
+        assert_eq!(star_shares(Some(5.0), Some(4.0)), (low, high));
+        assert_eq!(star_shares(Some(5.0), Some(5.0)), (0.0, 0.0));
+        assert_eq!(star_shares(None, Some(5.0)), (0.0, 0.0));
+    }
+
+    /// Issue #155: four frames of a dim sky (20 e- over 3 e- of other noise) under Auto lose under 1 % of their samples,
+    /// where the percentile clip takes a sixth of them or more; a frame with no measured noise leaves the group the
+    /// percentile clip.
+    #[test]
+    fn auto_on_four_dim_frames_cuts_by_the_measured_noise() {
+        const SIDE: usize = 128;
+        let e_per_unit = 50_000.0f32;
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames: Vec<StackFrame> = (0..4)
+            .map(|i| {
+                let mut d = vec![20.0 / e_per_unit; SIDE * SIDE];
+                add_noise(&mut d, 29f32.sqrt() / e_per_unit, 15_500 + i);
+                let path = dir.path().join(format!("dim{i}.fits"));
+                write_fits_f32(&path, SIDE, SIDE, 1, &d, &[]).unwrap();
+                let measurement = measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
+                StackFrame {
+                    path,
+                    map: identity_map(),
+                    measurement,
+                    weight: weight(1.0, 1),
+                    exposure_s: 60.0,
+                    date_obs: None,
+                    frame_id: i as i64,
+                    registered_path: None,
+                }
+            })
+            .collect();
+        let normalization = NormalizationConfig::default();
+        let pool = pool();
+        let (on_plane, on_band) = (nop_plane(), nop_band());
+        let progress = GroupProgress {
+            on_plane: &on_plane,
+            engine: EngineProgress { on_band: &on_band, on_combine: &on_band },
+        };
+        let stack = |frames: &[StackFrame], rejection: RejectionChoice| {
+            let integration = IntegrationConfig { rejection, ..IntegrationConfig::default() };
+            let input = GroupInput {
+                psf_family: false,
+                frames,
+                reference: 0,
+                width: SIDE,
+                height: SIDE,
+                channels: 1,
+                interpolation: Interpolation::BicubicBSpline,
+                clamping: 0.3,
+                integration: &integration,
+                normalization: &normalization,
+                ln: None,
+                rej: None,
+                second_pass_bitmaps: false,
+                coverage_map: false,
+                stats_on_covered: false,
+                common_stars: None,
+            };
+            let options = MeasureOptions::for_test(9_000);
+            integrate_group(&input, &options, &pool, &AtomicBool::new(false), &progress, io(20_000_000)).unwrap().stats
+        };
+        let cut = |stats: &GroupStats| stats.rejected_low_fraction + stats.rejected_high_fraction;
+        let auto = stack(&frames, RejectionChoice::Auto);
+        assert_eq!(auto.recipe, "Average | Expected noise (4.0/3.0)");
+        assert!(cut(&auto) < 0.01, "{}", cut(&auto));
+        let percentile = stack(&frames, RejectionChoice::seeded("percentileClip").unwrap());
+        assert!(cut(&percentile) > 0.15, "premise: {}", cut(&percentile));
+
+        frames[2].measurement.channels[0].noise = 0.0;
+        let without = stack(&frames, RejectionChoice::Auto);
+        assert_eq!(without.recipe, "Average | Percentile clip (0.2/0.1)");
+        assert_eq!(cut(&without), cut(&percentile));
+    }
+
     /// Min/max, ESD and RCR pass their own parameters straight through. Auto
     /// never resolves to min/max or RCR, and to ESD only from 20 frames.
     #[test]
@@ -2568,7 +2710,7 @@ mod tests {
             assert!(
                 matches!(
                     auto,
-                    Rejection::PercentileClip { .. } | Rejection::WinsorizedSigma { .. } | Rejection::Esd { .. }
+                    Rejection::ExpectedNoise { .. } | Rejection::WinsorizedSigma { .. } | Rejection::Esd { .. }
                 ),
                 "Auto must not select min/max, RCR or the linear fit (n = {n})"
             );

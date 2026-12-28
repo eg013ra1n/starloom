@@ -2258,6 +2258,7 @@ mod tests {
             forced_rejection: None,
             coverage: false,
             empty_as_nan: false,
+            noise: None,
         };
         let stack = integrate_stack(
             &source,

@@ -178,6 +178,17 @@ pub enum Rejection {
         /// The factor that inflates the scale below the centre, so faint samples are rejected less eagerly.
         low_relaxation: f64
     },
+    /// The clip by expected noise, for stacks of 3 to 7 frames: a sample is rejected when it stands further from the
+    /// median than so many of the standard deviations its frame's sky, its light and the seeing are expected to give it
+    /// ([`super::expected_noise`]); the median of the survivors is then taken again, until nothing more is rejected or
+    /// under three are left. It needs the noise of the frames, so only the stacking engine runs it
+    /// ([`super::engine::StackParams::noise`]): a master of calibration frames cannot ask for it.
+    ExpectedNoise {
+        /// How many expected standard deviations below the median a sample may lie before it is rejected.
+        sigma_low: f64,
+        /// How many expected standard deviations above the median a sample may lie before it is rejected.
+        sigma_high: f64
+    },
     /// Robust Chauvenet Rejection (Maples et al. 2018, math reference §3.4):
     /// three phases of decreasing robustness, each rejecting the single most
     /// extreme sample while the expected number of samples at least that
@@ -226,6 +237,9 @@ impl Rejection {
                 fmt_param(alpha),
                 fmt_param(low_relaxation)
             ),
+            Rejection::ExpectedNoise { sigma_low, sigma_high } => {
+                format!("Expected noise ({}/{})", fmt_param(sigma_low), fmt_param(sigma_high))
+            }
             Rejection::Rcr { limit } => format!("RCR ({})", fmt_param(limit)),
         }
     }
@@ -497,6 +511,41 @@ pub fn combine_pixel_weighted(
         return (0.0, 0, false);
     }
     let (kept, sorted) = apply_rejection(work, recipe.rejection);
+    combine_survivors(work, (kept, sorted), out_values, weights, recipe.combination, mask, scratch)
+}
+
+/// [`combine_pixel_weighted`] under [`Rejection::ExpectedNoise`]: `limits[i]` is how far below and above the median frame
+/// `i`'s sample may stand (indexed by frame, as `out_values`), `centre` the median of `work`. `None` = every sample is
+/// known to be within its limits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn combine_pixel_within(
+    work: &mut [(f32, u16)],
+    centre: f32,
+    limits: Option<&[(f32, f32)]>,
+    out_values: &[f32],
+    weights: &[f32],
+    combination: Combination,
+    mask: &mut [u64],
+    scratch: &mut Vec<f32>,
+) -> (f32, usize, bool) {
+    let survivors = match limits {
+        Some(limits) => reject_outside(work, centre, limits),
+        None => (work.len(), false),
+    };
+    combine_survivors(work, survivors, out_values, weights, combination, mask, scratch)
+}
+
+/// The second half of [`combine_pixel_weighted`]: what the rejection left, `work[..kept]`, into one value.
+fn combine_survivors(
+    work: &mut [(f32, u16)],
+    (kept, sorted): (usize, bool),
+    out_values: &[f32],
+    weights: &[f32],
+    combination: Combination,
+    mask: &mut [u64],
+    scratch: &mut Vec<f32>,
+) -> (f32, usize, bool) {
+    let n = work.len();
     if kept == 0 {
         scratch.clear();
         scratch.extend(work.iter().map(|&(_, i)| out_values[i as usize]));
@@ -505,7 +554,7 @@ pub fn combine_pixel_weighted(
     for &(_, i) in &work[..kept] {
         mask_set(mask, i as usize);
     }
-    let value = match recipe.combination {
+    let value = match combination {
         Combination::Average => {
             let mut num = 0.0f64;
             let mut den = 0.0f64;
@@ -557,10 +606,37 @@ fn apply_rejection<T: Sample>(values: &mut [T], rejection: Rejection) -> (usize,
             reject_esd(values, outliers_fraction, alpha, low_relaxation)
         }
         Rejection::Rcr { limit } => reject_rcr(values, limit),
+        // A bare column does not say what noise it is expected to have; the engine calls `reject_outside` itself.
+        Rejection::ExpectedNoise { .. } => (n, false),
     }
 }
 
 // ── Rejection algorithms (in place, allocation-free) ───────────────────────
+
+/// Rejects every sample outside its own frame's limits about `centre`, the median of `values`, then about the median of
+/// the survivors, until nothing more is rejected or under three are left. The survivors keep their order.
+fn reject_outside(values: &mut [(f32, u16)], mut centre: f32, limits: &[(f32, f32)]) -> (usize, bool) {
+    let mut kept = values.len();
+    while kept >= 3 {
+        let mut w = 0usize;
+        for r in 0..kept {
+            let (x, i) = values[r];
+            let (low, high) = limits[i as usize];
+            if centre - x <= low && x - centre <= high {
+                values[w] = values[r];
+                w += 1;
+            }
+        }
+        if w == kept {
+            break;
+        }
+        kept = w;
+        if kept >= 3 {
+            centre = median_unsorted(&mut values[..kept]);
+        }
+    }
+    (kept, false)
+}
 
 fn reject_percentile<T: Sample>(values: &mut [T], low: f64, high: f64) -> (usize, bool) {
     let n = values.len();
