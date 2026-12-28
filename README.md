@@ -7,7 +7,7 @@ It is two things in one crate:
 - **a command**, `starloom`, that goes from a folder of raw frames to a master;
 - **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-Coming from 0.3.0? This is a breaking release: see [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030) in the changelog.
+Coming from 0.4? The command is used as before: run `measure` and `normalize` again on a folder you have. A program that uses the library finds what changed in the table of [0.5.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
 
 ## Install
 
@@ -48,7 +48,7 @@ It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help
 
 ```toml
 [dependencies]
-starloom = "0.4"
+starloom = "0.5"
 ```
 
 This takes the default layers, `stack` and `ts`. See [The library](#the-library).
@@ -101,7 +101,7 @@ starloom stack --drizzle -w work
 
 1. `facts` prints what the headers say: size, exposure, filter, gain. It writes nothing.
 2. `master` makes the master dark and the master flat. `--synthetic-bias 500` subtracts 500 DN from every flat; use your camera's own offset, or `--precal` with a master bias or dark flat.
-3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame.
+3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame. When the lights state no camera gain, it measures it from them.
 4. `measure` lists the stars of every frame and weighs the frames. Look into `work/measure/measure.csv`: FWHM, eccentricity, weight, and why a frame was left out.
 5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight.
 6. `normalize` works out how the background and brightness of each frame differ from a reference made of the best frames.
@@ -117,7 +117,7 @@ starloom stack --drizzle -w work
 | ---- | ---- | ---- |
 | `facts FILES` | prints the header facts of frames, one JSON object per line with `--json` | stdout only |
 | `master <bias\|dark\|flat> FILES` | integrates raw frames into a master. Flats: `--precal FILE` or `--synthetic-bias DN`. `--recipe JSON`, `-o FILE` | `masters/<kind>.fits` |
-| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file. The bias is used only when there is no dark. `--no-debayer`, `--no-hot-pixels`, `--format fits\|xisf` | `calibrated/c_<stem>.fits` |
+| `calibrate [LIGHTS]` | calibrates raw lights with `--dark`, `--flat`, `--bias` (a master file, or raw frames, a folder or a glob) or a `--plan` file. The bias is used only when there is no dark. Measures the camera's gain when the lights state none. `--no-debayer`, `--no-hot-pixels`, `--format fits\|xisf` | `calibrated/c_<stem>.fits` |
 | `measure [FRAMES]` | measures the stars of calibrated frames and weighs the frames. `--gain`, `--stars` | `measure/measure.json`, `measure.csv`, `measure/fits/*.athf` |
 | `register [FRAMES]` | registers every frame onto one reference, then weighs again. `--reference FILE\|auto`, `--write-registered`, `--measure` | `register/transforms.json`, `register/weights.json` |
 | `normalize [FRAMES]` | builds the local normalization of every frame, when the config asks for it (the default does). `--measure`, `--transforms` | `ln/normalize.json`, `ln/*.athln` |
@@ -143,7 +143,7 @@ Every command takes these:
 
 **Gain.** The SNR of a frame needs the camera's gain. `measure` takes `--gain`, else the calibrated file's `SLM_GAIN`, else its `EGAIN`; with none of them the gain is estimated from the pixels. An `EGAIN` alone on a float file (no `SLM_CSCL`) is used too, but it is uncertain, as an estimate is: a light calibrated by another program may state it per count of a 12- or 14-bit camera. A warning says how many frames have only an uncertain gain. `--gain` is in electrons per unit of the measured file: per ADU for an integer file, per 1.0 for a float file (what `calibrate` writes), which is the camera's e-/ADU times 65535 for a 16-bit camera: 0.25 e-/ADU is `--gain 16383.75`.
 
-Many cameras state no gain in their files (no `EGAIN`: QHY, ToupTek, DWARF). `calibrate`, and so `run`, then measures it from your raw lights, one gain for each night and camera setting, and writes it into the calibrated files; `measure` picks it up by itself. It takes about a second a night. It needs three lights in a row of one target, filter and exposure, and comes out better from five or more, spread over a night whose sky changes: read from eight lights of a night, it came within 5 % of the gain from flats on six nights of two cameras. When a night does not tell it (too few lights, a sky that hardly changes, overexposed frames), a warning says which night and why, and the lights are calibrated without it; give the gain to `measure --gain` then. `--gain` always wins over the file. A gain your camera states is never measured or changed.
+Many cameras state no gain in their files (no `EGAIN`: QHY, ToupTek, DWARF). `calibrate`, and so `run`, then measures it from your raw lights, one gain for each night and camera setting, and writes it into the calibrated files; `measure` picks it up by itself. It takes about a second a night, and a night runs from noon to noon UTC. It needs three lights in a row of one target, filter and exposure, and comes out better from five or more, spread over a night whose sky changes: read from eight lights of a night, it came within 5 % of the gain from flats on six nights of two cameras. When a night does not tell it (too few lights, a sky that hardly changes, overexposed frames), a warning says which night and why, and the lights are calibrated without it; give the gain to `measure --gain` then. `--gain` always wins over the file. A gain your camera states is never measured or changed.
 
 **Quote your globs** (`--dark 'darks/*.fits'`). The command then expands them the same way on every platform. An unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
 
@@ -225,7 +225,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 The default is `stack` and `ts`. To take less, or more:
 
 ```toml
-starloom = { version = "0.4", default-features = false, features = ["engine"] }
+starloom = { version = "0.5", default-features = false, features = ["engine"] }
 ```
 
 Finding the map between two frames from their star lists:

@@ -5,7 +5,7 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-29
 
 **What you gain.** Stacks of 3 to 7 frames keep the samples that belong to the picture and lose satellites and cosmic rays
 better. Local normalization keeps the light of faint stars in clusters and in the Milky Way. `calibrate` finds the camera's
@@ -22,6 +22,7 @@ library:
 | `TileTable::measure` | no longer takes `&CleaningParams` |
 | `normalize_frame` | no longer takes the reference's background models |
 | `LnReferenceForDetection` | a new field, `noise` |
+| `Rejection` | a new variant, `ExpectedNoise`: a `match` over every method needs it |
 | `StackParams` | a new field, `noise` (`None` for every rejection but `ExpectedNoise`) |
 | `FrameMeasurement`, `ChannelMeasurement` | new fields `gain_e_per_unit` and `uncertain_gain_e_per_unit` |
 | rustafits 2, solvemyastro 0.4 | rustafits 3, solvemyastro 0.5 |
@@ -65,7 +66,7 @@ library:
 - **Frames whose stars are drawn out at a slant** are dropped by `max_streak_share` as those along the pixel rows are. A slanted
   trail was counted as several stars, and a frame of 20 px trails entered the stack at most angles. The bars are the same.
   `streak_cover` tells a frame of few stars as well: a cell of the field no longer needs five judged stars, but two streaks
-  that are not one satellite. This needs a rustafits with `MEASURE_VERSION` 18.
+  that are not one satellite.
 - **Lights that another program aligned** are measured on the pixels their image covers. The black border was taken for
   sky: with a quarter of the frame empty the noise read a third of its value, and the light weighed far too much. This
   needs a rustafits that has `star_measure::domain::covered_pixels`.
