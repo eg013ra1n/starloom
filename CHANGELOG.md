@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**What you gain.** Stacks of 3 to 7 frames keep the samples that belong to the picture and lose satellites and cosmic rays
+better. Local normalization keeps the light of faint stars in clusters and in the Milky Way. `calibrate` finds the camera's
+gain by itself where the files state none.
+
+**What breaks.** For the command: nothing to change; run `measure` and `normalize` again on a working folder of 0.4.0. For the
+library:
+
+| Gone or changed | Now |
+| ---- | ---- |
+| `MEMBRANE_PENALTY_REL` | `BENDING_PENALTY_REL` |
+| `TileNoise::from_model`, `TileTable::measure_masked`, `TileTable::restricted`, `LnFrameOutcome::samples_shared` | gone |
+| `shared_refit`, `PairSurfaces`, `CleaningParams`, `CLEANING` | gone |
+| `TileTable::measure` | no longer takes `&CleaningParams` |
+| `normalize_frame` | no longer takes the reference's background models |
+| `LnReferenceForDetection` | a new field, `noise` |
+| `StackParams` | a new field, `noise` (`None` for every rejection but `ExpectedNoise`) |
+| `FrameMeasurement`, `ChannelMeasurement` | new fields `gain_e_per_unit` and `uncertain_gain_e_per_unit` |
+| rustafits 2, solvemyastro 0.4 | rustafits 3, solvemyastro 0.5 |
+
 ### Added
 
 - **`calibrate` and `run` measure the camera's gain** when the raw lights state none (no `EGAIN`), from the lights themselves,

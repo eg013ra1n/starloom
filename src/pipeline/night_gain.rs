@@ -72,8 +72,8 @@ pub(super) fn night_gains(
             all => format!("{} lights", all.len()),
         };
         let message = format!(
-            "no camera gain for {count} {of}: the headers state none (EGAIN) and it could not be measured, because {reason}. The SNR \
-             has no photon noise in it unless you give the gain to `starloom measure --gain`"
+            "no camera gain for {count} {of}: the headers state none (EGAIN) and it could not be measured, because {reason}. \
+             `starloom measure` then reads an uncertain gain off each frame, unless you give it one with --gain"
         );
         warn_user(ctx, &message);
         warnings.push(message);
