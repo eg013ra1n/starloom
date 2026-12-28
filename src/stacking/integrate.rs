@@ -378,7 +378,8 @@ pub enum RejectionChoice {
 }
 
 /// The shares of a pixel's median the percentile clip lets a sample stand below and above it, as Athenaeum seeds them:
-/// one value for the choice, for the group with a frame of no measured noise and for the frame without a stated gain.
+/// one value for the choice, for the group with a frame of no measured noise and for the frames the noise does not judge
+/// alone ([`Known`]).
 const PERCENTILE: (f64, f64) = (0.2, 0.1);
 
 impl RejectionChoice {
@@ -1280,31 +1281,97 @@ fn materialized_frame(frame: &StackFrame) -> MaterializedFrame {
     }
 }
 
+/// What is known of one frame, on one plane, of all that its expected noise rests on.
+///
+/// **The principle.** The expected noise decides alone only for a frame of which everything the model rests on is known
+/// ([`Self::all`]). Any other frame has the percentile clip's room too ([`PERCENTILE`]): it is given the wider of the two
+/// limits, so it loses a sample only where both would cut it. The model takes all that a sample stands off by for noise or
+/// for the seeing, so what it is not told of cuts sound samples, the more the brighter the light.
+///
+/// A guess is not knowledge: a gain read off the pixels, or a level taken from the sky, does not count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Known {
+    /// The gain is a stated one: the photon noise of the light above the sky.
+    gain: bool,
+    /// The frames are compared by the stars' light: the rejection normalizes them by their local grids, and every frame
+    /// has one ([`locally_normalized`]). A pair for the whole frame takes its scale from the sky, so a nebula keeps the
+    /// difference of transparency; it is no better for the frame the pairs are taken to, as the median a sample is judged
+    /// by is made of all the frames, and one of them on such a pair moves it.
+    star_light: bool,
+    /// The FWHM is measured: how far the core of a star may differ by the seeing.
+    fwhm: bool,
+}
+
+impl Known {
+    /// `star_light` is the group's: whether every frame of it is [`locally_normalized`].
+    fn of(frame: &StackFrame, star_light: bool, p: usize) -> Known {
+        let fwhm = fwhm_on_the_grid(frame, p).is_some();
+        Known { gain: frame.measurement.gain_e_per_unit.is_some(), star_light, fwhm }
+    }
+
+    fn all(self) -> bool {
+        self.gain && self.star_light && self.fwhm
+    }
+}
+
+/// Whether the rejection reads frame `i` through its own local grid: not under another rejection normalization, whatever
+/// the output's is, nor for a frame `normalize` refused or left on its global pair.
+fn locally_normalized(mode: RejectionNormalization, ln: Option<&[Option<LnFrameGrids>]>, i: usize) -> bool {
+    mode == RejectionNormalization::Local && ln.and_then(|grids| grids.get(i)).is_some_and(Option::is_some)
+}
+
+/// The FWHM of a frame's stars in pixels of the reference grid, where the samples are compared.
+fn fwhm_on_the_grid(frame: &StackFrame, p: usize) -> Option<f64> {
+    let fwhm = frame.measurement.channels[p].fwhm_px?;
+    Some(fwhm * frame.map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0)
+}
+
 /// What noise the samples of plane `p` are expected to have ([`Rejection::ExpectedNoise`]), from the frames'
-/// measurements. A frame with a stated gain is judged by it alone. One without takes the gain Measure read off its
-/// pixels, none (the sky's noise alone) where there is none, and loses only what the percentile clip would cut too.
+/// measurements, and which of the frames it judges alone ([`Known`]). A frame without a stated gain takes the one Measure
+/// read off its pixels, or none (the sky's noise alone) where there is none.
 ///
 /// `in_counts[k]` = frame `frame_indices[k]` is stacked in the camera's counts ([`RegisteredSource::in_counts`]). Measure
 /// gives such a frame's sky in counts as well, but its noise and its gain per 65535 of them, as a float frame's; here they
-/// are brought to the samples' unit.
-fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], in_counts: &[bool], p: usize) -> ExpectedNoise {
+/// are brought to the samples' unit. `star_light` is [`Known`]'s.
+fn expected_noise(frames: &[StackFrame], frame_indices: &[usize], in_counts: &[bool], star_light: bool, p: usize) -> ExpectedNoise {
     let of = |(&i, &counts): (&usize, &bool)| {
         let (m, c) = (&frames[i].measurement, &frames[i].measurement.channels[p]);
         let unit = if counts { f64::from(ADU_SCALE) } else { 1.0 };
-        // the stars' size on the reference grid, where the samples are compared
-        let fwhm = c.fwhm_px.map(|w| w * frames[i].map.linear.scale()).filter(|w| w.is_finite() && *w > 0.0);
+        let known = Known::of(&frames[i], star_light, p);
         FrameNoise {
             sky: c.median as f32,
             noise: (c.noise * unit) as f32,
             per_light: m.gain_e_per_unit.or(c.estimated_gain_e_per_unit).map_or(0.0, |g| unit / g) as f32,
-            percentile: m.gain_e_per_unit.is_none().then_some((PERCENTILE.0 as f32, PERCENTILE.1 as f32)),
-            fwhm: fwhm.map(|w| w as f32),
+            percentile: (!known.all()).then_some((PERCENTILE.0 as f32, PERCENTILE.1 as f32)),
+            fwhm: fwhm_on_the_grid(&frames[i], p).map(|w| w as f32),
         }
     };
     let frames: Vec<FrameNoise> = frame_indices.iter().zip(in_counts).map(of).collect();
     // Twice its FWHM from the centre a star is down to about a hundredth of its peak.
     let star_reach = frames.iter().filter_map(|f| f.fwhm).map(|w| (2.0 * w).ceil() as usize).max().unwrap_or(0);
     ExpectedNoise { frames, star_reach }
+}
+
+/// Logs, once for the group, which frames the expected noise does not judge alone, and for how many frames each fact of
+/// [`Known`] is missing on a plane or more. Nothing when every frame is known.
+fn log_missing_facts(input: &GroupInput<'_>, included: &[usize]) {
+    let normalized = |&&i: &&usize| locally_normalized(input.normalization.rejection, input.ln, i);
+    let grids = included.iter().filter(normalized).count();
+    let known: Vec<Vec<Known>> = included
+        .iter()
+        .map(|&i| (0..input.channels).map(|p| Known::of(&input.frames[i], grids == included.len(), p)).collect())
+        .collect();
+    let without = |fact: fn(&Known) -> bool| known.iter().filter(|planes| !planes.iter().all(fact)).count();
+    let Some(first) = known.iter().position(|planes| !planes.iter().all(|k| k.all())) else { return };
+    warn!(
+        path = %input.frames[included[first]].path.display(),
+        frames = without(|k| k.all()),
+        of = included.len(),
+        no_stated_gain = without(|k| k.gain),
+        no_local_normalization = included.len() - grids,
+        no_fwhm = without(|k| k.fwhm),
+        "expected noise with the percentile clip's room: a fact it rests on is missing"
+    );
 }
 
 /// The per-plane engine loop shared by [`integrate_group`] and the LN
@@ -1461,6 +1528,7 @@ pub(crate) fn integrate_planes<'g>(
     .with_pool(Arc::clone(pool));
 
     let by_expected_noise = matches!(recipe.rejection, Rejection::ExpectedNoise { .. });
+    let star_light = frame_indices.iter().all(|&i| locally_normalized(rejection_mode, ln, i));
 
     for p in 0..input.channels {
         if cancel.load(Ordering::Relaxed) {
@@ -1514,7 +1582,7 @@ pub(crate) fn integrate_planes<'g>(
         // caller is running the SECOND pass over a group's processed
         // (`.rejl`) bitmaps — owned here for the same borrow reason.
         let forced_plane = forced.map(|f| f.plane_source(p));
-        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, &src.in_counts(), p));
+        let noise = by_expected_noise.then(|| expected_noise(frames, frame_indices, &src.in_counts(), star_light, p));
         let params = StackParams {
             rejection: &rejection_pairs,
             output: &output_pairs,
@@ -1813,15 +1881,7 @@ pub fn integrate_group(
             warn!(path = %frames[i].path.display(), "a frame has no measured noise; rejecting by the percentile clip");
             recipe.rejection = Rejection::PercentileClip { low: PERCENTILE.0, high: PERCENTILE.1 };
         } else {
-            let mut unstated = included.iter().filter(|&&i| frames[i].measurement.gain_e_per_unit.is_none()).peekable();
-            if let Some(&&i) = unstated.peek() {
-                warn!(
-                    path = %frames[i].path.display(),
-                    frames = unstated.count(),
-                    of = included_count,
-                    "frames without a stated gain; they lose only what the percentile clip would cut too"
-                );
-            }
+            log_missing_facts(input, &included);
         }
     }
     info!(frames = included_count, recipe = %recipe.describe(), "group integration started");
@@ -2670,9 +2730,16 @@ mod tests {
     const NEBULA_SIDE: usize = 128;
     const TRAIL_ROW: usize = 60;
 
+    /// The measurement of a frame without stars, given a FWHM of 3 pixels.
+    fn measured_with_fwhm(path: &std::path::Path) -> FrameMeasurement {
+        let mut m = measure_frame(path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
+        m.channels[0].fwhm_px = Some(3.0);
+        m
+    }
+
     /// `n` frames of a sky of `sky` e- whose left quarter holds a nebula of `light` e- on top, `offset` ADU left in the
-    /// level, at 1 e- per ADU, measured from their files; `stated` puts the gain into their headers. A group with no
-    /// normalization, the planes alike.
+    /// level, at 1 e- per ADU, measured from their files; `stated` puts the gain into their headers. They hold no star, so
+    /// each is given the same FWHM.
     fn nebula_frames(dir: &std::path::Path, n: usize, (sky, light, offset): (f32, f32, f32), stated: bool) -> Vec<StackFrame> {
         let frame = |i: usize| {
             let mut unit = vec![0f32; NEBULA_SIDE * NEBULA_SIDE];
@@ -2686,7 +2753,7 @@ mod tests {
             let path = dir.join(format!("nebula{i}-{sky}-{light}-{offset}-{stated}.fits"));
             let gain = [Card::new("EGAIN", CardValue::Real(1.0)).unwrap()];
             write_fits_f32(&path, NEBULA_SIDE, NEBULA_SIDE, 1, &data, if stated { &gain } else { &[] }).unwrap();
-            let measurement = measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
+            let measurement = measured_with_fwhm(&path);
             StackFrame {
                 path,
                 map: identity_map(),
@@ -2701,13 +2768,27 @@ mod tests {
         (0..n).map(frame).collect()
     }
 
-    /// The stack of [`nebula_frames`] under `rejection`, with its rejection maps.
+    /// The stack of [`nebula_frames`] under `rejection`, with its rejection maps: every frame normalized by a local grid that
+    /// changes nothing.
     fn stack_nebula(frames: &[StackFrame], rejection: RejectionChoice) -> GroupOutput {
-        let normalization = NormalizationConfig {
-            rejection: RejectionNormalization::None,
-            output: OutputNormalization::None,
-            ..NormalizationConfig::default()
-        };
+        stack_nebula_by(frames, rejection, RejectionNormalization::Local, &vec![AS_IT_IS; frames.len()])
+    }
+
+    /// A local grid (scale, offset) that changes nothing.
+    const AS_IT_IS: Option<(f32, f32)> = Some((1.0, 0.0));
+
+    /// As [`stack_nebula`], the frames compared by `mode`; `grids` holds the scale and offset of each frame's local grid,
+    /// `None` for a frame `normalize` refused.
+    fn stack_nebula_by(
+        frames: &[StackFrame],
+        rejection: RejectionChoice,
+        mode: RejectionNormalization,
+        grids: &[Option<(f32, f32)>],
+    ) -> GroupOutput {
+        let normalization =
+            NormalizationConfig { rejection: mode, output: OutputNormalization::None, ..NormalizationConfig::default() };
+        let grid = |(a, b)| LnFrameGrids { channels: vec![LnGrid::constant(NEBULA_SIDE, NEBULA_SIDE, 128, a, b)] };
+        let grids: Vec<Option<LnFrameGrids>> = grids.iter().map(|g| g.map(grid)).collect();
         let integration = IntegrationConfig { rejection, write_rejection_maps: true, ..IntegrationConfig::default() };
         let input = GroupInput {
             psf_family: false,
@@ -2720,7 +2801,7 @@ mod tests {
             clamping: 0.3,
             integration: &integration,
             normalization: &normalization,
-            ln: None,
+            ln: Some(&grids),
             rej: None,
             second_pass_bitmaps: false,
             coverage_map: false,
@@ -2801,7 +2882,7 @@ mod tests {
                 bytes.resize(bytes.len().next_multiple_of(2880), 0);
                 std::fs::write(&path, bytes).unwrap();
             }
-            let measurement = measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
+            let measurement = measured_with_fwhm(&path);
             StackFrame { path, map: identity_map(), measurement, weight: weight(1.0, 1), exposure_s: 60.0, date_obs: None, frame_id: i as i64, registered_path: None }
         };
         frames.iter().enumerate().map(rewrite).collect()
@@ -2881,11 +2962,11 @@ mod tests {
             assert_eq!(f.measurement.gain_e_per_unit, Some(65_535.0));
             assert_eq!(f.measurement.channels[0].estimated_gain_e_per_unit, None, "a stated gain leaves no estimate");
         }
-        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], 0);
+        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], true, 0);
         for (noise, f) in model.frames.iter().zip(&frames) {
             let c = &f.measurement.channels[0];
             let (sky, sigma, per_light) = (c.median as f32, c.noise as f32, (1.0f64 / 65_535.0) as f32);
-            assert_eq!(*noise, FrameNoise { sky, noise: sigma, per_light, percentile: None, fwhm: None });
+            assert_eq!(*noise, FrameNoise { sky, noise: sigma, per_light, percentile: None, fwhm: Some(3.0) });
         }
         let out = stack_nebula(&frames, RejectionChoice::Auto);
         let (nebula, sky) = nebula_and_sky_cut(&out, 5);
@@ -2908,7 +2989,7 @@ mod tests {
             assert!(old["channels"][0].get("estimatedGainEPerUnit").is_none(), "{old}");
             f.measurement = serde_json::from_value(old).unwrap();
         }
-        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], 0);
+        let model = expected_noise(&frames, &[0, 1, 2, 3, 4], &[false; 5], true, 0);
         assert!(model.frames.iter().all(|f| f.per_light == 0.0 && f.percentile == Some((0.2, 0.1))), "{model:?}");
         let out = stack_nebula(&frames, RejectionChoice::Auto);
         assert_eq!(out.stats.recipe, "Average | Expected noise (4.0/3.0)");
@@ -2916,7 +2997,7 @@ mod tests {
         assert!(nebula < 0.005 && sky < 0.005, "{nebula} of the nebula, {sky} of the sky cut");
     }
 
-    /// Issue #155: every frame is judged by what is known of it. One without a gain among four with one keeps its nebula,
+    /// Issue #155: every frame is judged by its own gain. One without a gain among four with one keeps its nebula,
     /// and gives the others no room: a hit of 8 % of the nebula, over the noise and under the percentile clip, goes from a
     /// frame with a gain and stays in the one without.
     #[test]
@@ -2943,6 +3024,118 @@ mod tests {
         let (stated, without) = (hit_row(1), hit_row(2));
         assert!(stated >= 20.0, "{stated} of 28 hits cut from a frame with a gain");
         assert!(without <= 4.0, "{without} of 28 cut from the frame without");
+    }
+
+    /// Five frames with a stated gain of a nebula 30 times the sky, whose light `spread` at most is lost on the way, and the
+    /// local grid (scale, offset) that brings each frame's light back onto the first's with the sky kept.
+    fn dimmed_frames(dir: &std::path::Path, spread: f32) -> (Vec<StackFrame>, Vec<Option<(f32, f32)>>) {
+        const SKY: f32 = 100.0;
+        let through = [0.25, 1.0, 0.0, 0.5, 0.75].map(|share: f32| 1.0 - spread * share);
+        let frame = |(i, t): (usize, &f32)| nebula_frames(dir, 5, (SKY, 3000.0 * t, 0.0), true).swap_remove(i);
+        let grid = |t: &f32| {
+            let scale = through[0] / t;
+            Some((scale, SKY * (1.0 - scale) / 65_535.0))
+        };
+        (through.iter().enumerate().map(frame).collect(), through.iter().map(grid).collect())
+    }
+
+    /// Issue #155: the expected noise decides alone only for frames compared by the stars' light. On pairs taken from the
+    /// sky, on none, and in a group of which `normalize` refused a frame or more, a nebula seen through a sky of changing
+    /// transparency loses no more than the percentile clip takes, or 0.5 %; the sky keeps its samples.
+    #[test]
+    fn auto_keeps_a_nebula_of_changing_transparency_whatever_the_frames_are_compared_by() {
+        use RejectionNormalization::{EqualizeFluxes, Local, None as Unscaled, ScaleZeroOffset};
+        let dir = tempfile::tempdir().unwrap();
+        for spread in [0.0, 0.05, 0.12] {
+            let (frames, whole) = dimmed_frames(dir.path(), spread);
+            let refused = |lost: &[usize]| -> Vec<Option<(f32, f32)>> {
+                whole.iter().enumerate().map(|(i, g)| g.filter(|_| !lost.contains(&i))).collect()
+            };
+            let cases = [
+                (ScaleZeroOffset, whole.clone()),
+                (EqualizeFluxes, whole.clone()),
+                (Unscaled, whole.clone()),
+                (Local, refused(&[])),
+                (Local, refused(&[1])),
+                (Local, refused(&[1, 4])),
+                (Local, refused(&[1, 3, 4])),
+                (Local, refused(&[0, 1, 2, 3, 4])),
+            ];
+            for (mode, grids) in cases {
+                let cut = |rejection| nebula_and_sky_cut(&stack_nebula_by(&frames, rejection, mode, &grids), 5);
+                let ((nebula, sky), (percentile, _)) = (cut(RejectionChoice::Auto), cut(RejectionChoice::seeded("percentileClip").unwrap()));
+                assert!(
+                    nebula <= percentile.max(0.005) && sky < 0.005,
+                    "{spread} under {mode:?}, grids {grids:?}: {nebula} of the nebula cut, {percentile} by the percentile clip; {sky} of the sky"
+                );
+            }
+        }
+    }
+
+    /// Issue #155: what each fact is worth, on frames alike. With all of them known a hit of 8 % of the nebula, over the noise
+    /// and under the percentile clip, goes; with one fact missing it stays: from every frame when a frame has no local
+    /// normalization (the median is made of them all), from its own frame alone when that one has no gain or no FWHM.
+    #[test]
+    fn a_missing_fact_gives_the_percentile_clips_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames = nebula_frames(dir.path(), 5, (50.0, 3000.0, 0.0), true);
+        let mut data = crate::integration::plane_reader::PlaneReader::open(&frames[1].path).unwrap().read_plane(0).unwrap();
+        let hits = TRAIL_ROW * NEBULA_SIDE..TRAIL_ROW * NEBULA_SIDE + NEBULA_SIDE / 4 - 4;
+        data[hits.clone()].iter_mut().for_each(|v| *v += 0.08 * 3050.0 / 65_535.0);
+        frames[1].path = dir.path().join("hit.fits");
+        write_fits_f32(&frames[1].path, NEBULA_SIDE, NEBULA_SIDE, 1, &data, &[]).unwrap();
+        let cut = |frames: &[StackFrame], mode, grids: &[Option<(f32, f32)>]| {
+            stack_nebula_by(frames, RejectionChoice::Auto, mode, grids).rejection_high.unwrap()[hits.clone()].iter().sum::<f32>()
+        };
+        let (all, local) = ([AS_IT_IS; 5], RejectionNormalization::Local);
+        let mut one_refused = all;
+        one_refused[3] = None;
+        let known = cut(&frames, local, &all);
+        assert!(known >= 20.0, "{known} of 28 cut with every fact known");
+        for (mode, grids) in [(local, &one_refused), (RejectionNormalization::ScaleZeroOffset, &all), (RejectionNormalization::None, &all)] {
+            let left = cut(&frames, mode, grids);
+            assert!(left <= 4.0, "{left} of 28 cut under {mode:?} with {grids:?}");
+        }
+        for (i, stays) in [(1, true), (2, false)] {
+            let fwhm = frames[i].measurement.channels[0].fwhm_px.take();
+            let without_fwhm = cut(&frames, local, &all);
+            frames[i].measurement.channels[0].fwhm_px = fwhm;
+            let gain = frames[i].measurement.gain_e_per_unit.take();
+            let without_gain = cut(&frames, local, &all);
+            frames[i].measurement.gain_e_per_unit = gain;
+            for (fact, n) in [("FWHM", without_fwhm), ("gain", without_gain)] {
+                assert!(if stays { n <= 4.0 } else { n >= 20.0 }, "{n} of 28 cut, frame {i} without a {fact}");
+            }
+        }
+    }
+
+    /// Issue #155: the log says how many frames the noise does not judge alone, and for how many each fact is missing;
+    /// nothing when none is.
+    #[test]
+    fn the_log_names_the_missing_facts_and_their_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames = nebula_frames(dir.path(), 5, (50.0, 150.0, 0.0), true);
+        let logged = |frames: &[StackFrame], grids: &[Option<(f32, f32)>]| {
+            let run = || stack_nebula_by(frames, RejectionChoice::Auto, RejectionNormalization::Local, grids);
+            crate::test_support::capture_logs(run).1.lines().filter(|l| l.contains("percentile clip's room")).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(logged(&frames, &[AS_IT_IS; 5]), Vec::<String>::new());
+        frames[0].measurement.gain_e_per_unit = None;
+        frames[2].measurement.gain_e_per_unit = None;
+        frames[2].measurement.channels[0].fwhm_px = None;
+        for (grids, with_room, no_grid) in [([AS_IT_IS; 5], 2, 0), ([AS_IT_IS, None, AS_IT_IS, AS_IT_IS, AS_IT_IS], 5, 1)] {
+            let lines = logged(&frames, &grids);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            for field in [
+                format!("frames={with_room} "),
+                "of=5 ".to_string(),
+                "no_stated_gain=2 ".to_string(),
+                format!("no_local_normalization={no_grid} "),
+                "no_fwhm=1".to_string(),
+            ] {
+                assert!(lines[0].contains(&field), "{field}: {}", lines[0]);
+            }
+        }
     }
 
     /// Min/max, ESD and RCR pass their own parameters straight through. Auto

@@ -1227,13 +1227,13 @@ fn frames_without_gain_get_one_warning_and_gain_changes_snr() {
     let c = cfg();
     let gain_warnings = |env: &Env| env.progress.all().iter().filter(|w| w.contains("--gain")).count();
 
-    // Two frames with EGAIN and no SLM_CSCL have no gain: one warning, and no shot term in the star SNR.
-    let plain = star_frames(&tmp.path().join("plain"), 2, &[real_card("EGAIN", 2.0)]);
+    // Two frames with neither card state no gain: one warning.
+    let plain = star_frames(&tmp.path().join("plain"), 2, &[]);
     let env = Env::new();
     let work_a = tmp.path().join("work_a");
     let a = measure(&env.ctx(&work_a), &c, &plain, None, true).unwrap();
     assert_eq!(gain_warnings(&env), 1, "{:?}", env.progress.all());
-    assert!(env.progress.all().iter().any(|w| w.contains("2 of 2 frames have no gain")));
+    assert!(env.progress.all().iter().any(|w| w.contains("2 of 2 frames state no gain")));
     let none = stars_column(&work_a.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
     assert!(!none.is_empty());
 
@@ -1243,7 +1243,7 @@ fn frames_without_gain_get_one_warning_and_gain_changes_snr() {
     let b = measure(&env.ctx(&work_b), &c, &plain, Some(0.5), true).unwrap();
     assert_eq!(gain_warnings(&env), 0, "{:?}", env.progress.all());
     let given = stars_column(&work_b.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
-    assert_ne!(none, given, "the shot term changes every star's SNR");
+    assert_ne!(none, given, "the stated gain changes every star's SNR");
     let (ca, cb) = (&a.frames[0].measurement.as_ref().unwrap().channels[0], &b.frames[0].measurement.as_ref().unwrap().channels[0]);
     // The classic `snr_weight` is the frame's background statistic and never reads the gain; the aperture correction does
     // (its star sample is cut by SNR), so the PSF flux and `psf_snr` move.
@@ -1259,6 +1259,13 @@ fn frames_without_gain_get_one_warning_and_gain_changes_snr() {
     assert_eq!(gain_warnings(&env), 0, "{:?}", env.progress.all());
     let from_header = stars_column(&work_c.join("measure").join("stars").join("c_Light_0000.p0.csv"), "snr");
     assert_eq!(from_header, given, "EGAIN 2 x SLM_CSCL 0.25 = 0.5");
+
+    // EGAIN alone is a stated gain too, e- per ADU of a 16-bit camera: the measurement reads it, and nothing is warned of.
+    let another = star_frames(&tmp.path().join("another"), 2, &[real_card("EGAIN", 2.0)]);
+    let env = Env::new();
+    let d = measure(&env.ctx(&tmp.path().join("work_d")), &c, &another, None, true).unwrap();
+    assert_eq!(d.frames[0].measurement.as_ref().unwrap().gain_e_per_unit, Some(2.0 * 65_535.0));
+    assert_eq!(gain_warnings(&env), 0, "{:?}", env.progress.all());
 }
 
 #[test]

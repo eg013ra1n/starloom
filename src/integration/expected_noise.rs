@@ -16,9 +16,10 @@
 //! white noise), and a debayered plane's is not white (0.7 to 1.0 left on real colour frames). [`ExpectedNoise::factor`]
 //! reads that one number off the group itself. The methods were read, the code is ours; README, References.
 //!
-//! **A frame whose gain no one stated** loses a sample only when the percentile clip would cut it too
-//! ([`FrameNoise::percentile`]). The two fail in opposite places. The percentile clip cuts sound samples where the level is
-//! low; a gain read off the sky is wrong where something else than light makes the level high.
+//! **The noise decides alone only for a frame of which everything the model rests on is known**: its gain, that the frames
+//! are compared by the stars' light, its FWHM. Any other loses a sample only when the percentile clip would cut it too
+//! ([`FrameNoise::percentile`]; the group driver decides). The two fail in opposite places: the percentile clip cuts sound
+//! samples where the level is low, and what the model is not told of grows with the level.
 
 use std::sync::atomic::AtomicBool;
 
@@ -46,9 +47,9 @@ pub struct FrameNoise {
     pub noise: f32,
     /// The photon variance per unit of light above the sky, `1 / gain`; 0 when the gain is not known.
     pub per_light: f32,
-    /// For a frame whose gain no one stated, the shares of a pixel's median by which its sample may in any case stand below
-    /// and above it, as [`Rejection::PercentileClip`](super::combine::Rejection::PercentileClip) has them. `None` = the
-    /// gain is a stated one, and the noise alone decides.
+    /// For a frame of which not everything the model rests on is known, the shares of a pixel's median by which its sample
+    /// may in any case stand below and above it, as [`Rejection::PercentileClip`](super::combine::Rejection::PercentileClip)
+    /// has them. `None` = all of it is known, and the noise alone decides.
     pub percentile: Option<(f32, f32)>,
     /// The FWHM of its stars, in pixels of the output; `None` when none was measured.
     pub fwhm: Option<f32>,

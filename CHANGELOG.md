@@ -14,10 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   samples: 17 to 21 % on four H-alpha frames and over half on six with a sky near zero, whose masters were 20 to 24 %
   noisier than with no rejection. Now 0.1 to 0.3 % go and the noise is within 1 %. Cosmic rays, hot pixels and all but the
   faintest satellites leave less behind, and the star cores of the sharpest frame stay whole. `percentileClip` stays a
-  choice, with the same numbers. A group with a frame of no measured noise still takes it. **A frame that states no gain**
-  loses a sample only when `percentileClip` would cut it too, so a bright nebula stays whole; what `percentileClip` leaves
-  of a faint satellite on a bright sky then stays as well. The library's `StackParams` has a new field, `noise`; it is `None`
-  for every other rejection. `FrameMeasurement` has one too, `gain_e_per_unit`, the stated gain the frame was measured with,
+  choice, with the same numbers. A group with a frame of no measured noise still takes it. **The noise decides
+  alone only for a frame of which everything it rests on is known**: a stated gain, a measured FWHM, and local normalization
+  of the whole group. Any other loses a sample only when `percentileClip` would cut it too, so a bright nebula stays whole;
+  what `percentileClip` leaves of a faint satellite on it then stays as well. The library's `StackParams` has a new field,
+  `noise`; it is `None` for every other rejection. `FrameMeasurement` has one too, `gain_e_per_unit`, the stated gain the frame was measured with,
   and `ChannelMeasurement` has `estimated_gain_e_per_unit`, the one read off the frame where none is stated.
 - rustafits' `MEASURE_VERSION` goes from 16 to 18, and `MEASURE_STAGE_VERSION` to 12: every star list made before is
   measured again. A mono light or a colour light with its mosaic moves by under 1 % when its gain is known. A debayered
@@ -42,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`starloom register --write-registered`** no longer fails when the reference's file name is longer than about 45
   characters, nor `starloom master` on a camera, telescope or filter name as long. The card keeps the name and leaves its
   comment out.
+- **`measure` warns of a missing gain** only for frames whose header states none: a file with `EGAIN` alone was named too,
+  though its gain was used. The warning now says that a gain nobody stated is estimated, which it was.
 - **Raw lights without a stated gain** have it read from their background without the stars in it, which made it too low.
   **Calibrated ones** no longer take one from a background that was subtracted.
 
