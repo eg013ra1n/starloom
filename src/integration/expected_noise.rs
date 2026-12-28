@@ -15,6 +15,10 @@
 //! much of that noise is left in a registered sample: the resampling averages it away (a cubic B-spline leaves 0.48 of a
 //! white noise), and a debayered plane's is not white (0.7 to 1.0 left on real colour frames). [`ExpectedNoise::factor`]
 //! reads that one number off the group itself. The methods were read, the code is ours; README, References.
+//!
+//! **A frame whose gain no one stated** loses a sample only when the percentile clip would cut it too
+//! ([`FrameNoise::percentile`]). The two fail in opposite places. The percentile clip cuts sound samples where the level is
+//! low; a gain read off the sky is wrong where something else than light makes the level high.
 
 use std::sync::atomic::AtomicBool;
 
@@ -42,6 +46,10 @@ pub struct FrameNoise {
     pub noise: f32,
     /// The photon variance per unit of light above the sky, `1 / gain`; 0 when the gain is not known.
     pub per_light: f32,
+    /// For a frame whose gain no one stated, the shares of a pixel's median by which its sample may in any case stand below
+    /// and above it, as [`Rejection::PercentileClip`](super::combine::Rejection::PercentileClip) has them. `None` = the
+    /// gain is a stated one, and the noise alone decides.
+    pub percentile: Option<(f32, f32)>,
     /// The FWHM of its stars, in pixels of the output; `None` when none was measured.
     pub fwhm: Option<f32>,
 }
@@ -216,7 +224,8 @@ impl<'m> RowLimits<'m> {
     }
 
     /// How far below and above the median each sample of pixel `x` may stand, written into `limits` by frame index;
-    /// `pairs` are those the row was normalized by.
+    /// `pairs` are those the row was normalized by. A frame with a [`FrameNoise::percentile`] is given the wider of that
+    /// and its noise's limit, each frame by itself; [`Self::is_quiet`] holds for it, as it only gains room.
     ///
     /// The median is noisy too. To first order it moves by `Σ sign(xᵢ − centre) / Σ (2 φ(0) / sᵢ)` (its influence
     /// function, Hampel 1974), so with `S = Σ 1 / sᵢ` the variance of `xᵢ − median` is `s² − 2 s / S + (π / 2) n / S²`:
@@ -248,14 +257,19 @@ impl<'m> RowLimits<'m> {
         let typical = (!widths.is_empty()).then(|| median(&mut widths));
         let of_median = std::f32::consts::FRAC_PI_2 * work.len() as f32 / (inverse_sum * inverse_sum);
         for &(_, i) in work {
-            let (star_low, star_high) = star_shares(self.model.frames[i as usize].fwhm, typical);
+            let frame = &self.model.frames[i as usize];
+            let (star_low, star_high) = star_shares(frame.fwhm, typical);
             let s = limits[i as usize].0;
             let deviation = self.factor * (s * s + (of_median - 2.0 * s / inverse_sum).max(0.0)).sqrt();
             let within = |sigma: f32, share: f32| {
                 let noise = sigma * deviation;
                 share * light + (noise * noise + slope * slope).sqrt()
             };
-            limits[i as usize] = (within(self.sigmas.0, star_low), within(self.sigmas.1, star_high));
+            let (low, high) = (within(self.sigmas.0, star_low), within(self.sigmas.1, star_high));
+            limits[i as usize] = match frame.percentile {
+                None => (low, high),
+                Some((under, over)) => (low.max(under * centre.abs()), high.max(over * centre.abs())),
+            };
         }
     }
 }
@@ -409,7 +423,7 @@ mod tests {
             }
             frames.push(data);
             pairs.push(NormalizationPair { scale: 1.0 / through, offset: SKY_E - sky / through });
-            noise.push(FrameNoise { sky, noise: deviation, per_light: 1.0, fwhm: Some(fwhm(i)) });
+            noise.push(FrameNoise { sky, noise: deviation, per_light: 1.0, percentile: None, fwhm: Some(fwhm(i)) });
         }
         let model = ExpectedNoise { frames: noise, star_reach: 10 };
         Drawn { frames: Frames(frames), pairs, model }
@@ -538,7 +552,7 @@ mod tests {
     #[test]
     fn a_star_at_the_border_is_judged_by_the_seeing_of_the_frames_that_have_it() {
         let widths = [3.0f32, 3.0, 3.0, 6.0, 6.0];
-        let frame = |w: f32| FrameNoise { sky: 0.0, noise: 0.0001, per_light: 0.0, fwhm: Some(w) };
+        let frame = |w: f32| FrameNoise { sky: 0.0, noise: 0.0001, per_light: 0.0, percentile: None, fwhm: Some(w) };
         let model = ExpectedNoise { frames: widths.map(frame).to_vec(), star_reach: 12 };
         let pairs = [RowPair::Same(NormalizationPair::IDENTITY); 5];
         // a row through the star's centre: the light goes as 1 / FWHM² at the peak
@@ -565,7 +579,7 @@ mod tests {
     /// A frame much better than the others is given their median's noise too; frames alike keep their own.
     #[test]
     fn a_much_better_frame_is_not_judged_by_its_own_noise_alone() {
-        let frame = |noise| FrameNoise { sky: 0.0, noise, per_light: 0.0, fwhm: None };
+        let frame = |noise| FrameNoise { sky: 0.0, noise, per_light: 0.0, percentile: None, fwhm: None };
         let limit = |noises: &[f32]| {
             let model = ExpectedNoise { frames: noises.iter().map(|&s| frame(s)).collect(), star_reach: 2 };
             let pairs = vec![RowPair::Same(NormalizationPair::IDENTITY); noises.len()];
@@ -582,6 +596,30 @@ mod tests {
         let mixed = limit(&[1.0, 4.0, 4.0, 4.0, 4.0]);
         assert!((mixed[0].1 - 3.0 * (std::f32::consts::FRAC_PI_2 * 5.0 / 4.0).sqrt()).abs() < 1e-4, "{mixed:?}");
         assert!((mixed[1].1 - 12.0).abs() < 1e-4, "{mixed:?}");
+    }
+
+    /// Issue #155: the percentile's room is given to the frame that has it and to no other, whose limits keep every bit.
+    #[test]
+    fn a_frame_without_a_stated_gain_has_the_wider_of_the_two_limits_and_the_others_their_own() {
+        let limit = |level: f32, percentile: Option<(f32, f32)>| {
+            let frame = |percentile| FrameNoise { sky: 1.0, noise: 1.0, per_light: 0.5, percentile, fwhm: None };
+            let mut frames = vec![frame(None); 5];
+            frames[2] = frame(percentile);
+            let model = ExpectedNoise { frames, star_reach: 2 };
+            let pairs = [RowPair::Same(NormalizationPair::IDENTITY); 5];
+            let row = RowLimits::new(&model, 1.0, (4.0, 3.0), &[level; 5], &pairs);
+            let work = [0u16, 1, 2, 3, 4].map(|i| (level, i));
+            let mut limits = vec![(0.0, 0.0); 5];
+            row.at(0, &work, &pairs, &mut limits);
+            limits
+        };
+        for (level, by_level) in [(2.0f32, false), (1000.0, true)] {
+            let (stated, mixed) = (limit(level, None), limit(level, Some((0.2, 0.1))));
+            for i in [0, 1, 3, 4] {
+                assert_eq!((mixed[i].0.to_bits(), mixed[i].1.to_bits()), (stated[i].0.to_bits(), stated[i].1.to_bits()));
+            }
+            assert_eq!(mixed[2], if by_level { (0.2 * level, 0.1 * level) } else { stated[2] }, "{stated:?}");
+        }
     }
 
     #[test]

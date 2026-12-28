@@ -286,6 +286,14 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
+    /// The gain Measure read off the frame's own pixels because no one stated one, in e- per unit of its samples: the sky
+    /// over its variance (rustafits' `GainSource::SkyRatio`). An estimate, never to be taken for a stated gain
+    /// ([`FrameMeasurement::gain_e_per_unit`]): an offset left in the sky makes it too high, read noise too low. The one
+    /// reader is the rejection by expected noise, which does not trust it alone. The frame's one list's, equal on every
+    /// channel; `None` with a stated gain, where the pixels gave none (a subtracted sky), in a payload written before it, and
+    /// on a frame of whole numbers, whose levels are in the camera's counts and whose [`Self::noise`] is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_gain_e_per_unit: Option<f64>,
     /// Wall time of this plane's read. Not part of the cached `metrics` artifact payload — a timing, not a
     /// measurement.
     #[serde(skip)]
@@ -461,8 +469,9 @@ pub struct FrameMeasurement {
     pub channels: Vec<ChannelMeasurement>,
     /// Wall time of the whole frame's measurement, in milliseconds.
     pub duration_ms: u64,
-    /// The stated gain the frame was measured with, the caller's or its header's, in e- per unit of its samples; `None` when
-    /// neither stated one.
+    /// The STATED gain the frame was measured with, the caller's or its header's, in e- per unit of its samples; `None` when
+    /// neither stated one, and in a payload written before this field. Never a gain read off the pixels: that is
+    /// [`ChannelMeasurement::estimated_gain_e_per_unit`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain_e_per_unit: Option<f64>,
 }
@@ -845,6 +854,10 @@ fn channel_of(
         streak_cover: m.streak_cover,
         rings: m.rings,
         ring_tested: m.ring_tested,
+        estimated_gain_e_per_unit: m
+            .gain
+            .filter(|_| m.gain_source == sm::GainSource::SkyRatio && m.working_scale == s)
+            .map(|g| g * s),
         timings: MeasureTimings::default(),
     }
 }
@@ -1903,6 +1916,30 @@ mod tests {
         assert!(want.len() > 100, "{} fits", want.len());
         assert_eq!(dbg_fits(&fits), dbg_fits(&want), "the raw domain's list, not a calibrated one's");
         assert_eq!(got.channels[0].fwhm_px.map(f64::to_bits), m.frame.fwhm_px.map(f64::to_bits));
+        assert!(m.gain.is_some(), "premise: the module read a gain off the pixels");
+        assert_eq!((got.gain_e_per_unit, got.channels[0].estimated_gain_e_per_unit), (None, None), "not kept: two units");
+    }
+
+    /// Athenaeum issue #155: a gain read off the pixels is never written as a stated one, nor beside one.
+    #[test]
+    fn an_estimated_gain_is_kept_apart_from_a_stated_one() {
+        use crate::fits_writer::{write_fits_f32, Card, CardValue};
+        let (field, w, h) = fixture_field(21, 1.0, 0.002);
+        let dir = tempfile::tempdir().unwrap();
+        let measured = |name: &str, cards: &[Card]| {
+            let path = dir.path().join(name);
+            write_fits_f32(&path, w, h, 1, &field, cards).unwrap();
+            measure_frame(&path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap()
+        };
+        let none = measured("none.fits", &[]);
+        let c = &none.channels[0];
+        assert_eq!(none.gain_e_per_unit, None);
+        let read = c.estimated_gain_e_per_unit.expect("a sky and a noise give one");
+        assert!((read / (c.median / (c.noise * c.noise)) - 1.0).abs() < 1e-9, "the sky over its variance: {read}");
+        let stated = measured("stated.fits", &[Card::new("EGAIN", CardValue::Real(0.5)).unwrap()]);
+        assert_eq!((stated.gain_e_per_unit, stated.channels[0].estimated_gain_e_per_unit), (Some(32_767.5), None));
+        let text = serde_json::to_string(&stated).unwrap();
+        assert!(text.contains("\"gainEPerUnit\"") && !text.contains("estimatedGainEPerUnit"), "{text}");
     }
 
     /// Task 11x B6: an INTEGER three-plane file is measured, not refused: its star list is plane 1's with the module's
