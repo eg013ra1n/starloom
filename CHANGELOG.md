@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Local normalization keeps the light of faint stars** (`LN_MODEL_VERSION` 12; issue #7). Where many faint stars stand
+  close, a globular cluster or the Milky Way, a master normalized locally lost 12 to 13 % of their light and had a dark patch
+  there. Now it is 1 % or less. A strong gradient, such as the Moon's, is followed to the corners: 2 ADU off at 300 ADU
+  across the frame, where it was 13. A master that uses local normalization in the rejection only, the default, looks the
+  same. `normalize` takes about 9 % more time. In the library `normalize_frame` no longer takes the reference's background
+  models, and `shared_refit`, `PairSurfaces`, `CleaningParams` and `CLEANING` are gone.
 - **Frames whose stars are drawn out at a slant** are dropped by `max_streak_share` as those along the pixel rows are. A slanted
   trail was counted as several stars, and a frame of 20 px trails entered the stack at most angles. The bars are the same.
   `streak_cover` tells a frame of few stars as well: a cell of the field no longer needs five judged stars, but two streaks

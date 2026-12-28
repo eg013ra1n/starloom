@@ -42,7 +42,7 @@ pub enum NormalizeStatus {
     /// `local`): the stage did nothing and left no entry.
     NotRequested,
     /// Local normalization was asked for and could not run for the group (fewer than 3 frames to build the reference
-    /// from, `referenceFrames` under 3, the reference's background model refused, or the reference's build failed);
+    /// from, `referenceFrames` under 3, a reference channel without sky, or the reference's build failed);
     /// `note` says why. The stage wrote this report alone into `ln/` (an earlier run's sidecars are gone) with its
     /// manifest entry, and the stack uses the global normalization, as Athenaeum's run does.
     Off,

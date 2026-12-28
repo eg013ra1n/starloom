@@ -25,7 +25,7 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::aperture::{self, ApertureSide, FiniteMask};
-use super::background::{TileNoise, TileTable, CLEANING};
+use super::background::{TileNoise, TileTable};
 use super::selection::{self, SelectionRule, SelectionSide};
 use super::LnError;
 use crate::geometry::kdtree::KdTree2;
@@ -262,8 +262,7 @@ pub struct ScaleTimings {
 }
 
 /// What the scale estimator needs beyond the two fit lists: the selection and both sides' planes and noise. Built per
-/// frame and channel by `normalize_frame` (the reference side from the group's, or on a project member the
-/// restricted, background model — P-7).
+/// frame and channel by `normalize_frame`.
 pub struct ScaleInputs<'a> {
     /// The star selection: peak signal-to-noise cut and star cap.
     pub selection: LnStarSelection,
@@ -1805,9 +1804,9 @@ pub fn relative_scale(
 ) -> Result<ScaleResult, LnError> {
     let prepared = PreparedReferenceChannel::build(reference, width, height, measure, None);
     let ref_noise =
-        TileNoise::from_table(&TileTable::measure(reference, width, height, &CLEANING, None));
+        TileNoise::from_table(&TileTable::measure(reference, width, height, None));
     let tgt_noise =
-        TileNoise::from_table(&TileTable::measure(target, width, height, &CLEANING, None));
+        TileNoise::from_table(&TileTable::measure(target, width, height, None));
     let (ref_present, tgt_present) = (
         FiniteMask::from_plane(reference, width, height),
         FiniteMask::from_plane(target, width, height),
@@ -3171,7 +3170,7 @@ mod tests {
     }
 
     fn noise_of(plane: &[f32]) -> TileNoise {
-        TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, &CLEANING, None))
+        TileNoise::from_table(&TileTable::measure(plane, WIDTH, HEIGHT, None))
     }
 
     /// Athenaeum issue #80 through the production scale call: the reference stars marked clipped are left out, and
@@ -3863,7 +3862,7 @@ mod tests {
         let measure = MeasureOptions::for_test(9000);
         let present = FiniteMask::all(w, h);
         let noise_of_plane =
-            |p: &[f32]| TileNoise::from_table(&TileTable::measure(p, w, h, &CLEANING, None));
+            |p: &[f32]| TileNoise::from_table(&TileTable::measure(p, w, h, None));
         let mut out = Vec::new();
         for (target_flux, truth) in [(0.8, 1.25), (1.25, 0.8)] {
             let all_arms: [(&str, LnFluxEstimator, LnAperture, LnStarSelection); 3] = [

@@ -252,7 +252,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
 | `MEASURE_STAGE_VERSION` | 12 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
 | `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
-| `LN_MODEL_VERSION` | 11 | `stack` | local normalization; `SLM_LNV` |
+| `LN_MODEL_VERSION` | 12 | `stack` | local normalization; `SLM_LNV` |
 | `INTEGRATE_VERSION` | 6 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
 | `SNR_GAIN_VERSION` | 5 | `stack` | how much the SNR of the master beats that of the best frame |
 | `DRIZZLE_KERNEL_VERSION` | 2 | `stack` | drizzle; `SLM_DZV` |
@@ -334,7 +334,12 @@ The deringing clamps of the cubic and Lanczos kernels, the bicubic B-spline eval
 
 ### Normalization
 
-Local normalization (a per-pixel scale and offset on a coarse grid, a robust background model per frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and uses the thin-plate spline and the robust Chauvenet location listed here.
+| What it gives us | Paper |
+| ---- | ---- |
+| The background's surface: cubic B-splines on a coarse grid of knots, held by the differences of their coefficients | Eilers, P. H. C., Marx, B. D. (1996). Flexible smoothing with B-splines and penalties. Statistical Science 11, 89. [doi:10.1214/ss/1038425655](https://doi.org/10.1214/ss/1038425655) |
+| The bending energy those differences stand for, which costs a plane nothing | Duchon, J. (1977). Splines minimizing rotation-invariant semi-norms in Sobolev spaces. In: Constructive Theory of Functions of Several Variables, Lecture Notes in Mathematics 571, 85. Springer |
+
+Local normalization itself (a per-pixel scale and offset on a coarse grid, the background of the difference between the reference and the scaled frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and also uses the thin-plate spline and the robust Chauvenet location listed here.
 
 ### Rejection
 

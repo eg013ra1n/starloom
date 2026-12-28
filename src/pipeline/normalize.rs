@@ -1,4 +1,4 @@
-//! The `normalize` stage: the anchor, the LN reference, its background model and one `.athln` per frame.
+//! The `normalize` stage: the anchor, the LN reference and one `.athln` per frame.
 //!
 //! This mirrors Athenaeum's Normalize stage (`run_group_normalization`) for one group, without the catalog, the
 //! artifact cache and the project grid. Under `normalization.local.enabled`, or whenever the rejection normalization
@@ -9,7 +9,7 @@
 //! 2. the normalization anchor is the member that covers the reference rectangle and ranks first by weight over the
 //!    square root of its sky ([`pick_ln_anchor_among`]); the LN reference is integrated from the best `referenceFrames`
 //!    members in that same order, with the anchor's measurement normalizing the others;
-//! 3. the reference's background model is built once per plane, its stars are measured by the one path and fitted once;
+//! 3. the reference's local noise is read once per plane, its stars are measured by the one path and fitted once;
 //! 4. every member is normalized against the reference, with its star list (Measure's `.p0.athf`) as the seeds of its
 //!    scale, refitted with the one fit, and its grids are written as `<work>/ln/<stem>.athln`; a frame whose list or
 //!    pairs are too few is the too-few outcome (there is no detection on the warped frame).
@@ -19,8 +19,8 @@
 //! local normalization drives the output and keeps the global normalization otherwise, as in Athenaeum's run; the
 //! report says which, and `stack` reads it.
 //!
-//! When local normalization cannot run for the group (fewer than 3 frames to build the reference from, a refused
-//! background model, or a failed reference build) Athenaeum's run warns and stacks the group on the global
+//! When local normalization cannot run for the group (fewer than 3 frames to build the reference from, a
+//! reference channel without sky, or a failed reference build) Athenaeum's run warns and stacks the group on the global
 //! normalization. Here that outcome is written down: `<work>/ln/` is replaced by a folder holding only `normalize.json`,
 //! with status [`NormalizeStatus::Off`] and the reason, and its manifest entry, so that no earlier run's sidecar is left
 //! for `stack` to pick up and `stack` stacks on the global normalization.
@@ -62,8 +62,7 @@ use crate::stacking::fits_artifact::read_fits;
 use crate::stacking::integrate::{GroupInput, StackFrame};
 use crate::stacking::ln::{
     build_reference, clipped_stars, effective_scale_mode, normalize_frame, resolve_scale, write_reference,
-    BackgroundModel, LnError, LnFrameGrids, LnReference, LnReferenceForDetection,
-    LnScaleSeeds, TileTable, CLEANING, LN_MIN_OVERLAP,
+    BackgroundRefusal, LnError, LnFrameGrids, LnReference, LnReferenceForDetection, LnScaleSeeds, LN_MIN_OVERLAP,
 };
 use crate::stacking::psf_signal::StarFit;
 use crate::stacking::run_helpers::{coverage_member_mask, pick_ln_anchor_among, AnchorPick};
@@ -172,8 +171,8 @@ fn load_fits(fits_root: &Path, file: &Path) -> Vec<Vec<StarFit>> {
 ///
 /// When local normalization is not asked for ([`ln_runs`]) the stage does nothing: the report's status is
 /// [`NormalizeStatus::NotRequested`], no file is written and no manifest entry is left. When it is asked for and cannot
-/// run for the group (fewer than 3 frames to build the reference from, `referenceFrames` under 3, its background model
-/// refused, or the reference's build failed) the status is [`NormalizeStatus::Off`], with a warning worded as
+/// run for the group (fewer than 3 frames to build the reference from, `referenceFrames` under 3, a channel of it without
+/// sky, or the reference's build failed) the status is [`NormalizeStatus::Off`], with a warning worded as
 /// Athenaeum's run words it, and the outcome is written: `<work>/ln/` is replaced by a folder holding only
 /// `normalize.json` (so no earlier run's sidecars are left), with its manifest entry, and `stack` then stacks the group
 /// on the global normalization, as Athenaeum's run does. A cancel is an error, never `off`.
@@ -209,7 +208,7 @@ enum Fallback<'a> {
     ReferenceFramesBelowThree { reference_frames: u32 },
     /// Fewer than 3 members can build the reference.
     TooFewMembers { count: usize },
-    /// The reference's background model is refused on a plane.
+    /// A plane of the reference has no background.
     BackgroundRefused { reason: &'a str },
     /// Building the reference or its products failed.
     BuildFailed { msg: &'a str },
@@ -432,13 +431,13 @@ fn run(ctx: &Ctx<'_>, work: &Path, sub: &MeasureReport, register: &RegisterRepor
 }
 
 /// What the build left: the report (without the paths and lists [`run`] fills in) and the members that have a sidecar,
-/// or the reason the reference's background model was refused (local normalization cannot run for the group).
+/// or the reason the reference has no background to normalize to (local normalization cannot run for the group).
 enum Built {
     Off(String),
     Ran { report: NormalizeReport, normalized: Vec<usize> },
 }
 
-/// The LN reference, its background models and every member's sidecar, built into `part_dir`.
+/// The LN reference and every member's sidecar, built into `part_dir`.
 #[allow(clippy::too_many_arguments)]
 fn build(
     ctx: &Ctx<'_>,
@@ -490,28 +489,6 @@ fn build(
     write_reference(&ln_reference, &part_dir.join(LN_REFERENCE_FILE), &cards)?;
     ctx.check_cancelled()?;
 
-    // The reference's background, once per plane. A plane the model refuses makes no frame's sidecar trustworthy.
-    let mut ref_models: Vec<BackgroundModel> = Vec::with_capacity(ln_reference.planes.len());
-    for (p, plane) in ln_reference.planes.iter().enumerate() {
-        let table = TileTable::measure(plane, ln_reference.width, ln_reference.height, &CLEANING, Some(&ctx.pool));
-        match BackgroundModel::fit(table, scale_px) {
-            Ok(m) => {
-                tracing::debug!(
-                    channel = p,
-                    ln_samples = m.samples,
-                    ln_samples_rejected = m.samples_rejected,
-                    ln_cells_unsupported = m.cells_unsupported,
-                    "ln reference background modelled"
-                );
-                ref_models.push(m);
-            }
-            Err(r) => {
-                tracing::debug!(channel = p, error = %r, "ln reference background refused");
-                return Ok(Built::Off(r.to_string()));
-            }
-        }
-    }
-
     // The reference's stars, measured by the one path and fitted once; those the sensor clipped in a frame the reference is
     // made of, by that frame's own list, give no pair.
     let clipped: Vec<(f64, f64)> = ln_reference
@@ -523,6 +500,11 @@ fn build(
         let _span = tracing::debug_span!("ln_reference").entered();
         LnReferenceForDetection::build(&ln_reference, &measure_opts, Some(&ctx.pool), &clipped)
     };
+    // A channel without sky makes no frame's sidecar trustworthy.
+    if let Some(p) = reference_for_detection.channel_without_sky() {
+        tracing::debug!(channel = p, "ln reference background refused");
+        return Ok(Built::Off(BackgroundRefusal::NoSamples.to_string()));
+    }
     ctx.check_cancelled()?;
 
     // How many frames run at once: the stage's own working set per worker, within the context's budget.
@@ -542,7 +524,6 @@ fn build(
         let out = normalize_frame(
             &ln_reference,
             &reference_for_detection,
-            &ref_models,
             frame,
             LnScaleSeeds::Measured(&fits),
             &ln_cfg,
@@ -614,7 +595,6 @@ fn build(
                             ln_matches = outcome.matches,
                             ln_samples = outcome.samples,
                             ln_samples_rejected = outcome.samples_rejected,
-                            ln_samples_shared = outcome.samples_shared,
                             ln_cells_unsupported = outcome.cells_unsupported,
                             ln_scale_source = outcome.ln_scale_source,
                             "ln frame normalized"

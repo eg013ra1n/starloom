@@ -1,27 +1,27 @@
 //! Local normalization: per-frame `A(x,y)`/`B(x,y)` grids in the reference geometry, applied as `v' = A·v + B`.
 //! `grid` holds the grid type itself (`LnGrid`), the bicubic B-spline evaluator that turns the coarse stride grid
 //! into per-pixel `A`/`B` values, and the `.athln` binary sidecar one frame's grids (one per channel, `LnFrameGrids`)
-//! round-trip through. `background` is the per-plane robust background model on the same stride mesh — the input of
-//! `B = B_ref − s·B_tgt`. `scale` is the frame-global multiplicative term `s` — the RCR location of matched-star
-//! PSF-flux ratios, the grid's `A`. `reference` is the per-group low-noise reference (`LnReference`) the background
-//! and scale are measured against, built by sharing `stacking::integrate::integrate_planes`, the same per-plane
-//! engine loop `integrate_group` drives.
+//! round-trip through. `background` is the robust large-scale surface of one plane on the same stride mesh: of the
+//! difference `reference − A·frame` it is `B`. `scale` is the frame-global multiplicative term `s` — the RCR location of
+//! matched-star PSF-flux ratios, the grid's `A`. `reference` is the per-group low-noise reference (`LnReference`) the
+//! background and scale are measured against, built by sharing `stacking::integrate::integrate_planes`, the same
+//! per-plane engine loop `integrate_group` drives.
 //!
 //! [`normalize_frame`] is the per-frame driver: it warps one calibrated frame into the reference geometry (a
-//! one-frame [`crate::integration::registered_source::RegisteredSource`], whole plane per channel), models the
-//! target's background the same way the reference's own was modelled — by the same procedure and thresholds, then
-//! both surfaces are refitted on the samples both kept — takes the PSF relative scale against the SAME channel of the
-//! reference, and folds the two into one [`LnGrid`] per channel (`A = s` — or, with `localScale` on, the local scale
-//! spline sampled node by node; `B = B_ref − A·B_tgt`) written as one `.athln` sidecar. `stacking::run` (the
-//! orchestration layer) owns resolving/caching the [`LnReference`] itself, fanning this out over a group's included
-//! frames, and recording the outcome in the run's provenance — none of that DB/artifact bookkeeping belongs in this
-//! low-level module.
+//! one-frame [`crate::integration::registered_source::RegisteredSource`], whole plane per channel), takes the PSF
+//! relative scale against the SAME channel of the reference as `A` (`A = s` — or, with `localScale` on, the local scale
+//! spline sampled node by node), models `reference − A·frame` over the pixels both have as `B`, and writes the two as one
+//! [`LnGrid`] per channel into one `.athln` sidecar. `stacking::run` (the orchestration layer) owns resolving/caching the
+//! [`LnReference`] itself, fanning this out over a group's included frames, and recording the outcome in the run's
+//! provenance — none of that DB/artifact bookkeeping belongs in this low-level module.
 
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+use rayon::prelude::*;
 
 use crate::geometry::ThinPlateSpline;
 use crate::integration::banded::BandPlanes;
@@ -51,10 +51,10 @@ pub use aperture::{
     SKY_INNER_FWHM, SKY_OUTER_FWHM,
 };
 pub use background::{
-    shared_refit, BackgroundModel, BackgroundRefusal, CleaningParams, PairSurfaces, Surface,
-    TileNoise, TileStat, TileTable, CLEANING,
+    BackgroundModel, BackgroundRefusal, Surface, TileNoise, TileStat, TileTable, HIGH_CLIP,
 };
 pub use selection::{rank_candidates, Candidates, SelectionRule, SelectionSide};
+use grid::LnScratch;
 pub use grid::{LnFrameGrids, LnGrid};
 pub use reference::{build_reference, read_reference, write_reference, LnReference};
 pub use scale::{
@@ -75,9 +75,10 @@ pub use scale::{
 /// is the median over those; 9 = the matched pairs are cleaned at Chauvenet's limit, [`LN_RCR_LIMIT`]; 10 = the stars
 /// the sensor clipped, by the SATURATED flags of the frame's list and of the lists of the reference's frames, give no
 /// pair, in place of the cut at a fraction of the plane's maximum and of 4's map; 11 = the reference and the warped
-/// target are measured and fitted on their covered pixels only, the canvas' fill is no sky and no noise; bump it
-/// again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 11;
+/// target are measured and fitted on their covered pixels only, the canvas' fill is no sky and no noise; 12 = `B` is the
+/// surface of the one difference `reference − A·frame`, no longer of two backgrounds, and that surface follows a slope to
+/// the border (Athenaeum issue #146); bump it again whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 12;
 
 /// How far from a reference star (px) a frame's star, mapped by its registration, may lie and still be that star: the
 /// pairing's radius, and the one a clipped star of a reference frame claims its reference star with.
@@ -121,8 +122,8 @@ pub const LN_LOCAL_SCALE_MAX_DEVIATION: f64 = 0.25;
 /// sanitizes non-finite pixels to the plane's median for detection, exactly as before. `Masked` — a project on its
 /// grid — fits each member on its overlap with the reference: detection planes fill the rest with 0.0 (the fast
 /// detector leaves values <= 0 out of its global background histogram and exact zeros out of its global RMS; its
-/// local steps still see them, which is why seeds near the edge are dropped), seeds within [`LN_MASK_MARGIN_PX`] of
-/// the overlap's edge are dropped, and both backgrounds are modelled on the overlap only.
+/// local steps still see them, which is why seeds near the edge are dropped), and seeds within [`LN_MASK_MARGIN_PX`] of
+/// the overlap's edge are dropped. `B` is modelled on the pixels both have in either mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LnOverlap {
     /// The member's pixels are sanitized to the plane median for detection and fitted over the whole frame (a
@@ -278,21 +279,16 @@ pub struct LnFrameOutcome {
     pub scale: f64,
     /// Matched star pairs the scale rests on (sum over channels).
     pub matches: usize,
-    // Background samples of the frame's own final fit, the samples its
-    // rejection rounds left out, the samples of the shared refit, and the
-    // knot cells under the floor — each summed over channels (spec §10).
-    /// Background samples the frame's own final fit used (sum over channels).
+    /// Tiles of the difference `reference − A·frame` its final fit used (sum over channels).
     pub samples: usize,
-    /// Background samples the fit's rejection rounds left out (sum over channels).
+    /// Tiles the fit's rejection rounds left out (sum over channels).
     pub samples_rejected: usize,
-    /// Background samples of the shared refit (sum over channels).
-    pub samples_shared: usize,
     /// Knot cells whose support fell under the floor (sum over channels).
     pub cells_unsupported: usize,
     /// Wall time (ms) spent warping into the reference geometry, summed across every channel.
     pub warp_ms: u64,
-    /// Wall time (ms) spent on the target's own background model, summed
-    /// across every channel.
+    /// Wall time (ms) spent on the target's tile noise and on the difference and its model, summed across every
+    /// channel.
     pub background_ms: u64,
     /// Wall time (ms) spent measuring the PSF-flux relative scale, summed
     /// across every channel.
@@ -455,6 +451,34 @@ fn a_grid(
     (a, true)
 }
 
+/// Turns `target` into `reference − A·target`, with `A` as the stack evaluates it from `grid`. A pixel either side does not
+/// have (`present` is the target's own coverage; its gaps are filled by now) or has near saturation is NaN: no sky there.
+fn difference_in_place(
+    target: &mut [f32],
+    reference: &[f32],
+    present: &FiniteMask,
+    grid: &LnGrid,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
+    let w = grid.ref_width;
+    let mut body = || {
+        target.par_chunks_exact_mut(w).zip(reference.par_chunks_exact(w)).enumerate().for_each_init(
+            || (LnScratch::for_grid(grid), vec![0f32; w], vec![0f32; w]),
+            |(scratch, a, b), (y, (row, reference))| {
+                grid.evaluate_row_into(y, a, b, scratch);
+                for (x, (t, &r)) in row.iter_mut().zip(reference).enumerate() {
+                    let sky = present.get(x as isize, y as isize) && *t <= HIGH_CLIP && r <= HIGH_CLIP;
+                    *t = if sky { r - a[x] * *t } else { f32::NAN };
+                }
+            },
+        )
+    };
+    match pool {
+        Some(pl) => pl.install(body),
+        None => body(),
+    }
+}
+
 /// The reference-side inputs [`normalize_frame`] needs for star detection, computed ONCE PER GROUP — not once per
 /// frame, as the very first version of this module did (`sanitized_for_detection` rebuilt the reference's own
 /// sanitized copy on every one of a group's `normalize_frame` calls, for no reason: the reference itself never
@@ -492,6 +516,8 @@ pub struct LnReferenceForDetection<'a> {
     pub locations: Vec<f64>,
     /// Per channel, the reference's detected stars, fits and match tree, built once for the group.
     pub prepared: Vec<scale::PreparedReferenceChannel>,
+    /// Per channel, the reference's local noise, which the star selection reads.
+    pub noise: Vec<TileNoise>,
     /// Whether members are fitted over the whole frame or on their overlap with the reference.
     pub overlap: LnOverlap,
     /// Per plane, the RAW reference plane's finite pixels (before any
@@ -563,6 +589,7 @@ impl<'a> LnReferenceForDetection<'a> {
             sanitized_planes,
             locations,
             prepared,
+            noise: tile_noise(reference, pool),
             overlap: LnOverlap::Legacy,
             present,
         }
@@ -621,16 +648,31 @@ impl<'a> LnReferenceForDetection<'a> {
             sanitized_planes,
             locations,
             prepared,
+            noise: tile_noise(reference, pool),
             overlap: LnOverlap::Masked,
             present: Vec::new(),
         }
     }
+
+    /// The first channel of the reference that has no tile of sky at all: no member can be normalized to it.
+    pub fn channel_without_sky(&self) -> Option<usize> {
+        self.noise.iter().position(|n| !n.is_known())
+    }
+}
+
+/// The local noise of every reference plane.
+fn tile_noise(reference: &LnReference, pool: Option<&Arc<rayon::ThreadPool>>) -> Vec<TileNoise> {
+    reference
+        .planes
+        .iter()
+        .map(|p| TileNoise::from_table(&TileTable::measure(p, reference.width, reference.height, pool)))
+        .collect()
 }
 
 /// Warps `frame` into the reference geometry (one-frame [`RegisteredSource`], whole plane per channel — a single band
 /// the height of the reference, read once through the [`FrameSource`] trait exactly like every other registered-frame
-/// consumer), models both backgrounds, takes the PSF scale against the SAME channel of `reference`, builds `A = s`,
-/// `B = B_ref − A·B_tgt` on the stride grid and writes `<stem>.athln` at `sidecar` ([`LnFrameGrids::write`] — tmp
+/// consumer), takes the PSF scale against the SAME channel of `reference`, builds `A = s` and `B`, the surface of
+/// `reference − A·frame`, on the stride grid and writes `<stem>.athln` at `sidecar` ([`LnFrameGrids::write`] — tmp
 /// file + atomic rename, so a reader never observes a half-written sidecar).
 ///
 /// With `cfg.local_scale` on, `A` is no longer that one number: [`scale::relative_scale_from_seeds`] also fits a
@@ -675,7 +717,6 @@ impl<'a> LnReferenceForDetection<'a> {
 pub fn normalize_frame(
     reference: &LnReference,
     reference_for_detection: &LnReferenceForDetection<'_>,
-    ref_models: &[BackgroundModel],
     frame: &StackFrame,
     seeds: LnScaleSeeds<'_>,
     cfg: &LocalNormalizationConfig,
@@ -694,25 +735,21 @@ pub fn normalize_frame(
             frame.measurement.channels.len()
         )));
     }
-    if ref_models.len() != channels {
-        return Err(LnError::Other(format!(
-            "{} reference background models for a {channels}-channel LN reference",
-            ref_models.len()
-        )));
-    }
     // `present` is filled for Legacy only (P-8); Masked leaves it empty.
     let present_ok = reference_for_detection.overlap == LnOverlap::Masked
         || reference_for_detection.present.len() == channels;
     if reference_for_detection.sanitized_planes.len() != channels
         || reference_for_detection.locations.len() != channels
         || reference_for_detection.prepared.len() != channels
+        || reference_for_detection.noise.len() != channels
         || !present_ok
     {
         return Err(LnError::Other(format!(
-            "reference-for-detection has {}/{}/{}/{} channels, the LN reference has {channels}",
+            "reference-for-detection has {}/{}/{}/{}/{} channels, the LN reference has {channels}",
             reference_for_detection.sanitized_planes.len(),
             reference_for_detection.locations.len(),
             reference_for_detection.prepared.len(),
+            reference_for_detection.noise.len(),
             reference_for_detection.present.len()
         )));
     }
@@ -725,8 +762,7 @@ pub fn normalize_frame(
     // `fold_plane_readings` once every channel is done.
     let mut plane_readings: Vec<PlaneReadings> = Vec::with_capacity(channels);
     let (mut samples_total, mut samples_rejected_total) = (0usize, 0usize);
-    let (mut samples_shared_total, mut cells_unsupported_total) = (0usize, 0usize);
-    let mut warned_no_shared = false;
+    let mut cells_unsupported_total = 0usize;
     // Per-phase wall time, accumulated ACROSS channels — one number per
     // phase for the whole frame (perf tier 1 Task 0).
     let mut warp_ms = 0u64;
@@ -804,16 +840,9 @@ pub fn normalize_frame(
         band.decode_frame_into(0, &mut target);
         warp_ms += t.elapsed().as_millis() as u64;
 
-        // Plan 6b-3 D6 (spec §5.6 seam 2): on a grid, the member's models are
-        // fitted on its overlap with the LN reference, never on sanitized NaN.
-        // Nodes outside the overlap hold the flood-fill extension of both
-        // overlap backgrounds (the surface continues over the masked tiles
-        // by its membrane) and ARE read: integration samples the grid
-        // through its 4x4 cubic B-spline, so nodes up to two strides
-        // outside the overlap reach pixels inside it, and it also
-        // normalizes member pixels the reference does not cover.
+        // Plan 6b-3 D6 (spec §5.6 seam 2): on a grid, a member is fitted on its overlap with the LN reference, never on
+        // sanitized NaN.
         let masked = reference_for_detection.overlap == LnOverlap::Masked;
-        let mut member_ref_model: Option<BackgroundModel> = None;
         let mut allowed: Option<Vec<bool>> = None;
         if masked {
             let ref_plane = &reference.planes[p];
@@ -840,23 +869,6 @@ pub fn normalize_frame(
                     *v = f32::NAN;
                 }
             }
-            let restricted = ref_models[p].table.restricted(
-                &reference.planes[p],
-                &overlap,
-                &CLEANING,
-                pool,
-            );
-            member_ref_model = Some(BackgroundModel::fit(restricted, scale_px).map_err(|r| {
-                tracing::warn!(
-                    frame_id = frame.frame_id,
-                    plane = p,
-                    error = %r,
-                    "ln: the LN reference's background model on this frame's overlap is refused"
-                );
-                LnError::Other(format!(
-                    "background model of the LN reference on the overlap: {r}"
-                ))
-            })?);
             allowed = Some(eroded_mask(
                 &overlap,
                 reference.width,
@@ -866,41 +878,7 @@ pub fn normalize_frame(
         }
 
         let t = Instant::now();
-        // Perf tier A Task 12: `pool` fans the tile measurement out across
-        // workers instead of running one tile at a time on this fan-out
-        // thread.
-        let target_model = BackgroundModel::fit(
-            TileTable::measure(&target, reference.width, reference.height, &CLEANING, pool),
-            scale_px,
-        )
-        .map_err(|r| {
-            tracing::warn!(
-                frame_id = frame.frame_id,
-                plane = p,
-                error = %r,
-                "ln: the frame's background model is refused"
-            );
-            LnError::Other(format!("background model: {r}"))
-        })?;
-        let ref_model = member_ref_model.as_ref().unwrap_or(&ref_models[p]);
-        let pair = background::shared_refit(ref_model, &target_model);
-        if !pair.refit && !warned_no_shared {
-            tracing::warn!(
-                frame_id = frame.frame_id,
-                plane = p,
-                "no background sample in common with the LN reference; own-threshold backgrounds kept"
-            );
-            warned_no_shared = true;
-        }
-        let (expected_gw, expected_gh) =
-            LnGrid::grid_dims(reference.width, reference.height, stride);
-        let ref_nodes = pair.reference.nodes(stride);
-        let tgt_nodes = pair.target.nodes(stride);
-        samples_total += target_model.samples;
-        samples_rejected_total += target_model.samples_rejected;
-        samples_shared_total += pair.shared;
-        cells_unsupported_total += target_model.cells_unsupported;
-
+        let tgt_noise = TileNoise::from_table(&TileTable::measure(&target, reference.width, reference.height, pool));
         // Fix round 1, item 7: the median over FINITE pixels only — see
         // `median_of_finite`'s own doc for why a NaN-laden plane still needs
         // this even though `total_cmp`-based sorting never panics on NaN.
@@ -944,13 +922,6 @@ pub fn normalize_frame(
         // for every plane), mapped through `frame.map` and used as SEED POSITIONS ONLY; the one fit reads the flux
         // afresh on the warped plane (`scale::relative_scale_from_seeds`). There is no detection on the warped frame
         // and no fallback to one: a list or a pairing under `MIN_MATCHES` is the frame's too-few outcome.
-        // P-7: on a project member the reference side is the member's
-        // restricted model (its plane maximum and tile sigma).
-        let ref_model_for_scale = member_ref_model.as_ref().unwrap_or(&ref_models[p]);
-        let (ref_noise, tgt_noise) = (
-            TileNoise::from_model(ref_model_for_scale),
-            TileNoise::from_model(&target_model),
-        );
         // P-8: masked mode - the target is NaN outside the overlap, so its
         // presence IS the overlap, the reference side's too.
         let ref_present = if masked {
@@ -968,7 +939,7 @@ pub fn normalize_frame(
                 &reference_for_detection.sanitized_planes[p],
                 reference.width,
                 reference.height,
-                &ref_noise,
+                &reference_for_detection.noise[p],
                 Some(reference_for_detection.prepared[p].clipped()),
             ),
             target: SelectionSide::from_the_one_fit(&target, reference.width, reference.height, &tgt_noise, None),
@@ -1027,33 +998,14 @@ pub fn normalize_frame(
         });
         scales.push(channel_scale);
 
-        // Fix round 1, item 8: a real length check, not just the mesh the
-        // two surfaces were evaluated on. `zip` would otherwise silently
-        // truncate to the shorter of the two in release builds.
-        // M4c: the mesh the `A` grid is built on is a third party to this
-        // check now (`a_grid` sizes itself from `expected_gw`/`expected_gh`
-        // and `b` is zipped against it), so the release-build check covers
-        // all three lengths rather than just reference-vs-target — a short
-        // `b` would otherwise be a silently corrupt grid.
-        let expected_cells = expected_gw * expected_gh;
-        if ref_nodes.len() != tgt_nodes.len() || ref_nodes.len() != expected_cells {
-            return Err(LnError::Other(format!(
-                "background grid size mismatch: reference has {} nodes, target has {}, the stride mesh has {expected_cells}",
-                ref_nodes.len(),
-                tgt_nodes.len()
-            )));
-        }
-        // M4c ruling R-M4c-8: `A` is the global scale at every node unless
-        // a local scale spline was fitted for this channel, in which case
-        // it is that spline sampled node by node. `B = B_ref − A·B_tgt`
-        // uses THIS node's own `A` either way — with no spline every
-        // `a[k]` is the same `scale as f32` the M2 code multiplied by, so
-        // the `b` cells come out bit-identical.
+        // M4c ruling R-M4c-8: `A` is the global scale at every node unless a local scale spline was fitted for this
+        // channel, in which case it is that spline sampled node by node.
+        let (gw, gh) = LnGrid::grid_dims(reference.width, reference.height, stride);
         let (a, local_used) = a_grid(
             scale_result.local.as_ref(),
             scale_result.scale,
-            expected_gw,
-            expected_gh,
+            gw,
+            gh,
             stride,
             reference.width,
             reference.height,
@@ -1073,25 +1025,42 @@ pub fn normalize_frame(
                 );
             }
         }
-        let b: Vec<f32> = ref_nodes
-            .iter()
-            .zip(tgt_nodes.iter())
-            .zip(a.iter())
-            .map(|((&br, &bt), &ak)| br - ak * bt)
-            .collect();
-
-        grids.push(LnGrid {
+        let mut grid = LnGrid {
             ref_width: reference.width,
             ref_height: reference.height,
             scale: scale_px,
-            gw: expected_gw,
-            gh: expected_gh,
+            gw,
+            gh,
             a,
-            b,
+            b: vec![0.0; gw * gh],
             global_scale: channel_scale,
             location_ref: reference_for_detection.locations[p],
             location_tgt,
-        });
+        };
+
+        // `B` is the surface of what is left between the two once the frame is brought to the reference's brightness, by
+        // the very `A` the stack applies. The scale call was the target's last reader: the difference takes its place.
+        // Nodes outside the pixels both have ARE read (by the B-spline from up to two strides inside, and for the pixels of
+        // a member the reference does not cover): the surface goes on there with its own slope.
+        let t = Instant::now();
+        difference_in_place(&mut target, &reference.planes[p], &tgt_present, &grid, pool);
+        let table = TileTable::measure(&target, reference.width, reference.height, pool);
+        let model = BackgroundModel::fit(table, scale_px).map_err(|r| {
+            tracing::warn!(
+                frame_id = frame.frame_id,
+                plane = p,
+                error = %r,
+                "ln: the background model of the difference is refused"
+            );
+            LnError::Other(format!("background model: {r}"))
+        })?;
+        grid.b = model.surface.nodes(stride);
+        samples_total += model.samples;
+        samples_rejected_total += model.samples_rejected;
+        cells_unsupported_total += model.cells_unsupported;
+        background_ms += t.elapsed().as_millis() as u64;
+
+        grids.push(grid);
     }
 
     // The one source's warping work for this frame is done — release its
@@ -1114,7 +1083,6 @@ pub fn normalize_frame(
         matches: matches_total,
         samples: samples_total,
         samples_rejected: samples_rejected_total,
-        samples_shared: samples_shared_total,
         cells_unsupported: cells_unsupported_total,
         warp_ms,
         background_ms,
@@ -1216,20 +1184,6 @@ mod tests {
         assert_eq!(with_floor.growth_factor, Some(1.0));
         assert_eq!(with_floor.growth_pairs, Some(10));
         assert_eq!(fold_plane_readings(&[]), PlaneReadings::default());
-    }
-
-    fn ref_models(reference: &LnReference, scale: u32) -> Vec<BackgroundModel> {
-        reference
-            .planes
-            .iter()
-            .map(|p| {
-                BackgroundModel::fit(
-                    TileTable::measure(p, reference.width, reference.height, &CLEANING, None),
-                    scale,
-                )
-                .expect("the fixture reference has a background")
-            })
-            .collect()
     }
 
     /// Small enough that `register::detect::detect_stars` short-circuits
@@ -1629,7 +1583,6 @@ mod tests {
             None,
             &[],
         );
-        let ref_bg = ref_models(&reference, cfg.scale);
         let frame = StackFrame {
             path: target_path,
             map: PixelMap::linear(Linear::identity()).unwrap(),
@@ -1666,7 +1619,6 @@ mod tests {
             normalize_frame(
                 &reference,
                 &for_detection,
-                &ref_bg,
                 &frame,
                 LnScaleSeeds::Measured(&[target_fits.clone()]),
                 &cfg,
@@ -1741,8 +1693,8 @@ mod tests {
     }
 
     /// End to end through `normalize_frame`, the written `.athln` carries `A = s` (no calibration factor: there is one
-    /// path) and `B = B_ref − A·B_tgt`, read back with the real [`LnFrameGrids::read`], not by inspecting the in-memory
-    /// grids.
+    /// path) and the `B` that belongs to it, read back with the real [`LnFrameGrids::read`], not by inspecting the
+    /// in-memory grids.
     #[test]
     fn the_written_sidecar_carries_the_measured_a_and_a_matching_b() {
         use crate::fits_writer::write_fits_f32;
@@ -1795,7 +1747,6 @@ mod tests {
             None,
             &[],
         );
-        let ref_bg = ref_models(&reference, cfg.scale);
 
         let frame = StackFrame {
             path: target_path.clone(),
@@ -1833,7 +1784,6 @@ mod tests {
         let outcome = normalize_frame(
             &reference,
             &for_detection,
-            &ref_bg,
             &frame,
             LnScaleSeeds::Measured(std::slice::from_ref(&target_fits)),
             &cfg,
@@ -1856,28 +1806,95 @@ mod tests {
         let g = &grids.channels[0];
         assert!(g.a.iter().all(|&v| v == s as f32), "A = s at every node, no calibration factor");
         assert_eq!(g.global_scale, s, "the sidecar's own global scale is the measured one");
-        // B = B_ref - A*B_tgt, written next to that A, node by node: the two background models are rebuilt here the
-        // way `normalize_frame` builds them (the identity registration leaves the target plane as it is), and
-        // B_ref - B must be A times the target's own node.
-        assert!(g.b.iter().all(|v| v.is_finite()));
-        let target_model = BackgroundModel::fit(
-            TileTable::measure(&target_plane, W, H, &CLEANING, None),
-            cfg.scale,
-        )
-        .expect("the target's background model");
-        let pair = background::shared_refit(&ref_bg[0], &target_model);
-        let (ref_nodes, tgt_nodes) = (pair.reference.nodes(g.stride()), pair.target.nodes(g.stride()));
-        assert_eq!((ref_nodes.len(), tgt_nodes.len()), (g.b.len(), g.b.len()));
-        let mut checked = 0usize;
-        for (i, ((&br, &bt), &b)) in ref_nodes.iter().zip(&tgt_nodes).zip(&g.b).enumerate() {
-            let d = (br - b) as f64; // = A * B_tgt
-            let expected = s * bt as f64;
-            assert!((d - expected).abs() <= 1e-4 * expected.abs().max(1e-3), "node {i}: B_ref - B = {d}, A * B_tgt = {expected}");
-            if expected.abs() > 1e-3 {
-                checked += 1;
+        // B is the sky of the reference less A times the frame's (0.08 on both).
+        for (i, &b) in g.b.iter().enumerate() {
+            let truth = 0.08 * (1.0 - s);
+            assert!((b as f64 - truth).abs() < 2e-4, "node {i}: B = {b}, the truth is {truth}");
+        }
+    }
+
+    /// Athenaeum issue #146: faint stars the reference shows and one frame does not are light both have, so `B` leaves
+    /// them alone. 15 stars per 32-px tile inside a disc, with a mean peak of 1.3 of the frame's noise: they lift the frame's
+    /// own background there, and the two separate models took that much of their light out of the normalized frame.
+    #[test]
+    fn faint_stars_drowned_in_the_frames_noise_keep_their_light() {
+        const NOISE: f32 = 0.0005;
+        let bright = fixture_stars();
+        let mut faint = bright.clone();
+        let (cx, cy, r) = (256.0, 192.0, 150.0);
+        let mut state = 7u64;
+        let mut uniform = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let count = (15.0 * std::f64::consts::PI * r * r / 1024.0) as usize;
+        while faint.len() < bright.len() + count {
+            let (x, y) = (cx + r * (2.0 * uniform() - 1.0), cy + r * (2.0 * uniform() - 1.0));
+            if (x - cx).hypot(y - cy) <= r {
+                faint.push((x, y, -1.3 * NOISE as f64 * (1.0 - uniform()).ln()));
             }
         }
-        assert!(checked > 0, "the B pin must have checked real nodes");
+        let sky = 0.08;
+        let light = |stars: &[(f64, f64, f64)]| moffat_star_field(FX_W, FX_H, stars, 4.2, 0.0, 0);
+        let (with, without) = (light(&faint), light(&bright));
+        let near = |k: usize| ((k % FX_W) as f64 - cx).hypot((k / FX_W) as f64 - cy) < 0.6 * r;
+        let inside: Vec<f64> = (0..FX_W * FX_H).filter(|&k| near(k)).map(|k| (with[k] - without[k]) as f64).collect();
+        let faint_light = inside.iter().sum::<f64>() / inside.len() as f64;
+
+        let reference = moffat_star_field(FX_W, FX_H, &faint, 4.2, NOISE / 20f32.sqrt(), 21);
+        let frame = moffat_star_field(FX_W, FX_H, &faint, 4.2, NOISE, 22);
+        // The fault this holds off, on the same planes: the level of each side by itself differs by the stars' light.
+        let level = |plane: &[f32]| {
+            let table = TileTable::measure(plane, FX_W, FX_H, None);
+            BackgroundModel::fit(table, 256).unwrap().surface.eval(cx, cy)
+        };
+        let apart = level(&frame) - level(&reference);
+        // three sigma of the surface: a third of the noise of one tile's median (1024 pixels) at this scale
+        let noise = 3.0 * 0.34 * 1.2533 * NOISE as f64 / 32.0;
+        assert!(apart > 2.0 * noise, "the fixture shows no fault: {apart:.2e} of {faint_light:.2e}, noise {noise:.2e}");
+
+        let (outcome, grids) = run_pair_with_grids(vec![reference], vec![frame], &[], |f| vec![f.list]).unwrap();
+        let g = &grids.channels[0];
+        let taken: Vec<f64> = (0..g.gw * g.gh)
+            .filter(|k| near((k / g.gw * g.stride()).min(FX_H - 1) * FX_W + (k % g.gw * g.stride()).min(FX_W - 1)))
+            .map(|k| sky * (1.0 - outcome.scale) - g.b[k] as f64)
+            .collect();
+        let taken = taken.iter().sum::<f64>() / taken.len() as f64;
+        assert!(taken.abs() < noise, "B takes {taken:.2e} of the faint stars' {faint_light:.2e}, noise {noise:.2e}");
+    }
+
+    /// A reference channel nothing was stacked into says so before any member is tried, in both modes.
+    #[test]
+    fn a_reference_channel_without_a_pixel_has_no_sky() {
+        let (w, h) = (256usize, 128usize);
+        let planes = vec![moffat_star_field(w, h, &[], 4.2, 0.002, 3), vec![f32::NAN; w * h]];
+        let reference = LnReference { width: w, height: h, planes, frames_used: Vec::new() };
+        let measure = MeasureOptions::for_test(50);
+        assert_eq!(LnReferenceForDetection::build(&reference, &measure, None, &[]).channel_without_sky(), Some(1));
+        assert_eq!(LnReferenceForDetection::build_masked(&reference, &measure, None, &[]).channel_without_sky(), Some(1));
+    }
+
+    /// A pixel one side lacks, or has near saturation, is no sky of the difference; the rest is `reference − A·target`.
+    #[test]
+    fn the_difference_reads_only_the_pixels_both_have() {
+        let (w, h) = (64usize, 40usize);
+        let grid = LnGrid::constant(w, h, 256, 2.0, 0.0);
+        let mut reference = vec![0.5f32; w * h];
+        let mut target = vec![0.1f32; w * h];
+        reference[3] = f32::NAN;
+        reference[4] = 0.9;
+        target[5] = 0.9;
+        let mut covered = vec![true; w * h];
+        covered[w + 6] = false;
+        let present = FiniteMask::from_bools(&covered, w, h);
+        difference_in_place(&mut target, &reference, &present, &grid, None);
+        for (k, v) in target.iter().enumerate() {
+            if [3, 4, 5, w + 6].contains(&k) {
+                assert!(v.is_nan(), "pixel {k}: {v}");
+            } else {
+                assert!((v - 0.3).abs() < 1e-6, "pixel {k}: {v}");
+            }
+        }
     }
 
     /// Plan 6b-3 D6: erosion by `margin` keeps a pixel only when every
@@ -1966,7 +1983,6 @@ mod tests {
             &[],
         );
         assert_eq!(for_detection.overlap, LnOverlap::Masked);
-        let ref_bg = ref_models(&reference, cfg.scale);
         let cancel = AtomicBool::new(false);
         let run = |from: usize, name: &str| {
             let path = dir.path().join(format!("{name}.fits"));
@@ -2000,7 +2016,6 @@ mod tests {
             normalize_frame(
                 &reference,
                 &for_detection,
-                &ref_bg,
                 &frame,
                 LnScaleSeeds::Measured(std::slice::from_ref(&fits)),
                 &cfg,
@@ -2118,7 +2133,6 @@ mod tests {
             None,
             &[],
         );
-        let ref_bg = ref_models(&reference, cfg.scale);
         let path = dir.path().join("member.fits");
         write_fits_f32(&path, W, H, 1, &target, &[]).unwrap();
         let frame = StackFrame {
@@ -2151,7 +2165,6 @@ mod tests {
         normalize_frame(
             &reference,
             &for_detection,
-            &ref_bg,
             &frame,
             LnScaleSeeds::Measured(std::slice::from_ref(&fits)),
             &cfg,
@@ -2176,9 +2189,9 @@ mod tests {
                     "node ({i}, {j}): a {a}, b {b}"
                 );
                 if footprint(((j * stride).min(H - 1)) * W + (i * stride).min(W - 1)) {
-                    // Outside the overlap a node holds the flood-fill
-                    // extension of both backgrounds, which is read: on this
-                    // flat fixture it is the same truth B = 0.03.
+                    // Outside the overlap the surface goes on with its own
+                    // slope, and it is read there: on this flat fixture it
+                    // is the same truth B = 0.03.
                     assert!(
                         (b - 0.03).abs() < 0.002,
                         "footprint node ({}, {}): b {b}",
@@ -2397,7 +2410,6 @@ mod tests {
                 clipped,
             ),
         };
-        let ref_bg = ref_models(&reference, cfg.scale);
         let path = dir.path().join("member.fits");
         write_fits_f32(&path, W, H, 1, &target, &[]).unwrap();
         let cancel = AtomicBool::new(false);
@@ -2432,7 +2444,6 @@ mod tests {
         let outcome = normalize_frame(
             &reference,
             &for_detection,
-            &ref_bg,
             &frame,
             LnScaleSeeds::Measured(std::slice::from_ref(&fits)),
             &cfg,
@@ -2505,6 +2516,16 @@ mod tests {
         clipped: &[(f64, f64)],
         lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
     ) -> Result<LnFrameOutcome, LnError> {
+        run_pair_with_grids(fields, targets, clipped, lists).map(|(outcome, _)| outcome)
+    }
+
+    /// [`run_pair`] with the sidecar it wrote.
+    fn run_pair_with_grids(
+        fields: Vec<Vec<f32>>,
+        targets: Vec<Vec<f32>>,
+        clipped: &[(f64, f64)],
+        lists: impl FnOnce(ListFixture) -> Vec<Vec<StarFit>>,
+    ) -> Result<(LnFrameOutcome, LnFrameGrids), LnError> {
         use crate::fits_writer::write_fits_f32;
         use crate::geometry::{Linear, PixelMap};
         use crate::stacking::measure::FrameMeasurement;
@@ -2527,7 +2548,6 @@ mod tests {
         let reference = LnReference { width: FX_W, height: FX_H, planes: fields, frames_used: Vec::new() };
         let cfg = LocalNormalizationConfig { enabled: true, scale: 256, ..LocalNormalizationConfig::default() };
         let for_detection = LnReferenceForDetection::build(&reference, &measure, None, clipped);
-        let ref_bg = ref_models(&reference, cfg.scale);
         let frame = StackFrame {
             path,
             map: PixelMap::linear(Linear::identity()).unwrap(),
@@ -2553,7 +2573,6 @@ mod tests {
         normalize_frame(
             &reference,
             &for_detection,
-            &ref_bg,
             &frame,
             LnScaleSeeds::Measured(&seeds),
             &cfg,
@@ -2565,6 +2584,7 @@ mod tests {
             None,
             &cancel,
         )
+        .map(|outcome| (outcome, LnFrameGrids::read(&dir.path().join("member.athln")).unwrap()))
     }
 
     /// Athenaeum issue #80's field: three stars in five are bright and clipped in one frame (they have lost 5 to 15 % of
@@ -2719,10 +2739,10 @@ mod tests {
 
     /// The model version is 11, and the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_11() {
-        assert_eq!(LN_MODEL_VERSION, 11);
+    fn ln_model_version_is_12() {
+        assert_eq!(LN_MODEL_VERSION, 12);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(11));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(12));
     }
 
     /// Athenaeum issue #80 through `normalize_frame`, in legacy AND masked mode: with every reference star marked clipped no

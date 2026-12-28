@@ -292,7 +292,7 @@ pub fn read_reference(path: &Path) -> anyhow::Result<LnReference> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stacking::ln::background::{TileTable, CLEANING};
+    use crate::stacking::ln::background::TileTable;
     use crate::fits_writer::write_fits_f32;
     use crate::geometry::{Linear, PixelMap};
     use crate::integration::storage_class::StorageClass;
@@ -681,7 +681,7 @@ mod tests {
                 assert_eq!(v.is_finite(), covered, "plane {p} pixel {k}: {v}");
             }
             // the tiles over the uncovered part hold no sky of their own, and a tile it cuts reads the covered one
-            let table = TileTable::measure(plane, W, H, &CLEANING, None);
+            let table = TileTable::measure(plane, W, H, None);
             let sky = 0.1 + 0.05 * p as f32;
             for t in table.tiles.iter().filter(|t| t.value.is_finite()) {
                 assert!((t.value - sky).abs() < 0.002, "plane {p} tile at {}: {} for a sky of {sky}", t.x0, t.value);

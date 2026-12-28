@@ -1,26 +1,33 @@
-//! The LN background model at the scale: the large-scale background of one plane (the LN reference, or a target
-//! frame), the same procedure for both, each in its own noise units. 32-px tiles give robust samples (hot-pixel
-//! rescue, clip, median); a penalized tensor cubic B-spline with knot spacing = the LN scale is fitted to them with
-//! two rejection rounds and a sample-count floor per knot cell; each reference–target pair is then refitted once on
-//! the samples both kept ([`shared_refit`]), and both surfaces are evaluated on the `scale/8` node mesh
+//! The LN background model at the scale: the large-scale surface of ONE plane, the difference `reference − A · frame`
+//! over the pixels both have ([`super::normalize_frame`] makes it). The surface is the grid's `B`.
+//!
+//! The difference is modelled and not each side by itself, because a side's own background is its sky plus the light of
+//! the stars nobody cut out of it: on the deep reference faint stars are seen and cut, on one frame they drown in the
+//! noise and lift the level, and `B` took their light away (Athenaeum issue #146). In the difference a star stands on
+//! both sides, so its light is gone before anything is cut, seen or not; what a star leaves there (another seeing, a
+//! clipped core) the tile's own clip takes.
+//!
+//! 32-px tiles give robust samples (clip, median); a tensor cubic B-spline with knot spacing = the LN scale is fitted to
+//! them with two rejection rounds and a sample-count floor per knot cell, and evaluated on the `scale/8` node mesh
 //! [`super::grid::LnGrid`] uses — node `(i, j)` at pixel `(i·stride, j·stride)`, the trailing node clamped into the
 //! plane. There is no cell validity gate and no neighbour fill: a tile with too few present pixels is simply not a
-//! sample, and the membrane penalty continues the surface over it.
+//! sample, and the surface goes on over it with its own slope.
 //!
-//! `high_clip_rel` of the cleaning is the upper clipping threshold of math reference §4.2 in the pipeline's
-//! normalized units (float32 in [0, 1], ADU / 65535). There is no low threshold: a dark sky stands around 0, and a
-//! tile cut there reads it high; dead pixels are left to the tile's own sigma clip. It is 0.85 of the representable
-//! maximum (near saturation for a 16-bit camera), not of the plane's own maximum. The plane-maximum reading clips an
-//! entire flat, star-less plane (its maximum IS the background), and a robust median+MAD ceiling was tried and
-//! rejected because on a field with bright nebulosity it clips the nebula out of the background model; the full-scale
-//! reading touches neither. The tile and sample clipping is what removes stars from the model.
+//! **The penalty costs a plane nothing.** The coefficients are held by their second differences (Eilers & Marx 1996; the
+//! discrete bending energy of a thin plate, Duchon 1977). Until `LN_MODEL_VERSION` 11 they were held by their first
+//! differences, which asks for a level surface: past the last tile centres it bent a slope flat (12.7 ADU in the corner
+//! of a 300 ADU gradient), and the rejection then judged the sound corner tiles by that surface and threw half of them
+//! out (20 ADU).
+//!
+//! Pixels above [`HIGH_CLIP`] are no sample: near saturation for a 16-bit camera, in the pipeline's normalized units
+//! (float32 in [0, 1], ADU / 65535). There is no low threshold: a dark sky stands around 0, and a tile cut there reads
+//! it high; dead pixels are left to the tile's own sigma clip.
 //!
 //! # Tried and not used
 //!
 //! **Reading the plane 4×4-BINNED was tried and measured out.** `clip_and_bin` fused
 //! `clean_plane`'s two passes into a `LN_BIN = 4` reduction (clip-then-bin: the hot-pixel rescue and the `[low_clip,
-//! high_clip]` clip of that time applied per SOURCE pixel exactly as below, then the survivors of each 4×4 block
-//! averaged) and had the cell loop gather bins instead of pixels. It is genuinely much faster — `background_ms` 83 →
+//! high_clip]` clip of that time applied per SOURCE pixel, then the survivors of each 4×4 block averaged) and had the cell loop gather bins instead of pixels. It is genuinely much faster — `background_ms` 83 →
 //! 15 on a 4-wide pool, 73 → 10 on a 10-wide one, per mono frame — and it cost ≈ 104 MB of transient allocation per
 //! channel less. It was reverted anyway:
 //!
@@ -35,34 +42,20 @@
 //! smears star flux *below* the per-cell rejection bound instead of letting the clip remove it), not only in the
 //! tail. The whole item was worth ≈ 0.4 min of a 14-minute run (measured in perf tier C).
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 use tracing::warn;
 
 use super::grid::LnGrid;
-use crate::integration::stats::{mad_about, median_in_place, MAD_TO_SIGMA};
+use crate::integration::stats::{median_in_place, MAD_TO_SIGMA};
 
-/// Deviation multiple (in MAD-sigma) a pixel must exceed its local window
-/// median by before the hot-pixel pass replaces it.
-const HOT_PIXEL_SIGMA: f32 = 5.0;
 /// Iterative per-cell median±sigma clipping stops after this many rounds
 /// even if the kept set has not yet stabilized.
 const MAX_SIGMA_CLIP_ROUNDS: usize = 5;
 
-// ===================================================================
-// The background model at the scale (spec 2026-10-04 §1.2, rulings
-// L-1…L-6). One procedure for the LN reference and every target, each in
-// its own noise units: 32-px tiles give robust samples (steps 1–3), a
-// penalized tensor cubic B-spline with knot spacing = scale is fitted to
-// them with two rejection rounds (steps 4–5) and a sample-count floor
-// (step 6), and each reference–target pair is refitted once on the
-// samples both kept (step 7, `shared_refit`). There is no cell validity
-// gate and no neighbour fill: a tile with too few present pixels is simply
-// not a sample, and the membrane penalty continues the surface over it.
-// ===================================================================
-
+/// Pixels above this fraction of full scale (1.0 normalized) are near saturation and enter no tile.
+pub const HIGH_CLIP: f32 = 0.85;
 /// Tile edge in pixels (L-2): non-overlapping, anchored at (0, 0).
 pub const TILE_PX: usize = 32;
 /// A tile is a sample when at least this many of its pixels are present
@@ -78,29 +71,11 @@ pub const SAMPLE_REJECTION_ROUNDS: usize = 2;
 /// A knot cell (scale × scale) is supported at this many accepted samples
 /// (L-4). A plane is refused only when no cell is supported.
 pub const MIN_SAMPLES_PER_KNOT_CELL: usize = 8;
-/// λ = this × the median non-zero diagonal of BᵀB (L-3 as amended by
-/// P-20: 1e-2, not 1e-4 — at 1e-4 a coefficient the data reach only through
-/// a B-spline tail is too weakly held and amplifies sample noise into gaps,
-/// up to 6.8 % of sky per frame on a project member's uncovered pixels).
-pub const MEMBRANE_PENALTY_REL: f64 = 1e-2;
+/// λ = this × the median non-zero diagonal of BᵀB. It is there for the coefficients the data reach only through a
+/// B-spline tail: at 1e-4 they carried the tiles' noise into gaps many times over (P-20). At 1e-2 the noise of the
+/// surface where there are tiles is what it was with the first differences (0.19 of one tile's, whole plane seen).
+pub const BENDING_PENALTY_REL: f64 = 1e-2;
 const MAD_TO_SIGMA_F64: f64 = 1.4826;
-
-/// The pixel cleaning both models share (unchanged from the cell model): the hot-pixel pass and the `high_clip_rel`
-/// clip(0.85 of full scale).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CleaningParams {
-    /// Radius, in pixels, of the neighbourhood the hot-pixel rescue looks at.
-    pub hot_radius: usize,
-    /// Pixels above this fraction of full scale (1.0 normalized) are clipped out of the tile.
-    pub high_clip_rel: f32,
-}
-
-/// The cleaning both background models use: hot-pixel radius 2 px and high clip 0.85 of full scale (normalized
-/// units).
-pub const CLEANING: CleaningParams = CleaningParams {
-    hot_radius: 2,
-    high_clip_rel: 0.85,
-};
 
 /// One tile's statistic. `value`/`sigma` are NaN when the tile is not a sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,67 +132,32 @@ pub struct TileTable {
 struct TileScratch {
     vals: Vec<f32>,
     dev: Vec<f32>,
-    window: Vec<f32>,
 }
 
 impl TileTable {
-    /// Steps 1–3 over the whole plane. Each tile cleans its own pixels,
-    /// reading a `hot_radius` apron from `plane` for the hot-pixel window,
-    /// so the result equals the old full-plane pass pixel for pixel
-    /// (`tile_statistics_match_the_full_plane_cleaning`) with no full-plane
-    /// copy. A tile is a pure function of `plane`, so the parallel collect
-    /// (index order) is bit-identical to a serial loop.
+    /// The robust level and noise of every tile of `plane`, over its finite pixels up to [`HIGH_CLIP`]. A tile is a
+    /// pure function of `plane`, so the parallel collect (index order) is bit-identical to a serial loop.
     ///
     /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
     pub fn measure(
         plane: &[f32],
         width: usize,
         height: usize,
-        p: &CleaningParams,
         pool: Option<&Arc<rayon::ThreadPool>>,
-    ) -> TileTable {
-        Self::measure_where(plane, width, height, p, pool, None)
-    }
-
-    /// As [`Self::measure`], with every pixel outside `mask` absent —
-    /// including inside the hot-pixel window. Equal to `measure` on a copy
-    /// of `plane` with NaN outside `mask`.
-    ///
-    /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-    pub fn measure_masked(
-        plane: &[f32],
-        width: usize,
-        height: usize,
-        p: &CleaningParams,
-        pool: Option<&Arc<rayon::ThreadPool>>,
-        mask: &[bool],
-    ) -> TileTable {
-        Self::measure_where(plane, width, height, p, pool, Some(mask))
-    }
-
-    fn measure_where(
-        plane: &[f32],
-        width: usize,
-        height: usize,
-        p: &CleaningParams,
-        pool: Option<&Arc<rayon::ThreadPool>>,
-        mask: Option<&[bool]>,
     ) -> TileTable {
         let need = width.saturating_mul(height);
-        let mask_short = mask.is_some_and(|m| m.len() < need);
         // M-3: a length mismatch is a programming error, not an empty image.
-        if need > 0 && (plane.len() < need || mask_short) {
+        if plane.len() < need {
             warn!(
                 plane_len = plane.len(),
-                mask_len = mask.map_or(0, <[bool]>::len),
                 expected = need,
                 width,
                 height,
-                "ln tile table: the plane or mask is shorter than width x height; returning an empty table"
+                "ln tile table: the plane is shorter than width x height; returning an empty table"
             );
             debug_assert!(false, "tile table input shorter than {width}x{height}");
         }
-        if need == 0 || plane.len() < need || mask_short {
+        if need == 0 || plane.len() < need {
             return TileTable {
                 width,
                 height,
@@ -226,7 +166,6 @@ impl TileTable {
                 tiles: Vec::new(),
             };
         }
-        let plane = &plane[..width * height];
         let (tw, th) = (width.div_ceil(TILE_PX), height.div_ceil(TILE_PX));
         let body = || {
             (0..tw * th)
@@ -234,7 +173,7 @@ impl TileTable {
                 .map_init(TileScratch::default, |s, idx| {
                     let (x0, y0) = ((idx % tw) * TILE_PX, (idx / tw) * TILE_PX);
                     let (x1, y1) = ((x0 + TILE_PX).min(width), (y0 + TILE_PX).min(height));
-                    measure_tile(plane, width, height, (x0, y0, x1, y1), p, mask, s)
+                    measure_tile(plane, width, (x0, y0, x1, y1), s)
                 })
                 .collect::<Vec<TileStat>>()
         };
@@ -250,133 +189,18 @@ impl TileTable {
             tiles,
         }
     }
-
-    /// A project member's reference tiles (L-5, P-3): a tile whose extent
-    /// AND hot-pixel apron lie inside `mask` keeps this table's statistic
-    /// bit for bit; a tile with no pixel inside is absent; any other tile is
-    /// recomputed on its masked pixels. Identical to
-    /// [`Self::measure_masked`] (`restricted_tiles_equal_measuring_the_masked_plane`).
-    ///
-    /// Runs on `pool` when given one, otherwise on the caller's current rayon pool.
-    pub fn restricted(
-        &self,
-        plane: &[f32],
-        mask: &[bool],
-        p: &CleaningParams,
-        pool: Option<&Arc<rayon::ThreadPool>>,
-    ) -> TileTable {
-        let (w, h) = (self.width, self.height);
-        if !self.tiles.is_empty() && (plane.len() < w * h || mask.len() < w * h) {
-            warn!(
-                plane_len = plane.len(),
-                mask_len = mask.len(),
-                expected = w * h,
-                "ln tile table: the plane or mask is shorter than the table's width x height; returning an empty table"
-            );
-            debug_assert!(false, "restricted tile table input shorter than {w}x{h}");
-        }
-        if self.tiles.is_empty() || plane.len() < w * h || mask.len() < w * h {
-            return TileTable {
-                width: w,
-                height: h,
-                tw: 0,
-                th: 0,
-                tiles: Vec::new(),
-            };
-        }
-        let r = p.hot_radius;
-        let body = || {
-            self.tiles
-                .par_iter()
-                .map_init(TileScratch::default, |s, t| {
-                    let (x0, y0, x1, y1) =
-                        (t.x0 as usize, t.y0 as usize, t.x1 as usize, t.y1 as usize);
-                    let (ax0, ay0) = (x0.saturating_sub(r), y0.saturating_sub(r));
-                    let (ax1, ay1) = ((x1 + r).min(w), (y1 + r).min(h));
-                    let (mut any_in_tile, mut all_in_apron) = (false, true);
-                    for y in ay0..ay1 {
-                        for x in ax0..ax1 {
-                            let m = mask[y * w + x];
-                            all_in_apron &= m;
-                            if m && (x0..x1).contains(&x) && (y0..y1).contains(&y) {
-                                any_in_tile = true;
-                            }
-                        }
-                    }
-                    if all_in_apron {
-                        *t
-                    } else if !any_in_tile {
-                        TileStat {
-                            present: 0,
-                            value: f32::NAN,
-                            sigma: f32::NAN,
-                            ..*t
-                        }
-                    } else {
-                        measure_tile(plane, w, h, (x0, y0, x1, y1), p, Some(mask), s)
-                    }
-                })
-                .collect::<Vec<TileStat>>()
-        };
-        let tiles = match pool {
-            Some(pl) => pl.install(body),
-            None => body(),
-        };
-        TileTable {
-            width: w,
-            height: h,
-            tw: self.tw,
-            th: self.th,
-            tiles,
-        }
-    }
 }
 
-/// Steps 2–3 for one tile. `mask` (when given) makes every pixel outside it
-/// absent, inside the hot-pixel window too.
+/// One tile's clip, median and noise.
 fn measure_tile(
     plane: &[f32],
     width: usize,
-    height: usize,
     (x0, y0, x1, y1): (usize, usize, usize, usize),
-    p: &CleaningParams,
-    mask: Option<&[bool]>,
     s: &mut TileScratch,
 ) -> TileStat {
-    let at = |k: usize| -> f32 {
-        match mask {
-            Some(m) if !m[k] => f32::NAN,
-            _ => plane[k],
-        }
-    };
-    let high = p.high_clip_rel;
     s.vals.clear();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let mut v = at(y * width + x);
-            if !v.is_finite() {
-                continue;
-            }
-            if v > high {
-                s.window.clear();
-                for wy in y.saturating_sub(p.hot_radius)..=(y + p.hot_radius).min(height - 1) {
-                    for wx in x.saturating_sub(p.hot_radius)..=(x + p.hot_radius).min(width - 1) {
-                        let wv = at(wy * width + wx);
-                        if wv.is_finite() {
-                            s.window.push(wv);
-                        }
-                    }
-                }
-                let med = median_in_place(&mut s.window);
-                let mad = mad_about(&s.window, med);
-                if v > med + HOT_PIXEL_SIGMA * MAD_TO_SIGMA * mad {
-                    v = med;
-                }
-            }
-            if v <= high {
-                s.vals.push(v);
-            }
-        }
+    for row in plane.chunks_exact(width).take(y1).skip(y0) {
+        s.vals.extend(row[x0..x1].iter().filter(|v| v.is_finite() && **v <= HIGH_CLIP));
     }
     let present = s.vals.len() as u32;
     let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
@@ -510,8 +334,7 @@ pub enum BackgroundRefusal {
     NoSamples,
     /// No knot cell holds [`MIN_SAMPLES_PER_KNOT_CELL`] accepted samples.
     NoSupportedCell,
-    /// The normal matrix was not positive definite (never seen; kept so a
-    /// numeric failure is an error, not a NaN surface).
+    /// The samples do not fix a surface: they lie on one line, so the slope across it is unknown.
     Singular,
 }
 
@@ -527,7 +350,7 @@ impl std::fmt::Display for BackgroundRefusal {
 
 impl std::error::Error for BackgroundRefusal {}
 
-/// One plane's own-threshold model. `accepted[k]` is tile `k`'s membership in the final fit; `samples` counts them,
+/// The model of one plane. `accepted[k]` is tile `k`'s membership in the final fit; `samples` counts them,
 /// `samples_rejected` the samples the rounds left out, `cells` the knot cells and `cells_unsupported` those under the
 /// floor.
 #[derive(Debug, Clone)]
@@ -560,7 +383,6 @@ impl BackgroundModel {
         }
         let knot = scale.max(1) as usize;
         let (nx, ny) = Surface::dims(width, height, knot);
-        let values: Vec<f32> = table.tiles.iter().map(|t| t.value).collect();
         let all: Vec<usize> = (0..table.tiles.len())
             .filter(|&k| table.tiles[k].is_sample())
             .collect();
@@ -568,9 +390,7 @@ impl BackgroundModel {
             return Err(BackgroundRefusal::NoSamples);
         }
         let solve = |ids: &[usize]| -> Result<Vec<f64>, BackgroundRefusal> {
-            fit_coeffs(&table, knot as f64, nx, ny, ids, &[&values])
-                .map(|mut c| c.remove(0))
-                .ok_or(BackgroundRefusal::Singular)
+            fit_coeffs(&table, knot as f64, nx, ny, ids).ok_or(BackgroundRefusal::Singular)
         };
         let mut accepted_ids = all.clone();
         let mut surface = Surface {
@@ -585,7 +405,7 @@ impl BackgroundModel {
         for _ in 0..SAMPLE_REJECTION_ROUNDS {
             for &k in &all {
                 let (x, y) = table.tiles[k].centre();
-                resid[k] = values[k] as f64 - surface.eval(x, y);
+                resid[k] = table.tiles[k].value as f64 - surface.eval(x, y);
             }
             let sigma_e = MAD_TO_SIGMA_F64 * mad_f64(accepted_ids.iter().map(|&k| resid[k]));
             // P-21: tile values are f32, so a residual MAD below a few f32
@@ -593,7 +413,7 @@ impl BackgroundModel {
             let level = median_f64_sorted(
                 &mut accepted_ids
                     .iter()
-                    .map(|&k| values[k] as f64)
+                    .map(|&k| table.tiles[k].value as f64)
                     .collect::<Vec<_>>(),
             )
             .abs();
@@ -666,8 +486,7 @@ fn mad_f64(values: impl Iterator<Item = f64>) -> f64 {
     median_f64_sorted(&mut dev)
 }
 
-/// What the star selection reads from one side's background model: each tile's σ where the final fit accepted it, and
-/// the plane median of those.
+/// What the star selection reads of one side, the reference or a frame: each tile's σ and the plane median of those.
 #[derive(Debug, Clone)]
 pub struct TileNoise {
     tw: usize,
@@ -677,37 +496,9 @@ pub struct TileNoise {
 }
 
 impl TileNoise {
-    /// The noise reading of a fitted model: each tile's sigma where the final fit accepted it.
-    pub fn from_model(m: &BackgroundModel) -> TileNoise {
-        Self::build(&m.table, |k| m.accepted[k])
-    }
-
-    /// Every sample counts as accepted (probes and the test wrapper, which
-    /// fit no surface).
+    /// The noise reading of a plane's tiles.
     pub fn from_table(t: &TileTable) -> TileNoise {
-        Self::build(t, |k| t.tiles[k].is_sample())
-    }
-
-    /// A noise reading with one sigma (normalized units) for the whole plane and no per-tile detail.
-    pub fn uniform(sigma: f64) -> TileNoise {
-        TileNoise {
-            tw: 0,
-            th: 0,
-            sigma: Vec::new(),
-            plane_sigma: sigma,
-        }
-    }
-
-    fn build(t: &TileTable, accepted: impl Fn(usize) -> bool) -> TileNoise {
-        let sigma: Vec<f32> = (0..t.tiles.len())
-            .map(|k| {
-                if accepted(k) {
-                    t.tiles[k].sigma
-                } else {
-                    f32::NAN
-                }
-            })
-            .collect();
+        let sigma: Vec<f32> = t.tiles.iter().map(|t| t.sigma).collect();
         let mut finite: Vec<f64> = sigma
             .iter()
             .filter(|s| s.is_finite())
@@ -726,9 +517,24 @@ impl TileNoise {
         }
     }
 
+    /// A noise reading with one sigma (normalized units) for the whole plane and no per-tile detail.
+    pub fn uniform(sigma: f64) -> TileNoise {
+        TileNoise {
+            tw: 0,
+            th: 0,
+            sigma: Vec::new(),
+            plane_sigma: sigma,
+        }
+    }
+
+    /// `false` when no tile of the plane is a sample: there is no sky to read.
+    pub fn is_known(&self) -> bool {
+        self.plane_sigma.is_finite()
+    }
+
     /// The background noise sigma near pixel position `(x, y)`, in normalized units.
     ///
-    /// L-12: the median σ of the accepted samples in the 3 × 3 tile block
+    /// L-12: the median σ of the samples in the 3 × 3 tile block
     /// around the tile holding (x, y); the plane median when that block has
     /// none.
     pub fn sigma_local(&self, x: f64, y: f64) -> f64 {
@@ -764,22 +570,13 @@ fn median_f64_sorted(v: &mut [f64]) -> f64 {
     }
 }
 
-/// Penalized least squares (L-3) on the samples `ids` (ascending tile
-/// order), one solution per right-hand side `rhs[r][tile]`. The normal
-/// matrix and right-hand sides accumulate in f64 in `ids` order and the
-/// solve is a serial dense Cholesky, so the fit is deterministic. `None`
-/// only when the matrix is not positive definite.
-fn fit_coeffs(
-    table: &TileTable,
-    knot: f64,
-    nx: usize,
-    ny: usize,
-    ids: &[usize],
-    rhs: &[&[f32]],
-) -> Option<Vec<Vec<f64>>> {
+/// Penalized least squares on the samples `ids` (ascending tile order). The normal matrix and the right-hand side
+/// accumulate in f64 in `ids` order and the solve is a serial dense Cholesky, so the fit is deterministic. `None` when the
+/// samples do not fix a surface.
+fn fit_coeffs(table: &TileTable, knot: f64, nx: usize, ny: usize, ids: &[usize]) -> Option<Vec<f64>> {
     let n = nx * ny;
     let mut ata = vec![0f64; n * n];
-    let mut atb = vec![vec![0f64; n]; rhs.len()];
+    let mut atb = vec![0f64; n];
     let (mut idx, mut w) = ([0usize; 16], [0f64; 16]);
     for &k in ids {
         let (x, y) = table.tiles[k].centre();
@@ -797,9 +594,7 @@ fn fit_coeffs(
             for q in 0..16 {
                 ata[row + idx[q]] += w[p] * w[q];
             }
-            for (r, vals) in rhs.iter().enumerate() {
-                atb[r][idx[p]] += w[p] * vals[k] as f64;
-            }
+            atb[idx[p]] += w[p] * table.tiles[k].value as f64;
         }
     }
     let mut diag: Vec<f64> = (0..n)
@@ -809,41 +604,43 @@ fn fit_coeffs(
     if diag.is_empty() {
         return None;
     }
-    let lambda = MEMBRANE_PENALTY_REL * median_f64_sorted(&mut diag);
-    let mut couple = |a: usize, b: usize| {
-        ata[a * n + a] += lambda;
-        ata[b * n + b] += lambda;
-        ata[a * n + b] -= lambda;
-        ata[b * n + a] -= lambda;
+    // The bending energy ∬ (z_xx² + 2·z_xy² + z_yy²) in differences of the coefficients: each term is zero on a plane.
+    let lambda = BENDING_PENALTY_REL * median_f64_sorted(&mut diag);
+    let mut hold = |weight: f64, term: &[(usize, f64)]| {
+        for &(p, a) in term {
+            for &(q, b) in term {
+                ata[p * n + q] += weight * a * b;
+            }
+        }
     };
     for j in 0..ny {
         for i in 0..nx {
-            let a = j * nx + i;
-            if i + 1 < nx {
-                couple(a, a + 1);
+            let k = j * nx + i;
+            if i + 2 < nx {
+                hold(lambda, &[(k, 1.0), (k + 1, -2.0), (k + 2, 1.0)]);
             }
-            if j + 1 < ny {
-                couple(a, a + nx);
+            if j + 2 < ny {
+                hold(lambda, &[(k, 1.0), (k + nx, -2.0), (k + 2 * nx, 1.0)]);
+            }
+            if i + 1 < nx && j + 1 < ny {
+                hold(2.0 * lambda, &[(k, 1.0), (k + 1, -1.0), (k + nx, -1.0), (k + nx + 1, 1.0)]);
             }
         }
     }
     cholesky_in_place(&mut ata, n)?;
-    Some(
-        atb.into_iter()
-            .map(|b| cholesky_solve(&ata, n, b))
-            .collect(),
-    )
+    Some(cholesky_solve(&ata, n, atb))
 }
 
 /// Lower Cholesky factor in place (the upper triangle is left stale).
-/// `None` on a non-positive pivot.
+/// `None` when a pivot is zero to rounding: the matrix has no inverse.
 fn cholesky_in_place(m: &mut [f64], n: usize) -> Option<()> {
     for j in 0..n {
-        let mut d = m[j * n + j];
+        let full = m[j * n + j];
+        let mut d = full;
         for k in 0..j {
             d -= m[j * n + k] * m[j * n + k];
         }
-        if !(d > 0.0) {
+        if !(d > n as f64 * f64::EPSILON * full) {
             return None;
         }
         let d = d.sqrt();
@@ -875,71 +672,6 @@ fn cholesky_solve(l: &[f64], n: usize, mut b: Vec<f64>) -> Vec<f64> {
         b[i] = s / l[i * n + i];
     }
     b
-}
-
-/// The two surfaces `B = B_R − A·B_T` is formed from. `refit` is false when the pair had no supported knot cell in
-/// common (or, unreachably, different geometry): the two own-threshold surfaces are then kept and the caller logs one
-/// `warn!` per frame.
-#[derive(Debug, Clone)]
-pub struct PairSurfaces<'a> {
-    /// The reference's background surface.
-    pub reference: Cow<'a, Surface>,
-    /// The target's background surface.
-    pub target: Cow<'a, Surface>,
-    /// Tiles both final fits kept (the refit's sample count).
-    pub shared: usize,
-    /// Whether the surfaces are the shared refit (`true`) or each side's own fit (`false`).
-    pub refit: bool,
-}
-
-/// The symmetric shared-acceptance refit: both surfaces refitted once, with
-/// one factorization and two right-hand sides, on the tiles BOTH final fits
-/// kept. No rejection round; each side keeps its own sample values.
-pub fn shared_refit<'a>(
-    reference: &'a BackgroundModel,
-    target: &'a BackgroundModel,
-) -> PairSurfaces<'a> {
-    let own = |shared: usize| PairSurfaces {
-        reference: Cow::Borrowed(&reference.surface),
-        target: Cow::Borrowed(&target.surface),
-        shared,
-        refit: false,
-    };
-    let (rt, tt) = (&reference.table, &target.table);
-    if (rt.width, rt.height, rt.tw, rt.th, reference.scale)
-        != (tt.width, tt.height, tt.tw, tt.th, target.scale)
-    {
-        debug_assert!(false, "shared_refit on two geometries");
-        return own(0);
-    }
-    let ids: Vec<usize> = (0..rt.tiles.len())
-        .filter(|&k| reference.accepted[k] && target.accepted[k])
-        .collect();
-    let s = &reference.surface;
-    if supported_cells(rt, s.knot, s.nx, s.ny, &ids).0 == 0 {
-        return own(ids.len());
-    }
-    let rv: Vec<f32> = rt.tiles.iter().map(|t| t.value).collect();
-    let tv: Vec<f32> = tt.tiles.iter().map(|t| t.value).collect();
-    match fit_coeffs(rt, s.knot, s.nx, s.ny, &ids, &[&rv, &tv]) {
-        Some(mut c) => {
-            let tgt = c.pop().expect("two right-hand sides");
-            let rf = c.pop().expect("two right-hand sides");
-            PairSurfaces {
-                reference: Cow::Owned(Surface {
-                    coeffs: rf,
-                    ..s.clone()
-                }),
-                target: Cow::Owned(Surface {
-                    coeffs: tgt,
-                    ..target.surface.clone()
-                }),
-                shared: ids.len(),
-                refit: true,
-            }
-        }
-        None => own(ids.len()),
-    }
 }
 
 #[cfg(test)]
@@ -1006,7 +738,7 @@ mod tests {
     }
 
     fn model(plane: &[f32], w: usize, h: usize, scale: u32) -> BackgroundModel {
-        BackgroundModel::fit(TileTable::measure(plane, w, h, &CLEANING, None), scale)
+        BackgroundModel::fit(TileTable::measure(plane, w, h, None), scale)
             .expect("the fixture has samples")
     }
 
@@ -1021,11 +753,10 @@ mod tests {
                 plane[y * w + x] = right[y * w + x];
             }
         }
-        let m = model(&plane, w, h, 256);
-        let n = TileNoise::from_model(&m);
+        let n = TileNoise::from_table(&TileTable::measure(&plane, w, h, None));
         assert!((n.sigma_local(64.0, 128.0) / 0.001 - 1.0).abs() < 0.15);
         assert!((n.sigma_local(448.0, 128.0) / 0.01 - 1.0).abs() < 0.15);
-        // No accepted sample nearby: the plane median.
+        // No tile at all: the plane median.
         let u = TileNoise::uniform(0.003);
         assert_eq!(u.sigma_local(10.0, 10.0), 0.003);
     }
@@ -1035,39 +766,6 @@ mod tests {
             (i * stride).min(w - 1) as f64,
             (j * stride).min(h - 1) as f64,
         )
-    }
-
-    /// (max |S_ref − S_tgt| with the shared refit, the same without it) over
-    /// the nodes within `radius` px of `centre` (P-2).
-    fn pair_difference_near(
-        rf: &[f32],
-        tgt: &[f32],
-        w: usize,
-        h: usize,
-        scale: u32,
-        centre: (f64, f64),
-        radius: f64,
-    ) -> (f64, f64) {
-        let (rm, tm) = (model(rf, w, h, scale), model(tgt, w, h, scale));
-        let pair = shared_refit(&rm, &tm);
-        assert!(pair.refit, "the fixture always has shared samples");
-        let stride = (scale / 8) as usize;
-        let (gw, gh) = LnGrid::grid_dims(w, h, stride);
-        let (rs, ts) = (pair.reference.nodes(stride), pair.target.nodes(stride));
-        let (ro, to) = (rm.surface.nodes(stride), tm.surface.nodes(stride));
-        let (mut shared, mut own) = (0f64, 0f64);
-        for j in 0..gh {
-            for i in 0..gw {
-                let (x, y) = node_xy(i, j, stride, w, h);
-                if (x - centre.0).hypot(y - centre.1) > radius {
-                    continue;
-                }
-                let k = j * gw + i;
-                shared = shared.max((rs[k] - ts[k]).abs() as f64);
-                own = own.max((ro[k] - to[k]).abs() as f64);
-            }
-        }
-        (shared, own)
     }
 
     /// P-21: no sample is rejected on rounding-level residuals.
@@ -1082,12 +780,10 @@ mod tests {
         assert_eq!(m.cells_unsupported, 0);
     }
 
-    /// P-1 at λ = 1e-2 (P-20): 5e-4 of the amplitude one knot interval
-    /// inside, 2e-2 at the edges (the membrane's documented pull toward the
-    /// edge level). Prototype: 2.8e-4 inside, 1.34e-2 at the worst corner
-    /// node. (At λ = 1e-4 the bars would be 1e-5 and 2e-3.)
+    /// A slope costs the penalty nothing, so it is followed to the last pixel, past the last tile centres (issue #146:
+    /// the first differences bent it flat by up to 2e-2 of its amplitude at the corners).
     #[test]
-    fn a_linear_gradient_is_reproduced_inside_and_flattened_only_at_the_edges() {
+    fn a_linear_gradient_is_followed_to_the_corners() {
         let (w, h, scale) = (2048usize, 1536usize, 512u32);
         let amp = 0.02;
         let sky =
@@ -1099,92 +795,43 @@ mod tests {
         let stride = 64;
         let (gw, gh) = LnGrid::grid_dims(w, h, stride);
         let nodes = m.surface.nodes(stride);
-        let s = scale as f64;
         for j in 0..gh {
             for i in 0..gw {
                 let (x, y) = node_xy(i, j, stride, w, h);
                 let err = (nodes[j * gw + i] as f64 - sky(x, y)).abs() / amp;
-                assert!(err <= 2e-2, "node ({i},{j}): {err:e} of the amplitude");
-                let inside = x >= s && x <= (w - 1) as f64 - s && y >= s && y <= (h - 1) as f64 - s;
-                if inside {
-                    assert!(
-                        err <= 5e-4,
-                        "inside node ({i},{j}): {err:e} of the amplitude"
-                    );
-                }
+                assert!(err <= 1e-5, "node ({i},{j}): {err:e} of the amplitude");
             }
         }
     }
 
-    /// P-2 halo pin. Prototype (3 seeds, λ = 1e-2): ≤ 0.27 % of sky with
-    /// the refit.
+    /// Issue #146: a steep gradient (300 ADU over the field and curved, tile noise 1.2 ADU) keeps its corner tiles. With
+    /// the first differences the surface was 12 ADU off there, the rejection took 31 of the 64 sound tiles of one corner
+    /// out for it, and the error went to 20 ADU.
     #[test]
-    fn a_halo_star_moves_reference_and_target_alike_at_three_noise_ratios() {
-        let (w, h, scale) = (2048usize, 1536usize, 512u32);
-        let (cx, cy) = (0.55 * w as f64, 0.45 * h as f64);
+    fn a_steep_gradient_keeps_its_corner_tiles() {
+        let (w, h, adu) = (2048usize, 2048usize, 1.0 / 65535.0);
         let sky = |x: f64, y: f64| {
-            let r2 = (x - cx).powi(2) + (y - cy).powi(2);
-            0.1 + 0.6 * (1.0 + r2 / 225.0).powf(-1.5)
+            let t = (x - y) / 2048.0 * std::f64::consts::FRAC_1_SQRT_2;
+            300.0 * (t + 0.6 * t * t) * adu
         };
-        let sigma_t = 0.188 * 0.1;
-        for (k, n) in [1.0f64, 5.0, 28.0].into_iter().enumerate() {
-            let tgt = noisy(w, h, sky, sigma_t, 11 + k as u64);
-            let rf = noisy(w, h, sky, sigma_t / n.sqrt(), 101 + k as u64);
-            let (shared, own) = pair_difference_near(&rf, &tgt, w, h, scale, (cx, cy), 600.0);
-            assert!(
-                shared <= 0.005 * 0.1,
-                "n = {n}: {:.3} % of sky with the refit ({:.3} % without)",
-                1e3 * shared,
-                1e3 * own
-            );
+        let m = model(&noisy(w, h, sky, 30.0 * adu, 9), w, h, 512);
+        for (u0, v0) in [(0usize, 0usize), (56, 0), (0, 56), (56, 56)] {
+            let kept = (0..64).filter(|k| m.accepted[(v0 + k / 8) * 64 + u0 + k % 8]).count();
+            assert!(kept >= 60, "{kept} of 64 tiles kept in the corner at tile ({u0}, {v0})");
+        }
+        for (x, y) in [(0.0, 0.0), (2047.0, 0.0), (0.0, 2047.0), (2047.0, 2047.0)] {
+            let err = (m.surface.eval(x, y) - sky(x, y)) / adu;
+            assert!(err.abs() < 4.0, "corner ({x}, {y}): {err:.2} ADU");
         }
     }
 
-    /// P-2 broad-feature pin: FWHM = 1.3 × scale at +30 % of sky. Without
-    /// the shared refit (L-6) the low-noise reference rejects more of the
-    /// feature than the target does; with it, both surfaces agree.
-    /// Prototype (λ = 1e-2): without 0.88 / 0.97 % at n = 5 / 28, with
-    /// ≤ 0.20 %.
+    /// The covered part is right, and past its edge the surface goes on with its own slope: over the uncovered strip (650
+    /// px, a third of the plane) a gradient stays within a tenth of its amplitude and a flat sky within 2 % of the sky.
     #[test]
-    fn a_broad_feature_needs_the_shared_refit() {
-        let (w, h, scale) = (2048usize, 1536usize, 512u32);
-        let (cx, cy) = (0.55 * w as f64, 0.45 * h as f64);
-        let fwhm = 1.3 * scale as f64;
-        let s = fwhm / 2.354_820_045;
-        let sky = |x: f64, y: f64| {
-            let r2 = (x - cx).powi(2) + (y - cy).powi(2);
-            0.1 * (1.0 + 0.30 * (-0.5 * r2 / (s * s)).exp())
-        };
-        let sigma_t = 0.188 * 0.1;
-        for (k, n) in [1.0f64, 5.0, 28.0].into_iter().enumerate() {
-            let tgt = noisy(w, h, sky, sigma_t, 21 + k as u64);
-            let rf = noisy(w, h, sky, sigma_t / n.sqrt(), 201 + k as u64);
-            let (shared, own) = pair_difference_near(&rf, &tgt, w, h, scale, (cx, cy), fwhm);
-            assert!(
-                shared <= 0.005 * 0.1,
-                "n = {n}: {:.3} % of sky with the refit",
-                1e3 * shared
-            );
-            if n >= 5.0 {
-                assert!(
-                    own > 0.005 * 0.1,
-                    "n = {n}: the fixture no longer shows the noise asymmetry the refit removes \
-                     ({:.3} % without the refit)",
-                    1e3 * own
-                );
-            }
-        }
-    }
-
-    /// Review Focus 1 / P-19: the covered part is right and the strip stays
-    /// bounded (a blow-up guard, not a fidelity bar). Prototype (λ = 1e-2,
-    /// 3 seeds): covered part ≤ 0.09 % of sky; strip ≤ 2.6 % (a 10 %-of-sky
-    /// gradient) and ≤ 0.61 % (flat).
-    #[test]
-    fn an_off_canvas_strip_stays_bounded_and_leaves_the_covered_part_exact() {
+    fn an_off_canvas_strip_goes_on_with_the_slope_of_the_covered_part() {
         let (w, h, scale) = (2048usize, 1536usize, 512u32);
         let stride = 64;
-        for (grad, strip_bar) in [(0.01f64, 0.05 * 0.1), (0.0, 0.02 * 0.1)] {
+        for grad in [0.03f64, 0.0] {
             let sky = |x: f64, _y: f64| 0.1 + grad * x / (w - 1) as f64;
             let mut plane = noisy(w, h, sky, 0.002, 3);
             for y in 0..h {
@@ -1195,114 +842,13 @@ mod tests {
             let m = model(&plane, w, h, scale);
             let (gw, gh) = LnGrid::grid_dims(w, h, stride);
             let nodes = m.surface.nodes(stride);
-            let edge_level = sky(1400.0, 0.0);
             for j in 0..gh {
                 for i in 0..gw {
                     let (x, y) = node_xy(i, j, stride, w, h);
-                    let v = nodes[j * gw + i] as f64;
-                    if x >= 1400.0 {
-                        assert!(
-                            (v - edge_level).abs() <= strip_bar,
-                            "grad {grad}: strip node ({i},{j}) {v} vs edge level {edge_level}"
-                        );
-                    } else if x <= 1400.0 - scale as f64 {
-                        assert!(
-                            (v - sky(x, y)).abs() <= 0.003 * 0.1,
-                            "grad {grad}: covered node ({i},{j}) {v} vs {}",
-                            sky(x, y)
-                        );
-                    }
+                    let (v, bar) = (nodes[j * gw + i] as f64, if x >= 1400.0 { 0.02 * 0.1 } else { 0.003 * 0.1 });
+                    assert!((v - sky(x, y)).abs() <= bar, "grad {grad}: node ({i},{j}) {v} vs {}", sky(x, y));
                 }
             }
-        }
-    }
-
-    /// The pre-2026-10 full-plane cleaning, re-implemented naïvely so this
-    /// oracle survives Task 2's deletion of `clean_plane`.
-    fn naive_tile_table(plane: &[f32], w: usize, h: usize) -> TileTable {
-        let p = CLEANING;
-        let mut hot = plane.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let v = plane[y * w + x];
-                if !(v.is_finite() && v > p.high_clip_rel) {
-                    continue;
-                }
-                let mut win = Vec::new();
-                for wy in y.saturating_sub(2)..=(y + 2).min(h - 1) {
-                    for wx in x.saturating_sub(2)..=(x + 2).min(w - 1) {
-                        let wv = plane[wy * w + wx];
-                        if wv.is_finite() {
-                            win.push(wv);
-                        }
-                    }
-                }
-                let med = median_in_place(&mut win);
-                let mad = mad_about(&win, med);
-                if v > med + 5.0 * MAD_TO_SIGMA * mad {
-                    hot[y * w + x] = med;
-                }
-            }
-        }
-        let (tw, th) = (w.div_ceil(TILE_PX), h.div_ceil(TILE_PX));
-        let mut tiles = Vec::new();
-        for v in 0..th {
-            for u in 0..tw {
-                let (x0, y0) = (u * TILE_PX, v * TILE_PX);
-                let (x1, y1) = ((x0 + TILE_PX).min(w), (y0 + TILE_PX).min(h));
-                let mut vals = Vec::new();
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let c = hot[y * w + x];
-                        if !c.is_finite() {
-                            continue;
-                        }
-                        if c <= p.high_clip_rel {
-                            vals.push(c);
-                        }
-                    }
-                }
-                let present = vals.len() as u32;
-                let (value, sigma) = if vals.len() < MIN_TILE_PRESENT {
-                    (f32::NAN, f32::NAN)
-                } else {
-                    for _ in 0..5 {
-                        let m = crate::integration::stats::median_of(&vals);
-                        let mad = mad_about(&vals, m);
-                        if mad <= 0.0 {
-                            break;
-                        }
-                        let next: Vec<f32> = vals
-                            .iter()
-                            .copied()
-                            .filter(|&c| (c - m).abs() <= 3.0 * MAD_TO_SIGMA * mad)
-                            .collect();
-                        let done = next.len() == vals.len();
-                        vals = next;
-                        if done {
-                            break;
-                        }
-                    }
-                    let m = crate::integration::stats::median_of(&vals);
-                    (m, MAD_TO_SIGMA * mad_about(&vals, m))
-                };
-                tiles.push(TileStat {
-                    x0: x0 as u32,
-                    y0: y0 as u32,
-                    x1: x1 as u32,
-                    y1: y1 as u32,
-                    present,
-                    value,
-                    sigma,
-                });
-            }
-        }
-        TileTable {
-            width: w,
-            height: h,
-            tw,
-            th,
-            tiles,
         }
     }
 
@@ -1351,84 +897,14 @@ mod tests {
     }
 
     #[test]
-    fn tile_statistics_match_the_full_plane_cleaning() {
-        let (plane, w, h) = dirty_field();
-        assert_tables_bit_identical(
-            &TileTable::measure(&plane, w, h, &CLEANING, None),
-            &naive_tile_table(&plane, w, h),
-        );
-    }
-
-    /// P-3 / L-5: reuse whole-overlap tiles (apron included), recompute the
-    /// edge tiles — bit-identical to measuring the masked plane outright.
-    #[test]
-    fn restricted_tiles_equal_measuring_the_masked_plane() {
-        let (mut plane, w, h) = dirty_field();
-        let mask: Vec<bool> = (0..w * h)
-            .map(|k| {
-                let (x, y) = ((k % w) as f64, (k / w) as f64);
-                x + 0.7 * y > 150.0 && (x - 260.0).hypot(y - 200.0) < 230.0
-            })
-            .collect();
-        // P-3 discriminator. Tile (u, v) = (4, 1) spans x 128..160, y 32..64 and
-        // lies wholly inside the mask, but its hot-pixel apron crosses the mask
-        // edge. Bright pixels (0.95) fill the 11 masked-out pixels of the 5 x 5
-        // window of (128, 32) plus the in-mask (128, 32) and (129, 32): 13 of 25
-        // are bright, so on the unmasked plane the window median is bright and
-        // (128, 32) is NOT replaced (it stays above the clip and drops out), while
-        // on the masked plane only 2 of its 14 present window pixels are bright and
-        // it IS replaced by the window median. A tile-only reuse rule would keep
-        // the group value for this tile and fail the assertion below.
-        for (x, y) in [
-            (126usize, 30usize),
-            (127, 30),
-            (128, 30),
-            (129, 30),
-            (126, 31),
-            (127, 31),
-            (128, 31),
-            (126, 32),
-            (127, 32),
-            (126, 33),
-            (126, 34),
-            (128, 32),
-            (129, 32),
-        ] {
-            plane[y * w + x] = 0.95;
-        }
-        let group = TileTable::measure(&plane, w, h, &CLEANING, None);
-        let restricted = group.restricted(&plane, &mask, &CLEANING, None);
-        let tile = TILE_PX;
-        let k = (32 / tile) * group.tw + 128 / tile;
-        let (g, r) = (&group.tiles[k], &restricted.tiles[k]);
-        assert!(
-            (g.present, g.value.to_bits()) != (r.present, r.value.to_bits()),
-            "tile (4, 1) must differ between the group and the masked measurement"
-        );
-        let masked_plane: Vec<f32> = plane
-            .iter()
-            .zip(&mask)
-            .map(|(&v, &m)| if m { v } else { f32::NAN })
-            .collect();
-        assert_tables_bit_identical(
-            &restricted,
-            &TileTable::measure(&masked_plane, w, h, &CLEANING, None),
-        );
-        assert_tables_bit_identical(
-            &restricted,
-            &TileTable::measure_masked(&plane, w, h, &CLEANING, None, &mask),
-        );
-    }
-
-    #[test]
     fn the_model_is_bit_identical_with_and_without_a_pool_and_run_to_run() {
         let (plane, w, h) = dirty_field();
         let serial =
-            BackgroundModel::fit(TileTable::measure(&plane, w, h, &CLEANING, None), 256).unwrap();
+            BackgroundModel::fit(TileTable::measure(&plane, w, h, None), 256).unwrap();
         let again =
-            BackgroundModel::fit(TileTable::measure(&plane, w, h, &CLEANING, None), 256).unwrap();
+            BackgroundModel::fit(TileTable::measure(&plane, w, h, None), 256).unwrap();
         let pooled = BackgroundModel::fit(
-            TileTable::measure(&plane, w, h, &CLEANING, Some(&pool())),
+            TileTable::measure(&plane, w, h, Some(&pool())),
             256,
         )
         .unwrap();
@@ -1450,7 +926,7 @@ mod tests {
     fn a_plane_with_no_present_pixel_is_refused() {
         let (w, h) = (256usize, 256usize);
         let r = BackgroundModel::fit(
-            TileTable::measure(&vec![f32::NAN; w * h], w, h, &CLEANING, None),
+            TileTable::measure(&vec![f32::NAN; w * h], w, h, None),
             256,
         );
         assert_eq!(r.err(), Some(BackgroundRefusal::NoSamples));
@@ -1482,7 +958,7 @@ mod tests {
                 }
             })
             .collect();
-        let table = TileTable::measure(&plane, w, h, &CLEANING, None);
+        let table = TileTable::measure(&plane, w, h, None);
         assert_eq!(table.tiles.len(), 12);
         for tile in &table.tiles {
             // the median of 1024 samples of sigma 8 has a sigma of 0.31 ADU
@@ -1511,7 +987,7 @@ mod tests {
                     }
                 }
             }
-            let r = BackgroundModel::fit(TileTable::measure(&plane, w, h, &CLEANING, None), 256);
+            let r = BackgroundModel::fit(TileTable::measure(&plane, w, h, None), 256);
             assert_eq!(r.is_ok(), ok, "{tiles} sample tiles");
             if !ok {
                 assert_eq!(r.err(), Some(BackgroundRefusal::NoSupportedCell));
@@ -1519,29 +995,16 @@ mod tests {
         }
     }
 
+    /// Eight tiles in one row fix a level and a slope along the row, never the slope across it: refused, not guessed.
     #[test]
-    fn shared_refit_with_no_common_supported_cell_keeps_the_own_surfaces() {
+    fn samples_on_one_line_fix_no_surface() {
         let (w, h) = (1024usize, 768usize);
-        let half = |left: bool| -> Vec<f32> {
-            (0..w * h)
-                .map(|k| {
-                    if ((k % w) < w / 2) == left {
-                        0.1
-                    } else {
-                        f32::NAN
-                    }
-                })
-                .collect()
-        };
-        let (rm, tm) = (
-            model(&half(true), w, h, 256),
-            model(&half(false), w, h, 256),
-        );
-        let pair = shared_refit(&rm, &tm);
-        assert!(!pair.refit);
-        assert_eq!(pair.shared, 0);
-        assert_eq!(*pair.reference, rm.surface);
-        assert_eq!(*pair.target, tm.surface);
+        let mut plane = vec![f32::NAN; w * h];
+        for y in 0..TILE_PX {
+            plane[y * w..y * w + 8 * TILE_PX].fill(0.1);
+        }
+        let r = BackgroundModel::fit(TileTable::measure(&plane, w, h, None), 256);
+        assert_eq!(r.err(), Some(BackgroundRefusal::Singular));
     }
 
     /// Step 5: a tile-aligned 3 × 3 block offset by +20 % of sky is
