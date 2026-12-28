@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`calibrate` and `run` measure the camera's gain** when the raw lights state none (no `EGAIN`), from the lights themselves,
+  for each night and camera setting, and write it as `SLM_GAIN`, which `measure` reads (Athenaeum issue #160). A night that
+  does not tell it gives a warning with the reason, never an error. Lights that state a gain come out as before, and
+  `measure --gain` still wins. In the library: `calibration_library::night_pairs` (which lights are compared) and
+  `LightCalOutcome::apply_measured_gain`. No version moves: the pixels of a calibrated light are the same.
+
 ### Changed
 
 - **Auto rejection cuts by the expected noise under 8 frames**, not by a percentile of the pixel's brightness
