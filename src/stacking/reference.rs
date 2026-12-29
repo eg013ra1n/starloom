@@ -7,7 +7,7 @@
 //! a star list of its own, and the sound frames do not match it.
 
 use crate::stacking::measure::FrameMeasurement;
-use crate::stacking::weights::{rank_by_weight, reference_eligible, second_image_light, FrameWeight};
+use crate::stacking::weights::{rank_by_weight, reference_eligible, second_image_light, second_image_over_limit, FrameWeight};
 
 /// How many frames are tried as the reference at most. The number is the search's cost, not a property of frames: a try
 /// registers every frame of the group once more, from star lists that are read already. On 38 real groups that is 7 ms of
@@ -23,16 +23,39 @@ pub struct ReferenceOrder {
     /// The same frames, the least light in a second image first (`ChannelMeasurement::second_image_light`; a frame
     /// without a trusted figure last), the higher weight first between equals.
     pub by_second_image: Vec<usize>,
+    /// Frames tried when no frame of `ranking` is left to try, best first: the ones over the second-image limit that are
+    /// clear of the floor, when `ranking` holds sound frames from under it ([`reference_mask`]).
+    pub last_resort: Vec<usize>,
     /// The normalized mean weight of every frame of the group, by index.
     pub weights: Vec<f64>,
 }
 
+impl ReferenceOrder {
+    /// Every frame that may be tried, the ranking first.
+    pub fn frames(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ranking.iter().chain(&self.last_resort).copied()
+    }
+}
+
+/// The frames an automatic reference pick chooses among ([`reference_eligible`]), of `clear`, the frames clear of the
+/// Measure-time weight floor, and `could_register`, the same without the floor. They come from `clear`, unless every frame
+/// there is over the second-image limit and one under the floor is not. The floor is a share of the group's highest weight,
+/// and a second image raises a weight, so a few jumped frames can put every sound frame under it. Empty when `clear` is.
+pub fn reference_mask(
+    measurements: &[&FrameMeasurement],
+    clear: &[bool],
+    could_register: &[bool],
+    psf_family: bool,
+) -> Vec<bool> {
+    let sound = |mask: &[bool]| mask.iter().zip(measurements).any(|(&a, m)| a && second_image_over_limit(m).is_none());
+    let floor_holds = !clear.contains(&true) || sound(clear) || !sound(could_register);
+    reference_eligible(measurements, if floor_holds { clear } else { could_register }, psf_family)
+}
+
 /// The frames an automatic reference pick may try. `clear` is the pick's admissible mask (in the stack, clear
 /// of the Measure-time weight floor, a usable star list, and the pick's own restriction), `could_register` the same
-/// without the floor. The first frame of the ranking is the pick: [`reference_eligible`] over `clear`, by weight. After
-/// the frames of that mask come the ones the floor kept out, chosen and ordered the same way: the floor is a share of the
-/// group's highest weight, and one frame whose doubled stars raised its weight puts the sound frames under it. Empty when
-/// `clear` leaves no frame.
+/// without the floor. The first frame of the ranking is the pick: [`reference_mask`], by weight. After the frames of that
+/// mask come the ones the floor kept out, chosen and ordered the same way. Empty when `clear` leaves no frame.
 pub fn reference_ranking(
     measurements: &[&FrameMeasurement],
     weights: &[FrameWeight],
@@ -41,18 +64,21 @@ pub fn reference_ranking(
     could_register: &[bool],
     psf_family: bool,
 ) -> ReferenceOrder {
-    let ranked = |mask: &[bool]| rank_by_weight(weights, &reference_eligible(measurements, mask, psf_family), star_counts);
-    let mut ranking = ranked(clear);
+    let by_weight = |mask: &[bool]| rank_by_weight(weights, mask, star_counts);
+    let ranked = |mask: &[bool]| by_weight(&reference_eligible(measurements, mask, psf_family));
+    let mut ranking = by_weight(&reference_mask(measurements, clear, could_register, psf_family));
+    let mut last_resort = Vec::new();
     if !ranking.is_empty() {
         let rest: Vec<usize> = ranked(could_register).into_iter().filter(|i| !ranking.contains(i)).collect();
         ranking.extend(rest);
+        last_resort = ranked(clear).into_iter().filter(|i| !ranking.contains(i)).collect();
     }
     let mut tried = vec![false; weights.len()];
     ranking.iter().for_each(|&i| tried[i] = true);
     let mut by_second_image = rank_by_weight(weights, &tried, star_counts);
     let light = |i: usize| second_image_light(measurements[i]).unwrap_or(f64::INFINITY);
     by_second_image.sort_by(|&a, &b| light(a).total_cmp(&light(b)));
-    ReferenceOrder { ranking, by_second_image, weights: weights.iter().map(|w| w.normalized_mean).collect() }
+    ReferenceOrder { ranking, by_second_image, last_resort, weights: weights.iter().map(|w| w.normalized_mean).collect() }
 }
 
 /// Where a registered frame lies on the reference it was registered on.
@@ -149,7 +175,8 @@ impl<T> SettledReference<T> {
 /// tried come next, because frames that register on each other mostly gather the same frames, and they are taken by turns
 /// from the two orders of [`ReferenceOrder`]: a second image raises a frame's weight, so on a windy night the jumped
 /// frames head the ranking, and the ranking alone could spend every try on them. When no such frame is left, the
-/// best-ranked one not tried is. The most registered wins, a tie goes to the earlier in the ranking.
+/// best-ranked one not tried is, those of [`ReferenceOrder::last_resort`] last. The most registered wins, a tie goes to the
+/// earlier in that order.
 ///
 /// A first frame that no other beat stays, with no framing pick either: the pick is for the frame a search put in its
 /// place. That frame says which frames belong together, not that it is a good one of them: it can point off the
@@ -164,7 +191,7 @@ pub fn settle_reference<T, E>(
 ) -> Result<Option<SettledReference<T>>, E> {
     let others_of = |frame: usize| (0..could_register.len()).filter(move |&i| i != frame && could_register[i]);
     let count = |frame: usize, pass: &ReferencePass<T>| others_of(frame).filter(|&i| is_placed(pass, i)).count();
-    let place = |frame: usize| order.ranking.iter().position(|&r| r == frame);
+    let place = |frame: usize| order.frames().position(|r| r == frame);
     let mut matched = vec![false; could_register.len()];
     let mut tries: Vec<(usize, usize)> = Vec::new();
     let mut passes: Vec<ReferencePass<T>> = Vec::new();
@@ -172,7 +199,7 @@ pub fn settle_reference<T, E>(
         let untried = |i: &usize| !tries.iter().any(|t| t.0 == *i);
         let unmatched = |i: &usize| untried(i) && !matched.get(*i).copied().unwrap_or(false);
         let turn = if tries.len() % 2 == 1 { &order.by_second_image } else { &order.ranking };
-        let next = turn.iter().copied().find(unmatched).or_else(|| order.ranking.iter().copied().find(untried));
+        let next = turn.iter().copied().find(unmatched).or_else(|| order.frames().find(untried));
         let Some(frame) = next else { break };
         let pass = register(frame)?;
         others_of(frame).filter(|&i| is_placed(&pass, i)).for_each(|i| matched[i] = true);
@@ -205,7 +232,7 @@ pub fn settle_reference<T, E>(
             })
             .collect();
         let tried_at = |frame: usize| tries.iter().position(|t| t.0 == frame);
-        let may_win = |i: usize| place(i).is_some() && tried_at(i).is_none_or(|t| tries[t].1 >= registered);
+        let may_win = |i: usize| order.ranking.contains(&i) && tried_at(i).is_none_or(|t| tries[t].1 >= registered);
         let picked = two_pass_pick_among(&candidates, reference, on_it.diagonal_px, TWO_PASS_MIN_GAIN_PX, &may_win);
         if let Some(to) = picked {
             let corner = |i| two_pass_deviation_px(&candidates, i, on_it.diagonal_px).unwrap_or(f64::NAN);
@@ -434,7 +461,7 @@ mod tests {
     fn order(ranking: &[usize], by_second_image: &[usize], n: usize) -> ReferenceOrder {
         let mut weights = vec![0.0; n];
         ranking.iter().enumerate().for_each(|(k, &i)| weights[i] = 1.0 - k as f64 / (ranking.len() + 1) as f64);
-        ReferenceOrder { ranking: ranking.to_vec(), by_second_image: by_second_image.to_vec(), weights }
+        ReferenceOrder { ranking: ranking.to_vec(), by_second_image: by_second_image.to_vec(), last_resort: Vec::new(), weights }
     }
 
     /// `at(r, i)` is where frame `i` lies on frame `r`, pixels along x; `None` when it does not register on it.
@@ -536,6 +563,18 @@ mod tests {
         assert_eq!(s.tries.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 5, 1, 4, 2, 3]);
     }
 
+    /// The one sound frame gathers nothing, the jumped ones clear of the floor find each other.
+    #[test]
+    fn the_last_resort_is_tried_after_the_ranking_and_can_win() {
+        let mut order = order(&[0], &[0], 5);
+        order.last_resort = vec![1, 2, 3, 4];
+        let s = settle_placed(&order, &[true; 5], |r, i| (r == i || (r > 0 && i > 0)).then_some(0.0));
+        assert_eq!((s.tries.as_slice(), s.reference, s.registered), (&[(0, 0), (1, 3)][..], 1, 3));
+        // A majority on the first keeps it.
+        let s = settle_placed(&order, &[true; 5], |_, i| (i < 4).then_some(0.0));
+        assert_eq!((s.tries.as_slice(), s.reference), (&[(0, 3)][..], 0));
+    }
+
     /// Frame 0 jumped; frame 1 gathers the rest and points 900 px off them; frames 2 to 6 lie within 6 px of each other.
     fn off_the_others(r: usize, i: usize) -> Option<f64> {
         const X: [f64; 7] = [0.0, 900.0, 6.0, 0.0, 1.0, -1.0, -6.0];
@@ -613,8 +652,21 @@ mod tests {
         assert_eq!(order.ranking, [1, 3, 2]);
         assert_eq!(order.by_second_image, [3, 2, 1], "the least second image first, the weight between equals");
         assert_eq!(order.weights, [1.0, 0.06, 0.02, 0.03, 0.04, 0.01]);
+        assert!(order.last_resort.is_empty(), "a jumped frame is not tried beside a sound one clear of the floor");
         let none = reference_ranking(&m, &w, &[0; 6], &[false; 6], &could, true);
         assert!(none.ranking.is_empty() && none.by_second_image.is_empty(), "no pick today");
+        // Frame 1 jumped too: only jumped frames are clear of the floor. The pick is a sound frame from under it, and the
+        // jumped ones clear of it are the last resort.
+        let m = [frame(0.3), frame(0.1), frame(0.0), frame(0.0), frame(0.3), frame(0.0)];
+        let m: Vec<&FrameMeasurement> = m.iter().collect();
+        let order = reference_ranking(&m, &w, &[0; 6], &clear, &could, true);
+        assert_eq!((order.ranking.as_slice(), order.last_resort.as_slice()), (&[3, 2][..], &[0, 1][..]));
+        assert_eq!(order.frames().collect::<Vec<_>>(), [3, 2, 0, 1]);
+        assert_eq!(reference_mask(&m, &clear, &could, true), [false, false, true, true, false, false]);
+        // Every frame that could register jumped: as before, the ones clear of the floor, then the rest.
+        let m = vec![m[0]; 6];
+        let order = reference_ranking(&m, &w, &[0; 6], &clear, &could, true);
+        assert_eq!((order.ranking.as_slice(), order.last_resort.as_slice()), (&[0, 1, 4, 3, 2][..], &[][..]));
     }
 
     /// [`two_pass_pick_among`] with every candidate allowed.

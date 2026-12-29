@@ -199,7 +199,7 @@ Every FITS or XISF file the command writes says what made it. It carries `SLM_VE
 
 When the mount jumps in the middle of an exposure and stays there, every star of the frame stands twice, or has a tail, always on the same side. Such a frame still looks sharp and full of stars, so FWHM and eccentricity do not give it away. `measure` reads how much of a star's light is in that second image, and writes it to `measure/measure.json` as `secondImageLight`.
 
-**The reference.** `--reference auto` takes a frame with more than 6 % of the light in the second image only when every frame that could be the reference is like that. The second images are counted as stars and raise the frame's weight, so before 0.6.0 such a frame was often the reference, and the sound frames did not register on it: of 14 frames of M 51 only one was left in the stack, and now 12 are. A frame you name with `--reference FILE` is taken as it is.
+**The reference.** `--reference auto` begins with a frame with more than 6 % of the light in the second image only when every frame that could be the reference is like that. The second images are counted as stars and raise the frame's weight, so before 0.6.0 such a frame was often the reference, and the sound frames did not register on it: of 14 frames of M 51 only one was left in the stack, and now 12 are. A frame you name with `--reference FILE` is taken as it is.
 
 A frame that jumped less, or in another way, can still be the best-weighted one. So `auto` also looks at the result: a reference stays when more than half of the other frames register on it. If not, up to ten frames are tried, first those that registered on none of the ones tried before, by turns the one with the least light in a second image and the one with the best weight. When more frames register on one of them, the reference is the best framed of the frames that belong with it, and it is registered on before it is taken:
 
@@ -209,7 +209,7 @@ warning: the reference c_98348.fits was left: only 0 of the other 13 frames regi
 
 A good reference costs nothing extra. A try costs one registration of the group from the star lists: for 541 frames of 38 different fields, where nothing could be found, ten tries took 5 seconds instead of 1.
 
-The frame taken can be one with a low weight: registration needs its stars, not its depth. `--reference FILE` names another.
+The frame taken can be one with a low weight, even one under `selection.minWeightFraction`, when all the frames above it have second images: registration needs its stars, not its depth. `--reference FILE` names another.
 
 **The stack.** These frames are stacked like any other. When there are a few of them in a group, the rejection takes the second images out and they hardly show. When about half of the group is like that, the stars of the master can get jagged edges. Then leave them out:
 
