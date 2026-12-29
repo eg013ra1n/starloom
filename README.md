@@ -201,15 +201,15 @@ When the mount jumps in the middle of an exposure and stays there, every star of
 
 **The reference.** `--reference auto` takes a frame with more than 6 % of the light in the second image only when every frame that could be the reference is like that. The second images are counted as stars and raise the frame's weight, so before 0.6.0 such a frame was often the reference, and the sound frames did not register on it: of 14 frames of M 51 only one was left in the stack, and now 12 are. A frame you name with `--reference FILE` is taken as it is.
 
-A frame that jumped less, or in another way, can still be the best-weighted one. So `auto` also looks at the result: a reference stays when more than half of the other frames register on it. If not, up to ten frames are tried, first those that registered on none of the ones tried before, and the one most frames register on is taken:
+A frame that jumped less, or in another way, can still be the best-weighted one. So `auto` also looks at the result: a reference stays when more than half of the other frames register on it. If not, up to ten frames are tried, first those that registered on none of the ones tried before, by turns the one with the least light in a second image and the one with the best weight. When more frames register on one of them, the reference is the best framed of the frames that belong with it, and it is registered on before it is taken:
 
 ```
-warning: the reference c_98348.fits was left: only 0 of the other 13 frames registered on it; c_94967.fits was taken, 10 of 13 registered
+warning: the reference c_98348.fits was left: only 0 of the other 13 frames registered on it; c_101115.fits was taken, 10 of 13 registered, and it is framed as most of them are
 ```
 
 A good reference costs nothing extra. A try costs one registration of the group from the star lists: for 541 frames of 38 different fields, where nothing could be found, ten tries took 5 seconds instead of 1.
 
-The rule counts frames and does not look at how they are framed. If the frame it takes was pointed elsewhere, or trails itself, the master has its framing, and where no other frame covers it you see that one frame alone. Look at the master's edges when the warning appears, and name a better frame with `--reference FILE` if they are wrong.
+The frame taken can be one with a low weight: registration needs its stars, not its depth. `--reference FILE` names another.
 
 **The stack.** These frames are stacked like any other. When there are a few of them in a group, the rejection takes the second images out and they hardly show. When about half of the group is like that, the stars of the master can get jagged edges. Then leave them out:
 
@@ -237,7 +237,7 @@ The 6 % is the limit at which rustafits calls a frame trailed (`star_measure::ve
 
 This section is for readers who also use Athenaeum. The command follows its stacking run step for step and is built to write the same pixels from the same frames, masters and config. It differs on purpose here:
 
-- one reference for every frame: a calibrated FITS you name (`--reference FILE`, inside or outside the frames) or `auto`, the best-weighted frame at register time, checked by the rule Athenaeum uses (`stacking::reference`). There is no two-pass pick of the framing, no plate-solve seed, no project grid and no `registration.geometry`; a frame Athenaeum rescues with the plate-solve seed can fail here, and `register` runs no star detection of its own: every frame's stars are read from its `measure` star list (a missing list is an error), and a reference outside the frames is measured on the fly with the stack's Measure options, its list written nowhere;
+- one reference for every frame: a calibrated FITS you name (`--reference FILE`, inside or outside the frames) or `auto`, the best-weighted frame at register time, checked by the rule Athenaeum uses (`stacking::reference`). A reference that stays at once gets no two-pass pick of the framing here (one found by a search is picked by its framing in both), no plate-solve seed, no project grid and no `registration.geometry`; a frame Athenaeum rescues with the plate-solve seed can fail here, and `register` runs no star detection of its own: every frame's stars are read from its `measure` star list (a missing list is an error), and a reference outside the frames is measured on the fly with the stack's Measure options, its list written nowhere;
 - with fewer than three included frames `measure` and `register` warn and go on, where Athenaeum skips the group; `stack` still refuses to integrate fewer than three;
 - an exact tie when the normalization anchor is picked breaks on the frame index, not the catalog id;
 - a Bayer drizzle needs the calibrated mosaics, which `calibrate` always keeps beside each debayered frame (`--keep-mosaic` is accepted and says it is implied), and is refused without them; no drizzle coverage map is written;

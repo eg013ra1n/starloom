@@ -534,8 +534,13 @@ pub fn second_image_over_limit(m: &FrameMeasurement) -> Option<f64> {
 
 /// The second image's share of the light when it is over `bar`, with [`second_image_over_limit`]'s floor of judged seeds.
 fn second_image_over(m: &FrameMeasurement, bar: f64) -> Option<f64> {
+    second_image_light(m).filter(|&light| light > bar)
+}
+
+/// The second image's share of the light, with [`second_image_over_limit`]'s floor of judged seeds.
+pub(crate) fn second_image_light(m: &FrameMeasurement) -> Option<f64> {
     let c = m.channels.first()?;
-    c.second_image_light.filter(|&light| c.judged >= GROSS_TRAIL_MIN_JUDGED && light > bar)
+    c.second_image_light.filter(|_| c.judged >= GROSS_TRAIL_MIN_JUDGED)
 }
 
 /// The gross bar the frame's own Measure fails under `cfg`: streaks first, then a second image beside every star, then

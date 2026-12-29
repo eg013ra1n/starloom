@@ -54,7 +54,7 @@ use crate::stacking::register::frame::{
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
 use crate::stacking::measure::FrameMeasurement;
-use crate::stacking::reference::{reference_ranking, settle_reference};
+use crate::stacking::reference::{reference_ranking, settle_reference, Placement, ReferenceOrder, ReferencePass};
 use crate::stacking::weights::{defers_weight_gate, star_count_ranks, FrameWeight, NoReference};
 
 /// The stage's folder under the working folder.
@@ -78,7 +78,7 @@ pub enum ReferenceChoice {
     File(PathBuf),
     /// The best-weighted frame among those the selection includes and the Measure-time weight floor leaves in
     /// (`best_by_weight`, ties by star count), picked from the weights `register` computes under its config; when half of
-    /// the others or fewer register on it, the frame on which the most do ([`settle_reference`]).
+    /// the others or fewer register on it, a frame on which the most do ([`settle_reference`]).
     Auto,
 }
 
@@ -141,12 +141,12 @@ fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
     }
 }
 
-/// The frames the automatic reference may be, best first ([`reference_ranking`], the one rule of the command and of
-/// Athenaeum's run), and the frames that could register: included, with a usable star list (`usable`, [`usable_list`],
+/// The frames the automatic reference may be, in the orders they are tried ([`reference_ranking`], the one rule of the
+/// command and of Athenaeum's run), and the frames that could register: included, with a usable star list (`usable`, [`usable_list`],
 /// asked once for every included frame, measured or not, whether or not the Measure-time floor is above it). When no
 /// frame can be the reference the refusal names the first step that left none ([`NoReference`], the wording core's run
 /// uses). Never stored, so a frame that drops out (an unusable list) cannot leave the others behind a preference it set.
-fn rank_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<(Vec<usize>, Vec<bool>)> {
+fn rank_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<(ReferenceOrder, Vec<bool>)> {
     let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
     let none = FrameMeasurement { width: 0, height: 0, channels: Vec::new(), duration_ms: 0, gain_e_per_unit: None };
     let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
@@ -156,12 +156,12 @@ fn rank_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -
     let clear: Vec<bool> = frames.iter().zip(&could).map(|(f, &c)| c && !f.measure_floored).collect();
     // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
     let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
-    let ranking = reference_ranking(&measurements, &weights, &star_counts, &clear, &could, psf_family);
-    if ranking.is_empty() {
+    let order = reference_ranking(&measurements, &weights, &star_counts, &clear, &could, psf_family);
+    if order.ranking.is_empty() {
         let step = NoReference::first_empty_step(frames.iter().zip(&could).map(|(f, &c)| (f.included, f.measure_floored, c)));
         bail!("no frame can be the reference: {}; name one with --reference FILE", step.reason());
     }
-    Ok((ranking, could))
+    Ok((order, could))
 }
 
 /// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
@@ -493,31 +493,45 @@ fn run(
         }
         ReferenceChoice::Auto => {
             let psf_family = defers_weight_gate(cfg.measurement.weight_mode);
-            let (ranking, could) = rank_auto(&finished.frames, psf_family, &|i| usable_list(&fits_root, &files[i], cfg))?;
+            let (order, could) = rank_auto(&finished.frames, psf_family, &|i| usable_list(&fits_root, &files[i], cfg))?;
             let n = members_on(&finished, None).len();
             let mut steps = 0usize;
-            let settled = settle_reference(&ranking, &could, |i| -> Result<_> {
+            let settled = settle_reference(&order, &could, |i| -> Result<_> {
                 let list = frame_list(&fits_root, &files[i], None)?;
                 let target = Target::new(files[i].clone(), Some(i), &list.fits, list.whole, sources.get(&files[i]), cfg)?;
                 let registrations = align(&finished, &target, (steps, steps + n + copies(n)))?;
                 steps += n;
-                let registered = registrations.iter().map(|r| matches!(r, Some(Ok(r)) if r.outcome.is_ok())).collect();
-                Ok((registered, (target, registrations)))
+                let placed = |r: &Option<Registered>| {
+                    let a = r.as_ref()?.as_ref().ok()?.outcome.as_ref().ok()?;
+                    Some(Placement { rotation_deg: a.rotation_deg, translation: a.translation })
+                };
+                Ok(ReferencePass {
+                    placed: registrations.iter().map(placed).collect(),
+                    diagonal_px: (target.stars.width as f64).hypot(target.stars.height as f64),
+                    kept: (target, registrations),
+                })
             })?
             .ok_or_else(|| anyhow!("no frame can be the reference"))?;
             if let Some(note) = settled.note(|i| file_name_of(&files[i])) {
+                let framing = settled.framing.as_ref();
                 tracing::info!(
                     from = %files[settled.tries[0].0].display(),
                     to = %files[settled.reference].display(),
                     registered_before = settled.tries[0].1,
-                    registered = settled.registered_on(settled.reference),
+                    registered = settled.registered,
                     others = settled.others,
                     tries = settled.tries.len(),
+                    framing_from = framing.map(|f| tracing::field::display(files[f.from].display())),
+                    framing_to = framing.map(|f| tracing::field::display(files[f.to].display())),
+                    framing_registered = framing.map(|f| f.registered),
+                    framing_taken = framing.map(|f| f.taken),
+                    corner_px_before = framing.map(|f| f.corner_px.0),
+                    corner_px_after = framing.map(|f| f.corner_px.1),
                     "reference settled by what registers on it"
                 );
                 warn_user(ctx, &note);
             }
-            let (target, registrations) = settled.pass;
+            let (target, registrations) = settled.pass.kept;
             (target, registrations, steps)
         }
     };
@@ -712,7 +726,7 @@ mod tests {
 
     /// The frame tried first.
     fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {
-        rank_auto(frames, psf_family, usable).map(|(ranking, _)| ranking[0])
+        rank_auto(frames, psf_family, usable).map(|(order, _)| order.ranking[0])
     }
 
     fn row(id: usize, stars: f64) -> MeasureFrame {

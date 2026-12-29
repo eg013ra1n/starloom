@@ -14,10 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`register --reference auto` leaves a reference the group does not register on** (Athenaeum issue #163). When half of the
   others or fewer register on the best-weighted frame, other frames are tried, first those that registered on none of the ones
-  tried, and the one most frames register on is the reference. A warning names the frame left, the one taken and how many
-  registered on each. At most ten frames are tried. A reference more than half of the others register on stays, with the same
+  tried, by turns the least second image and the best weight. When one gathers more, the best framed of the frames that
+  registered on it is the reference, once as many register on that one too. A warning names the frame left, the one taken
+  and how many registered on each. At most ten frames are tried, and the one picked by its framing. A reference more than half of the others register on stays, with the same
   output and no extra work; one named with `--reference FILE` is taken as it is. In the library: `stacking::reference`
-  (`reference_ranking`, `settle_reference`, `SettledReference`, `MAX_REFERENCE_TRIES`) and `weights::rank_by_weight`.
+  (`reference_ranking`, `settle_reference`, `SettledReference`, `MAX_REFERENCE_TRIES`; `two_pass_pick_among`, Athenaeum's
+  pick of the framing, moved here) and `weights::rank_by_weight`.
 - After the frames of the pick, those under the weight floor of `measure` are tried too: one frame whose doubled stars
   raised its weight can put every sound frame of a group under it.
 

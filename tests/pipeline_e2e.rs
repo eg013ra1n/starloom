@@ -1971,6 +1971,41 @@ fn register_auto_leaves_a_reference_the_others_do_not_register_on() {
     assert_eq!(auto.registered, named.registered);
 }
 
+/// Athenaeum issue #163: after a search the framing decides, by the rule of Athenaeum's run and on its fixture
+/// (`run/two_pass_tests.rs`, `the_run_ends_on_the_frame_the_command_ends_on`): both end on the same frame.
+#[test]
+fn register_auto_ends_on_the_best_framed_frame_after_a_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let (fields, expected) = starloom::test_support::search_and_framing_fields();
+    let frames: Vec<PathBuf> = fields
+        .iter()
+        .enumerate()
+        .map(|(k, (stars, noise))| {
+            let stars: Vec<(f64, f64, f64)> = stars.iter().map(|&(x, y, a)| (x, y, a / 65535.0)).collect();
+            let mut data = starloom::test_support::moffat_stars_field(192, 144, &stars, 4.24, 4.0, 0.02);
+            starloom::test_support::add_noise(&mut data, noise / 65535.0, 40 + k as u64);
+            let path = tmp.path().join("cal").join(format!("c_Light_{k:04}.fits"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_f32(&path, 192, 144, &data, &[])
+        })
+        .collect();
+    let mut c = cfg();
+    c.measurement.weight_mode = starloom::stacking::weights::WeightMode::Noise;
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let steps = Steps::default();
+    let ctx = Ctx { progress: &steps, ..env.ctx(&work) };
+    let auto = register(&ctx, &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
+    assert_eq!(auto.transforms.reference, frames[expected]);
+    assert!(auto.transforms.frames[1..].iter().all(|t| t.ok));
+    // Frame 0, frame 1, and the pick, which is registered on before it is taken.
+    assert_eq!(steps.steps.lock().unwrap().len(), 3 * 6);
+    register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
+    let told = env.progress.all();
+    assert!(told.iter().any(|w| w.contains("c_Light_0003.fits was taken, ") && w.ends_with("framed as most of them are")), "{told:?}");
+}
+
 /// Athenaeum issue #163: a reference most frames register on stays with the registration it always took, one step a
 /// frame, and nobody is told anything.
 #[test]
