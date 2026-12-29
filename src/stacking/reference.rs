@@ -7,7 +7,7 @@
 //! a star list of its own, and the sound frames do not match it.
 
 use crate::stacking::measure::FrameMeasurement;
-use crate::stacking::weights::{rank_by_weight, reference_eligible, second_image_light, second_image_over_limit, FrameWeight};
+use crate::stacking::weights::{rank_by_weight, reference_eligible, second_image_light, second_image_over_limit, FrameWeight, GROSS_TRAIL_MIN_JUDGED};
 
 /// How many frames are tried as the reference at most. The number is the search's cost, not a property of frames: a try
 /// registers every frame of the group once more, from star lists that are read already. On 38 real groups that is 7 ms of
@@ -39,7 +39,7 @@ impl ReferenceOrder {
 
 /// The frames an automatic reference pick chooses among ([`reference_eligible`]), of `clear`, the frames clear of the
 /// Measure-time weight floor, and `could_register`, the same without the floor. They come from `clear`, unless every frame
-/// there is over the second-image limit and one under the floor is not. The floor is a share of the group's highest weight,
+/// there is over the second-image limit and one under the floor, with stars enough to be judged, is not. The floor is a share of the group's highest weight,
 /// and a second image raises a weight, so a few jumped frames can put every sound frame under it. Empty when `clear` is.
 pub fn reference_mask(
     measurements: &[&FrameMeasurement],
@@ -47,8 +47,10 @@ pub fn reference_mask(
     could_register: &[bool],
     psf_family: bool,
 ) -> Vec<bool> {
-    let sound = |mask: &[bool]| mask.iter().zip(measurements).any(|(&a, m)| a && second_image_over_limit(m).is_none());
-    let floor_holds = !clear.contains(&true) || sound(clear) || !sound(could_register);
+    let sound = |m: &FrameMeasurement| second_image_over_limit(m).is_none();
+    let judged = |m: &FrameMeasurement| m.channels.first().is_some_and(|c| c.judged >= GROSS_TRAIL_MIN_JUDGED);
+    let holds = |mask: &[bool], what: &dyn Fn(&FrameMeasurement) -> bool| mask.iter().zip(measurements).any(|(&a, m)| a && what(m));
+    let floor_holds = !clear.contains(&true) || holds(clear, &sound) || !holds(could_register, &|m| judged(m) && sound(m));
     reference_eligible(measurements, if floor_holds { clear } else { could_register }, psf_family)
 }
 
@@ -663,6 +665,11 @@ mod tests {
         assert_eq!((order.ranking.as_slice(), order.last_resort.as_slice()), (&[3, 2][..], &[0, 1][..]));
         assert_eq!(order.frames().collect::<Vec<_>>(), [3, 2, 0, 1]);
         assert_eq!(reference_mask(&m, &clear, &could, true), [false, false, true, true, false, false]);
+        // A frame with too few stars to be judged does not lift the floor.
+        let mut sparse = frame(0.0);
+        sparse.channels[0].judged = 70;
+        let few = [m[0], m[1], &sparse, &sparse, m[4], m[5]];
+        assert_eq!(reference_mask(&few, &clear, &could, true), [true, true, false, false, false, false]);
         // Every frame that could register jumped: as before, the ones clear of the floor, then the rest.
         let m = vec![m[0]; 6];
         let order = reference_ranking(&m, &w, &[0; 6], &clear, &could, true);

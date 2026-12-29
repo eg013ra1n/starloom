@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pick of the framing, moved here) and `weights::rank_by_weight`.
 - After the frames of the pick, those under the weight floor of `measure` are tried too: one frame whose doubled stars
   raised its weight can put every sound frame of a group under it. When it did, and only frames with a second image are left
-  above the floor, a sound frame from under it is tried first (`reference_mask`).
+  above the floor, a sound frame from under it is tried first, and those above it last (`reference_mask`).
 
 ### Changed
 
