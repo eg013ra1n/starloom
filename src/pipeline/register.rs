@@ -53,7 +53,7 @@ use crate::stacking::register::frame::{
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
 use crate::stacking::measure::FrameMeasurement;
-use crate::stacking::weights::{best_by_weight, defers_weight_gate, pick_eligible, star_count_ranks, FrameWeight, NoReference};
+use crate::stacking::weights::{best_by_weight, defers_weight_gate, reference_eligible, star_count_ranks, FrameWeight, NoReference};
 
 /// The stage's folder under the working folder.
 pub const REGISTER_DIR: &str = "register";
@@ -140,17 +140,17 @@ fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
 
 /// The frames the automatic reference may be (Athenaeum issue #38, Codex r3 and the Fable judge), the CLI's side of core's
 /// `reference_candidates`: included, clear of the Measure-time floor and with a usable star list (`usable`, [`usable_list`],
-/// asked for every frame that is included and clear of the floor, measured or not), then the measured preference LAST
-/// ([`pick_eligible`], PSF family only): a frame that did not measure is a candidate only when no admissible frame is
-/// measured. Never stored, so a frame that drops out of the admissible set (an unusable list) cannot leave the others
+/// asked for every frame that is included and clear of the floor, measured or not), then the two preferences LAST
+/// ([`reference_eligible`]): a frame over the second-image limit is a candidate only when every admissible frame is
+/// (Athenaeum issue #161), and under the PSF family a frame that did not measure only when no frame left is measured. Never stored, so a frame that drops out of the admissible set (an unusable list) cannot leave the others
 /// ranked behind a preference it set.
 fn reference_candidates(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Vec<bool> {
     let admissible: Vec<bool> = frames.iter().enumerate().map(|(i, f)| f.included && !f.measure_floored && usable(i)).collect();
-    // A frame with no measurement is not included, so it is not admissible; `pick_eligible` reads measured rows only.
+    // A frame with no measurement is not included, so it is not admissible; `reference_eligible` reads measured rows only.
     let rows: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].measurement.is_some()).collect();
     let measurements: Vec<&FrameMeasurement> = rows.iter().filter_map(|&i| frames[i].measurement.as_ref()).collect();
     let admissible_rows: Vec<bool> = rows.iter().map(|&i| admissible[i]).collect();
-    let eligible = pick_eligible(&measurements, &admissible_rows, psf_family);
+    let eligible = reference_eligible(&measurements, &admissible_rows, psf_family);
     let mut out = vec![false; frames.len()];
     for (k, &i) in rows.iter().enumerate() {
         out[i] = eligible[k];
@@ -758,6 +758,25 @@ mod tests {
         // a measured frame under the floor is no candidate and must not block the others
         frames[0].measure_floored = true;
         assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 1);
+    }
+
+    /// Athenaeum issue #161: a frame whose guiding jumped, in the stack by default or kept, is not the
+    /// automatic reference though it weighs the most; when every frame jumped, the best of them is.
+    #[test]
+    fn a_frame_whose_guiding_jumped_is_no_automatic_reference() {
+        let mut frames = vec![measured_row(0, 50.0), measured_row(1, 50.0), measured_row(2, 50.0)];
+        for (i, w) in [(0, 0.8), (1, 1.0), (2, 0.9)] {
+            frames[i].weight = Some(FrameWeight { channels: vec![w], normalized: vec![w], mean: w, normalized_mean: w, missing: None });
+            frames[i].measurement.as_mut().unwrap().channels[0].judged = 347;
+        }
+        let set = |f: &mut MeasureFrame, light: f64| f.measurement.as_mut().unwrap().channels[0].second_image_light = Some(light);
+        set(&mut frames[1], 0.13);
+        for psf_family in [true, false] {
+            assert_eq!(pick_auto(&frames, psf_family, &|_| true).unwrap(), 2, "psf family {psf_family}");
+            assert_eq!(pick_auto(&frames, psf_family, &|i| i == 1).unwrap(), 1, "no other frame can serve");
+        }
+        frames.iter_mut().for_each(|f| set(f, 0.13));
+        assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 1, "every frame jumped: the best of them");
     }
 
     /// Issue #38, Codex r3: one reason per step that empties the mask, in the mask's order.

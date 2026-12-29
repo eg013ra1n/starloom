@@ -110,8 +110,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// the first ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list
 /// of such a frame moves; every other list is the same bits. 12 = a light that another program aligned is measured on the
 /// pixels its image covers, and a mono one as interpolated pixels. A light that fills its canvas is not touched by this; what
-/// rustafits' `MEASURE_VERSION` 18 moves on it is told there.
-pub const MEASURE_STAGE_VERSION: u32 = 12;
+/// rustafits' `MEASURE_VERSION` 18 moves on it is told there. 13 = the channel carries the share of the light in a second
+/// image or a tail beside every star (rustafits' `FrameAggregates::second_image_light`), which the gross bars and the
+/// reference pick read: the payload gains one field, no figure moves.
+pub const MEASURE_STAGE_VERSION: u32 = 13;
 
 /// Wall time of one plane's read. Skipped by serde: the cached `metrics` artifact payload must not change shape, and
 /// a timing is not a measurement.
@@ -286,6 +288,11 @@ pub struct ChannelMeasurement {
     /// The testable stars of the ring census, at most 30 of the brightest (rustafits' `PlaneMeasurement::ring_tested`);
     /// `None` in a payload written before it. Equal on every channel.
     pub ring_tested: Option<u32>,
+    /// The share of the light, 0 to 1, that a second spot or a tail holds beside every star of the frame (rustafits'
+    /// `FrameAggregates::second_image_light`): the guiding jumped. `None` where nothing stands beside the stars, on a frame
+    /// that is not measured and in a payload written before it. Equal on every channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_image_light: Option<f64>,
     /// The gain the frame was measured with when no one stated one in the file's own unit, in the unit of a stated one
     /// ([`FrameMeasurement::gain_e_per_unit`]) and never to be taken for it. Either a float light's `EGAIN` alone, which is
     /// per count of the camera: it is up to 16 times too high when the raw values were stored shifted, and a light calibrated
@@ -858,6 +865,7 @@ fn channel_of(
         streak_cover: m.streak_cover,
         rings: m.rings,
         ring_tested: m.ring_tested,
+        second_image_light: m.frame.second_image_light,
         uncertain_gain_e_per_unit: m.gain.filter(|_| m.gain_source != sm::GainSource::Stated).map(|g| g * s),
         timings: MeasureTimings::default(),
     }
@@ -1372,6 +1380,83 @@ mod tests {
         }
         let mut d = crate::test_support::moffat_stars_field(w, h, &stars, 4.0, 4.0, 0.08);
         add_noise(&mut d, 0.002, seed + 100);
+        (d, w, h)
+    }
+
+    /// Athenaeum #161: Measure carries the light of a second image beside every star, and the gross bar, when it is set to
+    /// Analysis' limit, reads it. Drawn fields of 150 round stars, each with a second image 20 px away that holds the given
+    /// share of the light: 3 and 6 % drop no frame, 10 and 30 % drop it.
+    #[test]
+    fn a_second_image_beside_every_star_is_carried_and_dropped_over_the_bar() {
+        use crate::stacking::weights::{gross_fault, GrossFault, SelectionConfig};
+        let on = SelectionConfig { max_second_image_light: Some(0.06), ..Default::default() };
+        for (share, dropped) in [(0.0, false), (0.03, false), (0.06, false), (0.10, true), (0.30, true)] {
+            let (data, w, h) = second_image_field(share, |_| true);
+            let opts = MeasureOptions::for_test(9000);
+            let mono = as_frame(&measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement, w, h);
+            let light = mono.channels[0].second_image_light;
+            assert_eq!(gross_fault(&mono, &SelectionConfig::default()), None, "{share}: off by default");
+            match gross_fault(&mono, &on) {
+                Some(GrossFault::SecondImage { light: l, .. }) => {
+                    assert!(dropped, "{share}: dropped at {l}");
+                    assert_eq!(Some(l), light);
+                    assert!((l - share).abs() < 0.25 * share, "{share} reads {l}");
+                }
+                other => assert!(other.is_none() && !dropped, "{share}: {other:?}, light {light:?}"),
+            }
+        }
+    }
+
+    /// Athenaeum #161: what stands beside some stars only drops no frame: a second star beside every fifth star of a good
+    /// frame, and one satellite across a good frame.
+    #[test]
+    fn doubled_stars_here_and_there_and_a_satellite_drop_no_frame() {
+        use crate::stacking::weights::{gross_fault, SelectionConfig};
+        let on = SelectionConfig { max_second_image_light: Some(0.06), ..Default::default() };
+        let opts = MeasureOptions::for_test(9000);
+        let some = second_image_field(0.30, |k| k % 5 == 0);
+        let mut satellite = second_image_field(0.0, |_| false);
+        let (w, h) = (satellite.1, satellite.2);
+        for i in 0..4 * w {
+            let (x, y) = (i as f64 / 4.0, 40.0 + 0.6 * i as f64 / 4.0);
+            for (dy, v) in [(-1.0, 0.1), (0.0, 0.2), (1.0, 0.1)] {
+                let (px, py) = (x as usize, (y + dy) as usize);
+                if py < h {
+                    let at = &mut satellite.0[py * w + px];
+                    *at = at.max(0.08 + v);
+                }
+            }
+        }
+        for (what, (data, w, h)) in [("a double here and there", some), ("a satellite", satellite)] {
+            let m = as_frame(&measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement, w, h);
+            assert!(m.is_measured(), "premise: {what}");
+            assert_eq!(gross_fault(&m, &on), None, "{what}: {:?}", m.channels[0].second_image_light);
+        }
+    }
+
+    /// The one-plane frame of a measured plane.
+    fn as_frame(m: &PlaneMeasurement, w: usize, h: usize) -> FrameMeasurement {
+        FrameMeasurement { width: w, height: h, channels: vec![m.channel.clone()], duration_ms: 0, gain_e_per_unit: None }
+    }
+
+    /// 150 round Moffat stars (FWHM 4 px) on a jittered grid; each star `doubled` picks has a second image at (16, 12) px
+    /// that holds `share` of the light of the two.
+    fn second_image_field(share: f64, doubled: impl Fn(usize) -> bool) -> (Vec<f32>, usize, usize) {
+        let (nx, ny, step, margin) = (15, 10, 64.0, 40.0);
+        let (w, h) = (2 * margin as usize + nx * step as usize, 2 * margin as usize + ny * step as usize);
+        let mut rng = crate::geometry::ransac::SplitMix64(161);
+        let mut stars = Vec::new();
+        for k in 0..nx * ny {
+            let x = margin + ((k % nx) as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 40.0;
+            let y = margin + ((k / nx) as f64 + 0.5) * step + (rng.next_f64() - 0.5) * 40.0;
+            let amp = 0.1 + 0.3 * rng.next_f64();
+            stars.push((x, y, amp));
+            if share > 0.0 && doubled(k) {
+                stars.push((x + 16.0, y + 12.0, amp * share / (1.0 - share)));
+            }
+        }
+        let mut d = crate::test_support::moffat_stars_field(w, h, &stars, 4.0, 4.0, 0.08);
+        add_noise(&mut d, 0.001, 261);
         (d, w, h)
     }
 

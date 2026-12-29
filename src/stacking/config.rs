@@ -695,6 +695,10 @@ pub const RING_SHARE_RANGE: (f64, f64) = (0.3, 0.9);
 /// The smallest and largest [`SelectionConfig::max_elongation_px`], in pixels, [`resolve_algorithm`] keeps.
 pub const ELONGATION_PX_RANGE: (f64, f64) = (0.1, 20.0);
 
+/// The smallest and largest [`SelectionConfig::max_second_image_light`] [`resolve_algorithm`] keeps: past a half the second
+/// image would be the first.
+pub const SECOND_IMAGE_LIGHT_RANGE: (f64, f64) = (0.01, 0.5);
+
 /// `value` into `range`, a NaN to its minimum (`!(x >= MIN)`, as the other clamps), with one `warn!` when it moves.
 fn clamp_bar(name: &'static str, value: f64, range: (f64, f64)) -> f64 {
     let clamped = if !(value >= range.0) {
@@ -722,6 +726,9 @@ fn resolve_selection_bars(sel: &mut SelectionConfig) {
     }
     if let Some(v) = sel.max_elongation_px {
         sel.max_elongation_px = Some(clamp_bar("selection.maxElongationPx", v, ELONGATION_PX_RANGE));
+    }
+    if let Some(v) = sel.max_second_image_light {
+        sel.max_second_image_light = Some(clamp_bar("selection.maxSecondImageLight", v, SECOND_IMAGE_LIGHT_RANGE));
     }
 }
 
@@ -1009,8 +1016,13 @@ mod tests {
         let mut shared = AlgorithmConfig::default();
         shared.selection.max_elongation_px = Some(0.0);
         shared.selection.max_streak_share = Some(0.9);
+        shared.selection.max_second_image_light = Some(0.0);
         resolve_ln_fields(&mut shared);
         assert_eq!((shared.selection.max_elongation_px, shared.selection.max_streak_share), (Some(0.1), Some(0.75)));
+        assert_eq!(shared.selection.max_second_image_light, Some(0.01));
+        shared.selection.max_second_image_light = Some(0.9);
+        resolve_ln_fields(&mut shared);
+        assert_eq!(shared.selection.max_second_image_light, Some(0.5));
     }
 
     /// The six keys the measurement section lost (the one yardstick, #5): a stored config that carries them still

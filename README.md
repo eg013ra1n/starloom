@@ -7,7 +7,7 @@ It is two things in one crate:
 - **a command**, `starloom`, that goes from a folder of raw frames to a master;
 - **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-Coming from 0.4? The command is used as before: run `measure` and `normalize` again on a folder you have. A program that uses the library finds what changed in the table of [0.5.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
+Coming from 0.5? The command is used as before: run `measure` again on a folder you have, and the steps after it. A program that uses the library finds what changed in the table of [0.6.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
 
 ## Install
 
@@ -48,7 +48,7 @@ It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help
 
 ```toml
 [dependencies]
-starloom = "0.5"
+starloom = "0.6"
 ```
 
 This takes the default layers, `stack` and `ts`. See [The library](#the-library).
@@ -103,7 +103,7 @@ starloom stack --drizzle -w work
 2. `master` makes the master dark and the master flat. `--synthetic-bias 500` subtracts 500 DN from every flat; use your camera's own offset, or `--precal` with a master bias or dark flat.
 3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame. When the lights state no camera gain, it measures it from them.
 4. `measure` lists the stars of every frame and weighs the frames. Look into `work/measure/measure.csv`: FWHM, eccentricity, weight, and why a frame was left out.
-5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight.
+5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight, and one whose guiding jumped only when every frame's did.
 6. `normalize` works out how the background and brightness of each frame differ from a reference made of the best frames.
 7. `stack` rejects outliers and integrates. `--drizzle` also writes a 2x drizzled master, `work/stack/master_drizzle2x.fits`.
 
@@ -191,8 +191,37 @@ Every FITS or XISF file the command writes says what made it. It carries `SLM_VE
 - **A star that votes** is one the fit measured well: not clipped by the sensor and bright enough over the noise. The figures of a frame are read from the voters.
 - **A frame with fewer than ten voters is not measured.** `measure.json` holds `null` and the CSV empty cells for its FWHM and eccentricity. It is not left out for that alone: under the PSF weights it is weighed by the stars it kept, and the 5 % floor (`selection.minWeightFraction`) judges it like any frame. A frame with no fitted star weighs 0 and leaves with the reason "weight 0: no PSF signal". A cap you set on the FWHM, the eccentricity or the elongation drops it as "not measured".
 - **A grossly trailed or defocused frame is dropped**, whatever the weights: `selection.maxStreakShare` (0.40) with `selection.streakCover` (0.30), and `selection.maxRingShare` (0.5). Set `maxStreakShare` or `maxRingShare` to `null` to turn that check off.
+- **A frame whose guiding jumped is stacked**, but is not picked as the reference while another frame can be: see [below](#frames-whose-guiding-jumped).
 - **The caps** `selection.maxFwhmPx`, `maxEccentricity`, `maxElongationPx` (0.1 to 20 px) and `minStars` are off by default.
 - **The star limit** `measurement.maxStars` counts voters: 9000 by default, 10 to 1 000 000. **The detection threshold** `measurement.detectionThreshold` is in sigma: 6 by default, 2 to 20. `--set` refuses a star limit outside its range; one in a config file is clamped, with a warning.
+
+### Frames whose guiding jumped
+
+When the mount jumps in the middle of an exposure and stays there, every star of the frame stands twice, or has a tail, always on the same side. Such a frame still looks sharp and full of stars, so FWHM and eccentricity do not give it away. `measure` reads how much of a star's light is in that second image, and writes it to `measure/measure.json` as `secondImageLight`.
+
+**The reference.** `--reference auto` takes a frame with more than 6 % of the light in the second image only when every frame that could be the reference is like that. The second images are counted as stars and raise the frame's weight, so before 0.6.0 such a frame was often the reference, and the sound frames did not register on it: of 14 frames of M 51 only one was left in the stack, and now 12 are. A frame you name with `--reference FILE` is taken as it is.
+
+**The stack.** These frames are stacked like any other. When there are a few of them in a group, the rejection takes the second images out and they hardly show. When about half of the group is like that, the stars of the master can get jagged edges. Then leave them out:
+
+```
+starloom run lights --dark darks --flat flats --set selection.maxSecondImageLight=0.06 -w work
+```
+
+`selection.maxSecondImageLight` is the largest share of the light a second image may hold, 0.01 to 0.5; `null`, the default, leaves no frame out. Step by step, give it to `measure` and to every step after it. `measure/measure.csv` then gives the reason:
+
+```
+trailed: a second image or a tail beside every star holds 0.16 of the light, above 0.06
+```
+
+You lose the exposure of those frames: with one to four of them in a group, the master was 2 to 9 % noisier without them.
+
+What the check does not see:
+
+- A frame with fewer than 100 judged seeds (detections whose fit was tried) is not checked. In so sparse a field, chance neighbours can pass for a second image.
+- A second image of 6 % or less does not keep a frame from being the reference.
+- A folder measured by 0.5.0 does not hold the figure. Run `measure` again.
+
+The 6 % is the limit at which rustafits calls a frame trailed (`star_measure::verdict::TRAIL_SECOND_IMAGE`). It is a decision made on real frames, not a number from a publication.
 
 ## Where it differs from Athenaeum
 
@@ -225,7 +254,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 The default is `stack` and `ts`. To take less, or more:
 
 ```toml
-starloom = { version = "0.5", default-features = false, features = ["engine"] }
+starloom = { version = "0.6", default-features = false, features = ["engine"] }
 ```
 
 Finding the map between two frames from their star lists:
@@ -253,7 +282,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | Constant | Value | Layer | What it covers |
 | ---- | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
-| `MEASURE_STAGE_VERSION` | 12 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
+| `MEASURE_STAGE_VERSION` | 13 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
 | `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
 | `LN_MODEL_VERSION` | 12 | `stack` | local normalization; `SLM_LNV` |
 | `INTEGRATE_VERSION` | 6 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
