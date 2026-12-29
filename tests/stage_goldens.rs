@@ -95,7 +95,7 @@ const GOLDENS: &[Golden] = &[
     // #150 and #155), and the x86_64-linux row of measure, whose record gained the frame's stated gain (no other figure moved):
     // copied from this test's output on the dev Mac and on our Linux runner 2026-12-28.
     // aarch64-macos, the six rows at `MEASURE_STAGE_VERSION` 13 (Athenaeum issue #161: the payload gains the light of a second
-    // image, no figure moves): re-keyed by the version alone, the checksums of 12 stand and were not run on this platform.
+    // image, no figure moves): the checksums of 12 stand, confirmed by this test on the dev Mac 2026-12-29.
     Golden { stage: "measure", platform: "aarch64-macos", versions: &[("MEASURE_STAGE_VERSION", 13), ("MEASURE_VERSION", 18)], checksum: 0x8e41f2a55348d4d2 },
     Golden { stage: "register", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 4), ("MEASURE_STAGE_VERSION", 13), ("MEASURE_VERSION", 18)], checksum: 0x64075be276965132 },
     Golden { stage: "warp", platform: "aarch64-macos", versions: &[("ALIGN_VERSION", 4)], checksum: 0x57b84de494726d1c },
