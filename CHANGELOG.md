@@ -5,24 +5,28 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.1] — 2026-12-29
 
 **What you gain.** A group no longer falls apart because its automatic reference is a frame the others do not register on. Of
 39 real groups with bad guiding in them, 37 can now be stacked, 33 before.
 
+**What breaks.** Nothing. To give a group of a working folder of 0.6.0 the new choice, run `register` again, and the steps after
+it.
+
 ### Added
 
-- **`register --reference auto` leaves a reference the group does not register on** (Athenaeum issue #163). When half of the
-  others or fewer register on the best-weighted frame, other frames are tried, first those that registered on none of the ones
-  tried, by turns the least second image and the best weight. When one gathers more, the best framed of the frames that
-  registered on it is the reference, once as many register on that one too. A warning names the frame left, the one taken
-  and how many registered on each. At most ten frames are tried, and the one picked by its framing. A reference more than half of the others register on stays, with the same
-  output and no extra work; one named with `--reference FILE` is taken as it is. In the library: `stacking::reference`
-  (`reference_ranking`, `settle_reference`, `SettledReference`, `MAX_REFERENCE_TRIES`; `two_pass_pick_among`, Athenaeum's
-  pick of the framing, moved here) and `weights::rank_by_weight`.
-- After the frames of the pick, those under the weight floor of `measure` are tried too: one frame whose doubled stars
-  raised its weight can put every sound frame of a group under it. When it did, and only frames with a second image are left
-  above the floor, a sound frame from under it is tried first, and those above it last (`reference_mask`).
+- **`register --reference auto` leaves a reference the group does not register on** (Athenaeum issue #163). It stays when more
+  than half of the others register on it, with the same output and no extra work. If not, other frames are tried, ten at most:
+  first those that registered on none of the ones tried, by turns the one with the least second image and the one with the
+  best weight. When more frames register on one of them, the reference is the best framed of those frames, once as many
+  register on that one too. A warning names the frame left, the one taken and how many registered on each. A reference named
+  with `--reference FILE` is taken as it is.
+- **Frames under the weight floor of `measure` can be the reference.** One frame whose doubled stars raised its weight can put
+  every sound frame of a group under the floor. They are tried after the others; when only frames with a second image are left
+  above the floor, they are tried first.
+- In the library: `stacking::reference` (`reference_ranking`, `reference_mask`, `settle_reference`, `ReferenceOrder`,
+  `SettledReference`, `MAX_REFERENCE_TRIES`; `two_pass_pick_among`, Athenaeum's pick of the framing, moved here) and
+  `weights::rank_by_weight`.
 
 ### Changed
 
