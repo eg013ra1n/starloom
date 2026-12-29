@@ -7,17 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- `GrossFault` and `DropKind` have a new variant, `SecondImage`: a `match` over either needs it.
+- `ChannelMeasurement` has a new field, `second_image_light` (`None` where the figure was not measured): a struct literal
+  needs it.
+
 ### Added
 
 - **A frame whose guiding jumped is left out of the stack** (Athenaeum issue #161). Each of its stars has a tail or stands
   twice; when that second image holds more than 6 % of the light (`star_measure::verdict::TRAIL_SECOND_IMAGE`, the limit of
-  rustafits' own verdict) on a frame of at least 100 judged stars, `measure` drops the frame with the reason `trailed: a second image or a tail beside every star
-  holds 0.16 of the light, above 0.06`. Its second images counted as stars and raised its weight, so it was often picked as
-  the reference, and the sound frames then failed to register: of 14 frames of M 51 one was left, and 12 are stacked now.
-  `selection.maxStreakShare` set to `null` turns the check off with the streak check. No stage version moves: the figures a
-  frame had are the same. Run `measure` again on a working folder of 0.5.0 to have the check.
-- In the library: `ChannelMeasurement::second_image_light`, `GrossFault::SecondImage` and `DropKind::SecondImage`. A `match`
-  over either enum needs the new variant.
+  rustafits' own verdict), `measure` drops the frame with the reason `trailed: a second image or a tail beside every star
+  holds 0.16 of the light, above 0.06`. A frame of fewer than 100 judged seeds (detections whose fit was tried) is not
+  judged by it. Its second images counted as stars and raised its weight, so it was often picked as the reference, and the
+  sound frames then failed to register: of 14 frames of M 51 one was left, and 12 are stacked now.
+  `selection.maxStreakShare` set to `null` turns the check off with the streak check.
+- **Such a frame is not the automatic reference while another frame can be**, with the check off too and in every weight
+  mode. When every frame jumped, the best of them is. A reference named with `--reference FILE` is taken as it is. In the
+  library: `weights::reference_eligible` and `weights::second_image_over_limit`.
+
+### Changed
+
+- `MEASURE_STAGE_VERSION` 13: a measured channel carries the light of the second image. No other figure moves. Run
+  `measure` again on a working folder of 0.5.0.
 
 ## [0.5.0] — 2026-12-29
 

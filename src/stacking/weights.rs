@@ -514,6 +514,17 @@ pub fn is_gross_reason(reason: &str) -> bool {
     reason.starts_with(TRAILED_REASON_PREFIX) || reason.starts_with(DEFOCUSED_REASON_PREFIX)
 }
 
+/// The share of the light in a second image or a tail beside every star, when it is over Analysis' own limit
+/// (`TRAIL_SECOND_IMAGE`): the guiding jumped. `None` at or under the limit, for a payload without the figure, and for a
+/// frame of fewer than [`GROSS_TRAIL_MIN_JUDGED`] judged seeds. `judged` counts the seeds whose fit was tried, not the
+/// stars the figure was read from (10 to 200 voters), so the floor says that the field is not a sparse one, where chance
+/// neighbours can pass for a second image; it does not count readings. The one condition of the gross bar
+/// ([`gross_fault`]) and of the reference pick ([`reference_eligible`]).
+pub fn second_image_over_limit(m: &FrameMeasurement) -> Option<f64> {
+    let c = m.channels.first()?;
+    c.second_image_light.filter(|&light| c.judged >= GROSS_TRAIL_MIN_JUDGED && light > TRAIL_SECOND_IMAGE)
+}
+
 /// The gross bar the frame's own Measure fails under `cfg`: streaks first, then a second image beside every star, then
 /// rings; `None` when it fails none, when a bar is off (`max_streak_share` switches the first two), and when the frame
 /// has too few judged seeds ([`GROSS_TRAIL_MIN_JUDGED`], both) or ring-tested stars ([`GROSS_DEFOCUS_MIN_TESTED`]) for
@@ -527,11 +538,9 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
         }
     }
     // Analysis' own limit, not a setting: the trail bar's switch turns it off, since such a frame is a trailed one there
-    // too, and the trail bar's floor holds: among a few stars their chance neighbours can pass for a second image.
-    if let (Some(_), Some(light)) = (cfg.max_streak_share, c.second_image_light) {
-        if c.judged >= GROSS_TRAIL_MIN_JUDGED && light > TRAIL_SECOND_IMAGE {
-            return Some(GrossFault::SecondImage { light });
-        }
+    // too. The floor is the trail bar's as well, on the seeds whose fit was tried, not on the voters the figure is read from.
+    if let (Some(_), Some(light)) = (cfg.max_streak_share, second_image_over_limit(m)) {
+        return Some(GrossFault::SecondImage { light });
     }
     if let (Some(max), Some(rings), Some(tested)) = (cfg.max_ring_share, c.rings, c.ring_tested) {
         if tested >= GROSS_DEFOCUS_MIN_TESTED && f64::from(rings) > max * f64::from(tested) {
@@ -813,6 +822,20 @@ pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], ps
         .zip(measurements)
         .map(|(&a, m)| a && (!measured_exists || m.is_measured()))
         .collect()
+}
+
+/// Which frames an automatic reference pick may choose among: the one rule of Athenaeum's run and of the CLI's `register`.
+/// A frame over the second-image limit ([`second_image_over_limit`]) stays admissible only when every admissible frame
+/// is over it, under every weight mode and whether the gross bar is off or a keep waived it: the others do not register on
+/// such a frame, and its second images raise its weight, so the ranking would choose it. Then the measured preference
+/// ([`pick_eligible`]) over what is left. A preference, never an exclusion: a group with an admissible frame keeps one. A
+/// reference named by hand is no pick and is not read here; nor are the LN members, the anchor and the best sub, which
+/// read [`pick_eligible`] alone.
+pub fn reference_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], psf_family: bool) -> Vec<bool> {
+    let single: Vec<bool> =
+        admissible.iter().zip(measurements).map(|(&a, m)| a && second_image_over_limit(m).is_none()).collect();
+    let left = if single.contains(&true) { &single } else { admissible };
+    pick_eligible(measurements, left, psf_family)
 }
 
 /// The first step of a reference pick's admissible mask that leaves no frame, in the mask's own order: nothing
@@ -1521,6 +1544,31 @@ mod tests {
     fn with_second_image(mut m: FrameMeasurement, light: Option<f64>) -> FrameMeasurement {
         m.channels.iter_mut().for_each(|c| c.second_image_light = light);
         m
+    }
+
+    /// Athenaeum #161: a frame over the second-image limit is a reference candidate only when every admissible frame is,
+    /// in and out of the PSF family; a frame that is not admissible, an old payload and a sparse field change nothing, and
+    /// the measured preference reads what is left.
+    #[test]
+    fn a_second_image_is_no_reference_while_another_candidate_exists() {
+        let ok = || with_facts(meas(&[1.0], 3.0, 0.1, 400, 5.0), 347, 0.02, 0.0, 0, 30);
+        let over = || with_second_image(ok(), Some(0.162));
+        let at = with_second_image(ok(), Some(TRAIL_SECOND_IMAGE));
+        let mut sparse = over();
+        sparse.channels[0].judged = GROSS_TRAIL_MIN_JUDGED - 1;
+        let mut unmeasured = ok();
+        unmeasured.channels[0].fwhm_px = None;
+        let (o, k) = (over(), ok());
+        for psf in [true, false] {
+            assert_eq!(reference_eligible(&[&o, &k, &at, &sparse], &[true; 4], psf), [false, true, true, true]);
+            assert_eq!(reference_eligible(&[&o, &o], &[true; 2], psf), [true; 2], "every frame is over the limit");
+            assert_eq!(reference_eligible(&[&o, &k], &[true, false], psf), [true, false], "the other cannot serve");
+            assert_eq!(reference_eligible(&[&o, &unmeasured], &[true; 2], psf), [false, true], "another candidate exists");
+            assert_eq!(reference_eligible(&[&o, &k], &[false; 2], psf), [false; 2]);
+        }
+        assert_eq!(reference_eligible(&[&o, &k, &unmeasured], &[true; 3], true), [false, true, false]);
+        assert_eq!(pick_eligible(&[&o, &k], &[true; 2], true), [true; 2], "the other picks do not read the limit");
+        assert_eq!(second_image_over_limit(&o), Some(0.162));
     }
 
     /// Athenaeum #161: a frame whose guiding jumped is dropped over Analysis' own limit, never at it, under every weight

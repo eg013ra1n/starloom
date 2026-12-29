@@ -110,8 +110,10 @@ pub const DEFAULT_DETECTION_THRESHOLD: f64 = sm::DEFAULT_THRESHOLD;
 /// the first ⌈N / 2⌉ voters are elongated past 0.8 the block no longer runs on for rounder stars, so a binding list
 /// of such a frame moves; every other list is the same bits. 12 = a light that another program aligned is measured on the
 /// pixels its image covers, and a mono one as interpolated pixels. A light that fills its canvas is not touched by this; what
-/// rustafits' `MEASURE_VERSION` 18 moves on it is told there.
-pub const MEASURE_STAGE_VERSION: u32 = 12;
+/// rustafits' `MEASURE_VERSION` 18 moves on it is told there. 13 = the channel carries the share of the light in a second
+/// image or a tail beside every star (rustafits' `FrameAggregates::second_image_light`), which the gross bars and the
+/// reference pick read: the payload gains one field, no figure moves.
+pub const MEASURE_STAGE_VERSION: u32 = 13;
 
 /// Wall time of one plane's read. Skipped by serde: the cached `metrics` artifact payload must not change shape, and
 /// a timing is not a measurement.

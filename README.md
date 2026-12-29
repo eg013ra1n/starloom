@@ -103,7 +103,7 @@ starloom stack --drizzle -w work
 2. `master` makes the master dark and the master flat. `--synthetic-bias 500` subtracts 500 DN from every flat; use your camera's own offset, or `--precal` with a master bias or dark flat.
 3. `calibrate` subtracts the dark, divides by the flat, replaces the hot pixels it finds in the master dark and debayers a colour frame. When the lights state no camera gain, it measures it from them.
 4. `measure` lists the stars of every frame and weighs the frames. Look into `work/measure/measure.csv`: FWHM, eccentricity, weight, and why a frame was left out.
-5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight.
+5. `register` finds how each frame lies on the reference. `auto` takes the frame with the best weight, and one whose guiding jumped only when every frame's did.
 6. `normalize` works out how the background and brightness of each frame differ from a reference made of the best frames.
 7. `stack` rejects outliers and integrates. `--drizzle` also writes a 2x drizzled master, `work/stack/master_drizzle2x.fits`.
 
@@ -191,7 +191,7 @@ Every FITS or XISF file the command writes says what made it. It carries `SLM_VE
 - **A star that votes** is one the fit measured well: not clipped by the sensor and bright enough over the noise. The figures of a frame are read from the voters.
 - **A frame with fewer than ten voters is not measured.** `measure.json` holds `null` and the CSV empty cells for its FWHM and eccentricity. It is not left out for that alone: under the PSF weights it is weighed by the stars it kept, and the 5 % floor (`selection.minWeightFraction`) judges it like any frame. A frame with no fitted star weighs 0 and leaves with the reason "weight 0: no PSF signal". A cap you set on the FWHM, the eccentricity or the elongation drops it as "not measured".
 - **A grossly trailed or defocused frame is dropped**, whatever the weights: `selection.maxStreakShare` (0.40) with `selection.streakCover` (0.30), and `selection.maxRingShare` (0.5). Set `maxStreakShare` or `maxRingShare` to `null` to turn that check off.
-- **A frame whose guiding jumped is dropped too**: every star has a tail or stands twice, and more than 6 % of the light is in that second image (read on frames of at least 100 stars). The reason reads `trailed: a second image or a tail beside every star holds 0.16 of the light, above 0.06`. Such a frame looks sharp and full of stars, so it could become the reference, and then the others did not register on it. There is no setting for the 6 %; `maxStreakShare` set to `null` turns this check off as well. A working folder measured by 0.5.0 does not hold the figure: run `measure` again.
+- **A frame whose guiding jumped is dropped too**: every star has a tail or stands twice, and more than 6 % of the light is in that second image. A frame with fewer than 100 judged seeds (detections whose fit was tried, not the stars the figure is read from) is not checked. The reason reads `trailed: a second image or a tail beside every star holds 0.16 of the light, above 0.06`. Such a frame looks sharp and full of stars, so it could become the reference, and then the others did not register on it. There is no setting for the 6 %; `maxStreakShare` set to `null` turns this check off as well, and `--reference auto` still takes another frame while there is one. A working folder measured by 0.5.0 does not hold the figure: run `measure` again.
 - **The caps** `selection.maxFwhmPx`, `maxEccentricity`, `maxElongationPx` (0.1 to 20 px) and `minStars` are off by default.
 - **The star limit** `measurement.maxStars` counts voters: 9000 by default, 10 to 1 000 000. **The detection threshold** `measurement.detectionThreshold` is in sigma: 6 by default, 2 to 20. `--set` refuses a star limit outside its range; one in a config file is clamped, with a warning.
 
@@ -254,7 +254,7 @@ A stage version is a public constant. When a change moves the output of a stage,
 | Constant | Value | Layer | What it covers |
 | ---- | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
-| `MEASURE_STAGE_VERSION` | 12 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
+| `MEASURE_STAGE_VERSION` | 13 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
 | `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
 | `LN_MODEL_VERSION` | 12 | `stack` | local normalization; `SLM_LNV` |
 | `INTEGRATE_VERSION` | 6 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
