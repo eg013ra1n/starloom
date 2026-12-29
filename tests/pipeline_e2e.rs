@@ -1912,6 +1912,111 @@ fn register_accepts_a_reference_outside_the_frames() {
     assert!(manifest.entry(Stage::Register).unwrap().products.iter().filter(|p| p.extension().is_some_and(|e| e == "fits")).count() == 5);
 }
 
+/// Six frames of one sparse field of 45 stars, moved by [`SHIFTS`]. The guiding of the first one jumped: every star has a
+/// second image 12 px away with 40 % of the light. It is twice as bright, so it weighs the most, and 90 star images are
+/// too few for the second-image limit to judge it (100 seeds).
+fn frames_with_a_jumped_first(dir: &Path) -> Vec<PathBuf> {
+    let field: Vec<(f64, f64, f64)> = (0..45)
+        .map(|n| {
+            let at = |s: u64| f64::from(noise(s, n));
+            (30.0 + 700.0 * at(11), 30.0 + 450.0 * at(12), 0.6 / 5f64.powf(at(13)))
+        })
+        .collect();
+    let mut jumped: Vec<(f64, f64, f64)> = field.iter().map(|&(x, y, a)| (x, y, a * 0.6)).collect();
+    jumped.extend(field.iter().map(|&(x, y, a)| (x + 10.5, y + 5.8, a * 0.4)));
+    SHIFTS
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let path = dir.join(format!("c_Light_{k:04}.fits"));
+            let (stars, gain) = if k == 0 { (&jumped, 1.0) } else { (&field, 0.5) };
+            field_frame(&path, stars, dx, dy, gain, 40 + k as u64, &[])
+        })
+        .collect()
+}
+
+/// Athenaeum issue #163: the best-weighted frame jumped, the second-image limit does not see it, and the others do not
+/// register on it. The frame most of them register on is the reference, and the user is told.
+#[test]
+fn register_auto_leaves_a_reference_the_others_do_not_register_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = frames_with_a_jumped_first(&tmp.path().join("cal"));
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let sources = source_facts(&Manifest::load(&work).unwrap(), &frames).unwrap();
+    let weights: Vec<f64> = finish(&measured, &c, &sources).frames.iter().map(|f| f.weight.as_ref().unwrap().normalized_mean).collect();
+    assert!(weights[1..].iter().all(|&w| w < weights[0]), "premise: the jumped frame weighs the most: {weights:?}");
+    let first = measured.frames[0].measurement.as_ref().unwrap();
+    assert_eq!(starloom::stacking::weights::second_image_over_limit(first), None, "premise: the limit does not see it");
+
+    // Named, it is taken as it is: nothing registers on it, and no other frame is tried.
+    let named = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    assert_eq!(named.transforms.reference, frames[0]);
+    let on_it = named.transforms.frames[1..].iter().filter(|t| t.ok).count();
+    assert!(on_it <= 2, "premise: {on_it} of the other 5 register on it");
+    assert!(!env.progress.all().iter().any(|w| w.contains("was left")), "{:?}", env.progress.all());
+
+    let auto = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, true).unwrap();
+    assert_ne!(auto.transforms.reference, frames[0]);
+    assert!(!auto.transforms.reference_pinned);
+    assert!(auto.transforms.frames[1..].iter().all(|t| t.ok));
+    let told: Vec<String> = env.progress.all().into_iter().filter(|w| w.contains("was left")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with(&format!("the reference c_Light_0000.fits was left: only {on_it} of the other 5 frames registered on it; c_Light_000")), "{told:?}");
+    // The maps and the registered copies are the ones a user who names that frame gets.
+    let named = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(auto.transforms.reference.clone()), &c, true).unwrap();
+    assert_eq!(auto.transforms.frames, named.transforms.frames);
+    assert_eq!(auto.registered, named.registered);
+}
+
+/// Athenaeum issue #163: a reference most frames register on stays with the registration it always took, one step a
+/// frame, and nobody is told anything.
+#[test]
+fn register_auto_registers_once_on_a_good_reference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = shifted_frames(&tmp.path().join("cal"));
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let told_by_measure = env.progress.all().len();
+    let steps = Steps::default();
+    let ctx = Ctx { progress: &steps, ..env.ctx(&work) };
+    let auto = register(&ctx, &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
+    assert_eq!(steps.steps.lock().unwrap().len(), 6);
+    let named = register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::File(auto.transforms.reference.clone()), &c, false).unwrap();
+    assert_eq!(auto.transforms.frames, named.transforms.frames);
+    register(&env.ctx(&work), &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
+    assert_eq!(env.progress.all().len(), told_by_measure, "{:?}", env.progress.all());
+}
+
+/// Athenaeum issue #163, the bound: 14 frames of 14 different fields. Ten are tried and the best-weighted one stays.
+#[test]
+fn register_auto_stops_trying_when_nothing_registers() {
+    use starloom::stacking::reference::MAX_REFERENCE_TRIES;
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let field = |k: usize| -> Vec<(f64, f64, f64)> {
+        let at = |s: u64, n: usize| f64::from(noise(100 + 3 * k as u64 + s, n));
+        (0..150).map(|n| (30.0 + 700.0 * at(0, n), 30.0 + 450.0 * at(1, n), 0.1 + 0.2 * at(2, n))).collect()
+    };
+    let gain = |k: usize| if k == 5 { 2.0 } else { 1.0 };
+    let frames: Vec<PathBuf> = (0..14)
+        .map(|k| field_frame(&tmp.path().join("cal").join(format!("c_Light_{k:04}.fits")), &field(k), 0.0, 0.0, gain(k), 40 + k as u64, &[]))
+        .collect();
+    let c = cfg();
+    let measured = measure(&env.ctx(&work), &c, &frames, None, false).unwrap();
+    let steps = Steps::default();
+    let ctx = Ctx { progress: &steps, ..env.ctx(&work) };
+    let report = register(&ctx, &frames, &measured, &ReferenceChoice::Auto, &c, false).unwrap();
+    assert_eq!(report.transforms.reference, frames[5]);
+    assert_eq!(report.transforms.frames.iter().filter(|t| t.ok).count(), 1);
+    assert_eq!(steps.steps.lock().unwrap().len(), 14 * MAX_REFERENCE_TRIES);
+}
+
 #[test]
 fn register_auto_picks_the_best_weighted_frame_and_skips_floored_ones() {
     let tmp = tempfile::tempdir().unwrap();

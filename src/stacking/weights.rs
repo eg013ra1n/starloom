@@ -991,20 +991,27 @@ pub fn star_count_ranks(counts: impl IntoIterator<Item = f64>) -> Vec<usize> {
 }
 
 /// The included frame with the highest normalized mean weight, ties broken by star count (the caller restricts this
-/// to one group).
+/// to one group): the first of [`rank_by_weight`].
 pub fn best_by_weight(
     weights: &[FrameWeight],
     included: &[bool],
     star_counts: &[usize],
 ) -> Option<usize> {
-    (0..weights.len())
-        .filter(|&i| included.get(i).copied().unwrap_or(false))
-        .max_by(|&a, &b| {
-            weights[a]
-                .normalized_mean
-                .total_cmp(&weights[b].normalized_mean)
-                .then(star_counts.get(a).cmp(&star_counts.get(b)))
-        })
+    rank_by_weight(weights, included, star_counts).first().copied()
+}
+
+/// The included frames by normalized mean weight, the highest first; ties by star count, the higher first, then by
+/// index, the later first (the frame a `max_by` keeps).
+pub fn rank_by_weight(weights: &[FrameWeight], included: &[bool], star_counts: &[usize]) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..weights.len()).filter(|&i| included.get(i).copied().unwrap_or(false)).collect();
+    ranked.sort_by(|&a, &b| {
+        weights[b]
+            .normalized_mean
+            .total_cmp(&weights[a].normalized_mean)
+            .then(star_counts.get(b).cmp(&star_counts.get(a)))
+            .then(b.cmp(&a))
+    });
+    ranked
 }
 
 /// The sky-penalized normalization ranking: the set's reference frame (manual pin or auto [`best_by_weight`]) is the

@@ -352,7 +352,8 @@ pub struct RegisterArgs {
     /// Calibrated frames, folders or globs; default: the frames `measure` measured.
     #[arg(value_name = "FRAMES")]
     pub frames: Vec<OsString>,
-    /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame).
+    /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame, or the one
+    /// most frames register on when half of them or fewer do on it).
     #[arg(long, value_name = "FILE|auto", default_value = "auto")]
     pub reference: String,
     /// The measurement report; default `<work>/measure/measure.json`. The star fits are read from the `fits/` folder
@@ -463,7 +464,8 @@ pub struct RunArgs {
     /// A calibration plan (`.toml` or `.json`) with `[[group]]`s, in place of LIGHTS and the flags above.
     #[arg(long, value_name = "FILE")]
     pub plan: Option<PathBuf>,
-    /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame).
+    /// What every frame is registered onto: a calibrated FITS file, or `auto` (the best-weighted frame, or the one
+    /// most frames register on when half of them or fewer do on it).
     #[arg(long, value_name = "FILE|auto", default_value = "auto")]
     pub reference: String,
     /// The folder of the master light; default `<work>/stack`.

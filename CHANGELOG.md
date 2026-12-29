@@ -5,6 +5,27 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**What you gain.** A group no longer falls apart because its automatic reference is a frame the others do not register on. Of
+39 real groups with bad guiding in them, 37 can now be stacked, 33 before.
+
+### Added
+
+- **`register --reference auto` leaves a reference the group does not register on** (Athenaeum issue #163). When half of the
+  others or fewer register on the best-weighted frame, other frames are tried, first those that registered on none of the ones
+  tried, and the one most frames register on is the reference. A warning names the frame left, the one taken and how many
+  registered on each. At most ten frames are tried. A reference more than half of the others register on stays, with the same
+  output and no extra work; one named with `--reference FILE` is taken as it is. In the library: `stacking::reference`
+  (`reference_ranking`, `settle_reference`, `SettledReference`, `MAX_REFERENCE_TRIES`) and `weights::rank_by_weight`.
+- After the frames of the pick, those under the weight floor of `measure` are tried too: one frame whose doubled stars
+  raised its weight can put every sound frame of a group under it.
+
+### Changed
+
+- `register --write-registered` writes the registered copies after every frame is registered, not one by one along the way. The
+  files are the same.
+
 ## [0.6.0] — 2026-12-29
 
 **What you gain.** Groups that fell apart because the automatic reference was a frame whose guiding had jumped now stack: of 14

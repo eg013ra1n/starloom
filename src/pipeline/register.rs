@@ -45,6 +45,7 @@ use crate::pipeline::{common_cards, config_hash, frame_stem, finish, same_file, 
 use crate::resample::{warp_rows, Plane};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::{read_fits, FitsArtifact};
+use crate::stacking::psf_signal::StarFit;
 use crate::stacking::register::align::{model_name, Alignment, SeedPolicy, MIN_INLIERS};
 use crate::stacking::register::detect::stars_from_fits;
 use crate::stacking::register::frame::{
@@ -53,7 +54,8 @@ use crate::stacking::register::frame::{
 use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::stacking::register::{low_inlier_frames, scale_gate_for, scale_ratio_for};
 use crate::stacking::measure::FrameMeasurement;
-use crate::stacking::weights::{best_by_weight, defers_weight_gate, reference_eligible, star_count_ranks, FrameWeight, NoReference};
+use crate::stacking::reference::{reference_ranking, settle_reference};
+use crate::stacking::weights::{defers_weight_gate, star_count_ranks, FrameWeight, NoReference};
 
 /// The stage's folder under the working folder.
 pub const REGISTER_DIR: &str = "register";
@@ -75,7 +77,8 @@ pub enum ReferenceChoice {
     /// stars and the grid only, and no frame gets the identity).
     File(PathBuf),
     /// The best-weighted frame among those the selection includes and the Measure-time weight floor leaves in
-    /// (`best_by_weight`, ties by star count), picked from the weights `register` computes under its config.
+    /// (`best_by_weight`, ties by star count), picked from the weights `register` computes under its config; when half of
+    /// the others or fewer register on it, the frame on which the most do ([`settle_reference`]).
     Auto,
 }
 
@@ -138,43 +141,27 @@ fn usable_list(fits_root: &Path, file: &Path, cfg: &AlgorithmConfig) -> bool {
     }
 }
 
-/// The frames the automatic reference may be (Athenaeum issue #38, Codex r3 and the Fable judge), the CLI's side of core's
-/// `reference_candidates`: included, clear of the Measure-time floor and with a usable star list (`usable`, [`usable_list`],
-/// asked for every frame that is included and clear of the floor, measured or not), then the two preferences LAST
-/// ([`reference_eligible`]): a frame over the second-image limit is a candidate only when every admissible frame is
-/// (Athenaeum issue #161), and under the PSF family a frame that did not measure only when no frame left is measured. Never stored, so a frame that drops out of the admissible set (an unusable list) cannot leave the others
-/// ranked behind a preference it set.
-fn reference_candidates(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Vec<bool> {
-    let admissible: Vec<bool> = frames.iter().enumerate().map(|(i, f)| f.included && !f.measure_floored && usable(i)).collect();
-    // A frame with no measurement is not included, so it is not admissible; `reference_eligible` reads measured rows only.
-    let rows: Vec<usize> = (0..frames.len()).filter(|&i| frames[i].measurement.is_some()).collect();
-    let measurements: Vec<&FrameMeasurement> = rows.iter().filter_map(|&i| frames[i].measurement.as_ref()).collect();
-    let admissible_rows: Vec<bool> = rows.iter().map(|&i| admissible[i]).collect();
-    let eligible = reference_eligible(&measurements, &admissible_rows, psf_family);
-    let mut out = vec![false; frames.len()];
-    for (k, &i) in rows.iter().enumerate() {
-        out[i] = eligible[k];
-    }
-    out
-}
-
-/// The best-weighted frame a reference pick may see ([`reference_candidates`]): a frame whose weight never computed ranks
-/// last rather than dropping out. When no frame is a candidate the refusal names the first step that emptied the mask
-/// ([`NoReference`], the wording core's run uses).
-fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {
+/// The frames the automatic reference may be, best first ([`reference_ranking`], the one rule of the command and of
+/// Athenaeum's run), and the frames that could register: included, with a usable star list (`usable`, [`usable_list`],
+/// asked once for every included frame, measured or not, whether or not the Measure-time floor is above it). When no
+/// frame can be the reference the refusal names the first step that left none ([`NoReference`], the wording core's run
+/// uses). Never stored, so a frame that drops out (an unusable list) cannot leave the others behind a preference it set.
+fn rank_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<(Vec<usize>, Vec<bool>)> {
     let zero = FrameWeight { channels: Vec::new(), normalized: Vec::new(), mean: 0.0, normalized_mean: 0.0, missing: None };
+    let none = FrameMeasurement { width: 0, height: 0, channels: Vec::new(), duration_ms: 0, gain_e_per_unit: None };
     let weights: Vec<FrameWeight> = frames.iter().map(|f| f.weight.clone().unwrap_or_else(|| zero.clone())).collect();
-    // The usable list is asked once per frame that is included and clear of the floor.
-    let usable_memo: Vec<std::cell::OnceCell<bool>> = frames.iter().map(|_| std::cell::OnceCell::new()).collect();
-    let usable_once = |i: usize| *usable_memo[i].get_or_init(|| usable(i));
-    let candidates = reference_candidates(frames, psf_family, &usable_once);
+    let measurements: Vec<&FrameMeasurement> = frames.iter().map(|f| f.measurement.as_ref().unwrap_or(&none)).collect();
+    // A frame with no measurement is not included, so it is no candidate.
+    let could: Vec<bool> = frames.iter().enumerate().map(|(i, f)| f.included && f.measurement.is_some() && usable(i)).collect();
+    let clear: Vec<bool> = frames.iter().zip(&could).map(|(f, &c)| c && !f.measure_floored).collect();
     // Ranks of the unrounded weighted counts (spec 5.2): two frames that show the same count are still told apart.
     let star_counts = star_count_ranks(frames.iter().map(|f| f.measurement.as_ref().map_or(0.0, |m| m.min_stars_weighted())));
-    if let Some(idx) = best_by_weight(&weights, &candidates, &star_counts) {
-        return Ok(idx);
+    let ranking = reference_ranking(&measurements, &weights, &star_counts, &clear, &could, psf_family);
+    if ranking.is_empty() {
+        let step = NoReference::first_empty_step(frames.iter().zip(&could).map(|(f, &c)| (f.included, f.measure_floored, c)));
+        bail!("no frame can be the reference: {}; name one with --reference FILE", step.reason());
     }
-    let step = NoReference::first_empty_step(frames.iter().enumerate().map(|(i, f)| (f.included, f.measure_floored, usable_memo[i].get().copied().unwrap_or(false))));
-    bail!("no frame can be the reference: {}; name one with --reference FILE", step.reason())
+    Ok((ranking, could))
 }
 
 /// A frame's own star list, Measure's `.p0.athf` (plane 0; a mono frame and an OSC frame alike carry the one list on
@@ -324,10 +311,29 @@ fn write_registered(
 // The stage
 // ---------------------------------------------------------------------------------------------------------------
 
-/// What a worker leaves of one frame: the registration (or why it failed) and whether its registered copy failed.
-struct Outcome {
-    registration: std::result::Result<FrameRegistration, String>,
-    write_error: Option<String>,
+/// What one frame's registration on a reference gave: the registration, or why there is none.
+type Registered = std::result::Result<FrameRegistration, String>;
+
+/// A reference as the frames are registered onto it.
+struct Target {
+    file: PathBuf,
+    /// Which frame of the stack it is, if any.
+    idx: Option<usize>,
+    stars: ReferenceStars,
+    /// Its pixel scale from its header.
+    scale: Option<f64>,
+}
+
+impl Target {
+    /// `fits` is the reference's star list and `whole` its flag.
+    fn new(file: PathBuf, idx: Option<usize>, fits: &[StarFit], whole: bool, facts: Option<&FrameFacts>, cfg: &AlgorithmConfig) -> Result<Target> {
+        let stars = reference_stars(&file, &cfg.registration, fits, whole).map_err(|e| {
+            tracing::warn!(path = %file.display(), error = %e, "register: the reference's header could not be read");
+            anyhow!("reference stars failed for {}: {e}", file.display())
+        })?;
+        let scale = facts.and_then(|s| header_pixel_scale_arcsec(s.xpixsz_um, s.focallen_mm));
+        Ok(Target { file, idx, stars, scale })
+    }
 }
 
 /// The row of a frame that was aligned.
@@ -421,60 +427,103 @@ fn run(
     let sources = source_facts(&manifest, &files)?;
     let mut finished = finish(sub, cfg, &sources);
 
-    // The reference: its file, whether the user named it, and which frame it is, if any.
-    let (ref_file, pinned, ref_idx) = match reference {
+    let fits_root = finished.fits_root(ctx.work_dir);
+    // Registers every included frame, and the reference when it is a frame, onto `target`.
+    let align = |finished: &MeasureReport, target: &Target, progress: (usize, usize)| -> Result<Vec<Option<Registered>>> {
+        let members = members_on(finished, target.idx);
+        let done = std::sync::atomic::AtomicUsize::new(progress.0);
+        let results = fan_out(ctx, members.len(), ctx.pool.current_num_threads().max(1), |k| {
+            let frame = &finished.frames[members[k]];
+            let registration = align_one(ctx, cfg, &fits_root, target, &sources, frame, Some(members[k]) == target.idx);
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            ctx.progress.step("register", n, progress.1);
+            registration
+        });
+        ctx.check_cancelled()?;
+        let mut rows: Vec<Option<Registered>> = finished.frames.iter().map(|_| None).collect();
+        for (k, r) in results.into_iter().enumerate() {
+            rows[members[k]] = Some(r.ok_or_else(|| anyhow!("cancelled"))?);
+        }
+        Ok(rows)
+    };
+    // The steps the progress counts: one per frame registered, and one per registered copy written.
+    let copies = |n: usize| if write_registered_files { n } else { 0 };
+
+    let pinned = matches!(reference, ReferenceChoice::File(_));
+    let (target, mut registrations, steps) = match reference {
         ReferenceChoice::File(path) => {
-            let idx = files.iter().position(|f| same_file(f, path));
-            (idx.map_or_else(|| path.clone(), |i| files[i].clone()), true, idx)
+            let ref_idx = files.iter().position(|f| same_file(f, path));
+            let ref_file = ref_idx.map_or_else(|| path.clone(), |i| files[i].clone());
+            // Why Measure left a pinned reference out, before the pin keeps it: a missing list is then told with that
+            // reason.
+            let left_out: Option<String> = ref_idx
+                .map(|i| &finished.frames[i])
+                .filter(|f| !f.included)
+                .map(|f| f.reason.clone().unwrap_or_else(|| "excluded".to_string()));
+            // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
+            keep_named_reference(ctx, &mut finished, ref_idx.map(|i| files[i].as_path()))?;
+            // Every frame's stars come from its stored star list (spec 5.3), the reference's too when it is a frame of
+            // the stack. A reference outside the stack has no list in the working folder and supplies stars and grid only
+            // (P2-R3): it is measured on the fly with the stack's Measure options and the mosaic rule, used as any
+            // frame's list, and written nowhere.
+            let (fits, whole, facts) = match ref_idx {
+                Some(i) => {
+                    let list = frame_list(&fits_root, &ref_file, left_out.as_deref())?;
+                    (list.fits, list.whole, sources.get(&files[i]).cloned())
+                }
+                None => {
+                    let (fits, whole) = measure_outside_the_stack(ctx, cfg, &ref_file)?;
+                    let facts = match read_frame_facts(&ref_file) {
+                        Ok(facts) => Some(facts),
+                        Err(e) => {
+                            tracing::warn!(path = %ref_file.display(), error = %format!("{e:#}"), "register: the reference's header could not be read; no pixel scale");
+                            None
+                        }
+                    };
+                    (fits, whole, facts)
+                }
+            };
+            let target = Target::new(ref_file, ref_idx, &fits, whole, facts.as_ref(), cfg)?;
+            let n = members_on(&finished, ref_idx).len();
+            if n == 0 {
+                refuse!("no frame is included under this config; there is nothing to register");
+            }
+            let registrations = align(&finished, &target, (0, n + copies(n)))?;
+            (target, registrations, n)
         }
         ReferenceChoice::Auto => {
-            let fits_root = finished.fits_root(ctx.work_dir);
-            let idx = pick_auto(&finished.frames, defers_weight_gate(cfg.measurement.weight_mode), &|i| usable_list(&fits_root, &files[i], cfg))?;
-            (files[idx].clone(), false, Some(idx))
-        }
-    };
-    // Why Measure left a pinned reference out, before the pin keeps it: a missing list is then told with that reason.
-    let left_out: Option<String> = ref_idx
-        .filter(|_| pinned)
-        .map(|i| &finished.frames[i])
-        .filter(|f| !f.included)
-        .map(|f| f.reason.clone().unwrap_or_else(|| "excluded".to_string()));
-    // A named reference that the selection left out stays in the stack, as a manual pin does in Athenaeum.
-    keep_named_reference(ctx, &mut finished, ref_idx.filter(|_| pinned).map(|i| files[i].as_path()))?;
-    // Every frame's stars come from its stored star list (spec 5.3), the reference's too when it is a frame of the stack.
-    // A reference outside the stack has no list in the working folder and supplies stars and grid only (P2-R3): it is
-    // measured on the fly with the stack's Measure options and the mosaic rule, used as any frame's list, and written
-    // nowhere.
-    let fits_root = finished.fits_root(ctx.work_dir);
-    let (ref_fits, ref_whole) = match ref_idx {
-        Some(_) => {
-            let list = frame_list(&fits_root, &ref_file, left_out.as_deref())?;
-            (list.fits, list.whole)
-        }
-        None => measure_outside_the_stack(ctx, cfg, &ref_file)?,
-    };
-    let ref_stars: ReferenceStars = reference_stars(&ref_file, &cfg.registration, &ref_fits, ref_whole).map_err(|e| {
-        tracing::warn!(path = %ref_file.display(), error = %e, "register: the reference's header could not be read");
-        anyhow!("reference stars failed for {}: {e}", ref_file.display())
-    })?;
-    let (ref_w, ref_h) = (ref_stars.width, ref_stars.height);
-    let ref_facts: Option<FrameFacts> = match ref_idx {
-        Some(i) => sources.get(&files[i]).cloned(),
-        None => match read_frame_facts(&ref_file) {
-            Ok(facts) => Some(facts),
-            Err(e) => {
-                tracing::warn!(path = %ref_file.display(), error = %format!("{e:#}"), "register: the reference's header could not be read; no pixel scale");
-                None
+            let psf_family = defers_weight_gate(cfg.measurement.weight_mode);
+            let (ranking, could) = rank_auto(&finished.frames, psf_family, &|i| usable_list(&fits_root, &files[i], cfg))?;
+            let n = members_on(&finished, None).len();
+            let mut steps = 0usize;
+            let settled = settle_reference(&ranking, &could, |i| -> Result<_> {
+                let list = frame_list(&fits_root, &files[i], None)?;
+                let target = Target::new(files[i].clone(), Some(i), &list.fits, list.whole, sources.get(&files[i]), cfg)?;
+                let registrations = align(&finished, &target, (steps, steps + n + copies(n)))?;
+                steps += n;
+                let registered = registrations.iter().map(|r| matches!(r, Some(Ok(r)) if r.outcome.is_ok())).collect();
+                Ok((registered, (target, registrations)))
+            })?
+            .ok_or_else(|| anyhow!("no frame can be the reference"))?;
+            if let Some(note) = settled.note(|i| file_name_of(&files[i])) {
+                tracing::info!(
+                    from = %files[settled.tries[0].0].display(),
+                    to = %files[settled.reference].display(),
+                    registered_before = settled.tries[0].1,
+                    registered = settled.registered_on(settled.reference),
+                    others = settled.others,
+                    tries = settled.tries.len(),
+                    "reference settled by what registers on it"
+                );
+                warn_user(ctx, &note);
             }
-        },
+            let (target, registrations) = settled.pass;
+            (target, registrations, steps)
+        }
     };
-    let ref_scale = ref_facts.as_ref().and_then(|s| header_pixel_scale_arcsec(s.xpixsz_um, s.focallen_mm));
-
-    // The frames to register: the included ones, and the reference when it is a frame.
-    let members: Vec<usize> = (0..files.len()).filter(|&i| finished.frames[i].included || Some(i) == ref_idx).collect();
-    if members.is_empty() {
-        refuse!("no frame is included under this config; there is nothing to register");
-    }
+    let ref_idx = target.idx;
+    let members = members_on(&finished, ref_idx);
+    let (ref_w, ref_h) = (target.stars.width, target.stars.height);
     let included = finished.frames.iter().filter(|f| f.included).count();
     if included < 3 {
         let message = format!(
@@ -490,10 +539,10 @@ fn run(
     let concurrency = usize::try_from(ctx.memory_budget_bytes / working_set.max(1)).unwrap_or(usize::MAX).clamp(1, ctx.pool.current_num_threads().max(1));
 
     // The cards every registered frame shares.
-    let reference_header = if write_registered_files { header_cards(&ref_file)? } else { Vec::new() };
+    let reference_header = if write_registered_files { header_cards(&target.file)? } else { Vec::new() };
     let reference_wcs: Vec<Card> = reference_header.iter().filter(|c| is_wcs(&c.keyword)).cloned().collect();
     let reference_roworder: Option<Card> = reference_header.iter().find(|c| c.keyword == "ROWORDER").cloned();
-    let reference_name = file_name_of(&ref_file);
+    let reference_name = file_name_of(&target.file);
     let cfg_hash = config_hash(cfg);
 
     let final_dir = register_dir(work);
@@ -501,52 +550,17 @@ fn run(
     remove_dir_if_present(&part_dir)?;
     std::fs::create_dir_all(&part_dir).with_context(|| format!("cannot create {}", part_dir.display()))?;
     let built = (|| -> Result<(TransformsReport, WeightsReport, Vec<PathBuf>)> {
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        let total = members.len();
-        let results = fan_out(ctx, members.len(), concurrency, |k| {
-            let i = members[k];
-            let f = &finished.frames[i];
-            let outcome = register_one(
-                ctx,
-                cfg,
-                &fits_root,
-                &ref_stars,
-                ref_scale,
-                &sources,
-                f,
-                Some(i) == ref_idx,
-                write_registered_files.then(|| RegisteredOut {
-                    dir: part_dir.join(REGISTERED_DIR),
-                    wcs: &reference_wcs,
-                    roworder: reference_roworder.as_ref(),
-                    reference_name: reference_name.as_str(),
-                    cfg_hash: cfg_hash.as_str(),
-                }),
-            );
-            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            ctx.progress.step("register", n, total);
-            outcome
-        });
-        ctx.check_cancelled()?;
-
-        let mut transforms = TransformsReport::new(ref_file.clone(), cfg.clone(), recorded_versions());
+        let mut transforms = TransformsReport::new(target.file.clone(), cfg.clone(), recorded_versions());
         transforms.reference_pinned = pinned;
-        let mut by_frame: std::collections::BTreeMap<usize, Outcome> = std::collections::BTreeMap::new();
-        for (k, res) in results.into_iter().enumerate() {
-            by_frame.insert(members[k], res.ok_or_else(|| anyhow!("cancelled"))?);
-        }
         let mut registered: Vec<PathBuf> = Vec::new();
         let mut inlier_rows: Vec<(i64, usize)> = Vec::new();
         for (i, f) in finished.frames.iter().enumerate() {
-            let Some(outcome) = by_frame.remove(&i) else {
+            let Some(registration) = registrations[i].take() else {
                 let why = f.reason.clone().unwrap_or_else(|| "excluded".to_string());
                 transforms.frames.push(unmapped_row(&f.file, format!("{NOT_REGISTERED}: {why}")));
                 continue;
             };
-            if let Some(e) = outcome.write_error {
-                bail!("{}: {e}", f.file.display());
-            }
-            match outcome.registration.and_then(|r| r.outcome.map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))) {
+            match registration.and_then(|r| r.outcome.map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))) {
                 Ok(alignment) => {
                     for note in &alignment.warnings {
                         warn_user(ctx, &format!("{}: {note}", f.file.display()));
@@ -581,6 +595,29 @@ fn run(
             }
         }
 
+        if write_registered_files {
+            let to = RegisteredOut {
+                dir: part_dir.join(REGISTERED_DIR),
+                wcs: &reference_wcs,
+                roworder: reference_roworder.as_ref(),
+                reference_name: reference_name.as_str(),
+                cfg_hash: cfg_hash.as_str(),
+            };
+            let rows: Vec<&TransformFrame> = transforms.frames.iter().filter(|t| t.ok).collect();
+            let done = std::sync::atomic::AtomicUsize::new(steps);
+            let total = steps + rows.len();
+            let written = fan_out(ctx, rows.len(), concurrency, |k| {
+                let out = write_registered_copy(rows[k], &to, ref_w, ref_h, cfg);
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                ctx.progress.step("register", n, total);
+                out
+            });
+            ctx.check_cancelled()?;
+            for (row, res) in rows.iter().zip(written) {
+                res.ok_or_else(|| anyhow!("cancelled"))?.with_context(|| format!("{}: cannot write the registered frame", row.file.display()))?;
+            }
+        }
+
         let weights = weigh(ctx, finished.clone(), &transforms, &sources, cfg)?;
         transforms.write(&part_dir.join(TRANSFORMS_FILE))?;
         weights.write(&part_dir.join(WEIGHTS_FILE))?;
@@ -611,50 +648,44 @@ fn run(
     Ok(RegisterReport { transforms, weights, registered })
 }
 
-/// Registers one frame: its stars (its stored star list), the alignment onto the
-/// reference, and its registered copy when asked. The reference itself gets the identity.
-#[allow(clippy::too_many_arguments)]
-fn register_one(
+/// The frames registered onto a reference: the included ones, and the reference `ref_idx` when it is a frame.
+fn members_on(report: &MeasureReport, ref_idx: Option<usize>) -> Vec<usize> {
+    (0..report.frames.len()).filter(|&i| report.frames[i].included || Some(i) == ref_idx).collect()
+}
+
+/// Registers one frame: its stars (its stored star list) and the alignment onto the reference. The reference itself gets
+/// the identity. No pixel is read.
+fn align_one(
     ctx: &Ctx<'_>,
     cfg: &AlgorithmConfig,
     fits_root: &Path,
-    ref_stars: &ReferenceStars,
-    ref_scale: Option<f64>,
+    target: &Target,
     sources: &FrameMap<FrameFacts>,
     frame: &MeasureFrame,
     is_reference: bool,
-    registered_out: Option<RegisteredOut<'_>>,
-) -> Outcome {
-    let registration = if is_reference {
-        Ok(identity_registration(ref_stars))
-    } else {
-        (|| {
-            let facts = sources.get(&frame.file);
-            let frame_scale = facts.and_then(|s| header_pixel_scale_arcsec(s.xpixsz_um, s.focallen_mm));
-            // The gate and the order of Athenaeum's `registration_gate_and_hint`, with no plate-solve hint.
-            let gate = scale_gate_for(frame_scale, ref_scale);
-            let policy = if ratio_wants_seed(scale_ratio_for(frame_scale, ref_scale)) { SeedPolicy::WcsFirst } else { SeedPolicy::QuadFirst };
-            let list = frame_list(fits_root, &frame.file, None).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
-            let detected = detect_frame_stars(&frame.file, &cfg.registration, &list.fits, list.whole)
-                .map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
-            if ctx.check_cancelled().is_err() {
-                return Err("registration cancelled".to_string());
-            }
-            Ok(register_detected(ref_stars, &detected, &cfg.registration, None, policy, gate))
-        })()
-    };
-    let mut write_error = None;
-    if let (Ok(reg), Some(to)) = (&registration, registered_out) {
-        if let Ok(alignment) = &reg.outcome {
-            let out = to.dir.join(format!("{}.fits", frame_stem(&frame.file)));
-            let written = registered_cards(&frame.file, &to)
-                .and_then(|cards| write_registered(&frame.file, &alignment.map, ref_stars.width, ref_stars.height, cfg, &cards, &out));
-            if let Err(e) = written {
-                write_error = Some(format!("cannot write the registered frame: {e:#}"));
-            }
-        }
+) -> Registered {
+    if is_reference {
+        return Ok(identity_registration(&target.stars));
     }
-    Outcome { registration, write_error }
+    let facts = sources.get(&frame.file);
+    let frame_scale = facts.and_then(|s| header_pixel_scale_arcsec(s.xpixsz_um, s.focallen_mm));
+    // The gate and the order of Athenaeum's `registration_gate_and_hint`, with no plate-solve hint.
+    let gate = scale_gate_for(frame_scale, target.scale);
+    let policy = if ratio_wants_seed(scale_ratio_for(frame_scale, target.scale)) { SeedPolicy::WcsFirst } else { SeedPolicy::QuadFirst };
+    let list = frame_list(fits_root, &frame.file, None).map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
+    let detected = detect_frame_stars(&frame.file, &cfg.registration, &list.fits, list.whole)
+        .map_err(|e| format!("{REGISTRATION_FAILED}: {e}"))?;
+    if ctx.check_cancelled().is_err() {
+        return Err("registration cancelled".to_string());
+    }
+    Ok(register_detected(&target.stars, &detected, &cfg.registration, None, policy, gate))
+}
+
+/// Writes the registered copy of one aligned frame (`row`, an [`aligned_row`]).
+fn write_registered_copy(row: &TransformFrame, to: &RegisteredOut<'_>, ref_w: usize, ref_h: usize, cfg: &AlgorithmConfig) -> Result<()> {
+    let map = row.map.as_ref().ok_or_else(|| anyhow!("no transform"))?;
+    let out = to.dir.join(format!("{}.fits", frame_stem(&row.file)));
+    write_registered(&row.file, map, ref_w, ref_h, cfg, &registered_cards(&row.file, to)?, &out)
 }
 
 /// Removes a folder a failed run left, when there is one.
@@ -678,6 +709,11 @@ fn remove_part(dir: &Path) {
 mod tests {
     use super::*;
     use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+
+    /// The frame tried first.
+    fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {
+        rank_auto(frames, psf_family, usable).map(|(ranking, _)| ranking[0])
+    }
 
     fn row(id: usize, stars: f64) -> MeasureFrame {
         MeasureFrame {
