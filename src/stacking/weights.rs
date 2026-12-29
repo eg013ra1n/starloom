@@ -395,6 +395,12 @@ pub struct SelectionConfig {
     /// long-axis FWHM less its short-axis FWHM, the shape voters' median, `ChannelMeasurement::elongation_px`); range
     /// 0.1 to 20 px; `None` = no limit (the default). A stored config without the field reads `None`.
     pub max_elongation_px: Option<f64>,
+    /// Exclude a frame whose stars have a second image or a tail beside them that holds more than this share of the light
+    /// (`ChannelMeasurement::second_image_light`: the guiding jumped); range 0.01 to 0.5; `None` = no limit (the default).
+    /// It is judged with the gross bars ([`GrossFault::SecondImage`]). Analysis calls a frame trailed above 0.06
+    /// ([`TRAIL_SECOND_IMAGE`]). Set or not, a frame over that figure is no automatic reference while another frame can be
+    /// ([`reference_eligible`]). A stored config without the field reads `None`.
+    pub max_second_image_light: Option<f64>,
     /// A frame whose registration failed is dropped from its group. Read by the run orchestration, not by
     /// [`select_frames`] — this stage has no registration outcome to check, so the field is carried here only so a
     /// stored config round-trips.
@@ -402,8 +408,7 @@ pub struct SelectionConfig {
     /// The gross trail bar's streak share: a frame of at least [`GROSS_TRAIL_MIN_JUDGED`] judged seeds is grossly
     /// trailed when more than this share of them are streaks (`ChannelMeasurement::streak_share`) and the streaks
     /// cover more than [`Self::streak_cover`] of the field. Range 0.25 to 0.75; default 0.40 (measured on real
-    /// frames: a trailed one read 0.465, the usable ones 0.30 at most). `None` = no frame is dropped as trailed: neither
-    /// for its streaks nor for a second image beside every star ([`GrossFault::SecondImage`], which has no setting).
+    /// frames: a trailed one read 0.465, the usable ones 0.30 at most). `None` = no frame is dropped for its streaks.
     pub max_streak_share: Option<f64>,
     /// The gross trail bar's cover: the share of the field's area (of the 8 × 8 equal cells, all 64 counted) where
     /// the streaks are the majority and not all on one straight line (`ChannelMeasurement::streak_cover`),
@@ -428,6 +433,7 @@ impl Default for SelectionConfig {
             max_eccentricity: None,
             min_stars: None,
             max_elongation_px: None,
+            max_second_image_light: None,
             exclude_on_registration_failure: true,
             max_streak_share: Some(DEFAULT_MAX_STREAK_SHARE),
             streak_cover: DEFAULT_STREAK_COVER,
@@ -476,11 +482,13 @@ pub enum GrossFault {
         /// The streak cover.
         cover: f64,
     },
-    /// A second spot or a tail beside every star holds more of the light than Analysis' own limit
-    /// ([`TRAIL_SECOND_IMAGE`]): the guiding jumped.
+    /// A second spot or a tail beside every star holds more of the light than
+    /// [`SelectionConfig::max_second_image_light`]: the guiding jumped.
     SecondImage {
         /// Its share of the light.
         light: f64,
+        /// The bar it is over.
+        bar: f64,
     },
     /// More than [`SelectionConfig::max_ring_share`] of the ring-tested stars are rings.
     Defocused {
@@ -500,8 +508,8 @@ impl GrossFault {
             GrossFault::Trailed { share, judged, cover } => {
                 format!("{TRAILED_REASON_PREFIX}streaks {share:.2} of {judged} judged stars, over {cover:.2} of the field")
             }
-            GrossFault::SecondImage { light } => {
-                let (light, bar) = value_above_bar(light, TRAIL_SECOND_IMAGE);
+            GrossFault::SecondImage { light, bar } => {
+                let (light, bar) = value_above_bar(light, bar);
                 format!("{TRAILED_REASON_PREFIX}a second image or a tail beside every star holds {light} of the light, above {bar}")
             }
             GrossFault::Defocused { rings, tested } => format!("{DEFOCUSED_REASON_PREFIX}{rings} of {tested} tested stars are rings"),
@@ -518,15 +526,20 @@ pub fn is_gross_reason(reason: &str) -> bool {
 /// (`TRAIL_SECOND_IMAGE`): the guiding jumped. `None` at or under the limit, for a payload without the figure, and for a
 /// frame of fewer than [`GROSS_TRAIL_MIN_JUDGED`] judged seeds. `judged` counts the seeds whose fit was tried, not the
 /// stars the figure was read from (10 to 200 voters), so the floor says that the field is not a sparse one, where chance
-/// neighbours can pass for a second image; it does not count readings. The one condition of the gross bar
-/// ([`gross_fault`]) and of the reference pick ([`reference_eligible`]).
+/// neighbours can pass for a second image; it does not count readings. The condition of the reference pick
+/// ([`reference_eligible`]), whatever [`SelectionConfig::max_second_image_light`] says.
 pub fn second_image_over_limit(m: &FrameMeasurement) -> Option<f64> {
+    second_image_over(m, TRAIL_SECOND_IMAGE)
+}
+
+/// The second image's share of the light when it is over `bar`, with [`second_image_over_limit`]'s floor of judged seeds.
+fn second_image_over(m: &FrameMeasurement, bar: f64) -> Option<f64> {
     let c = m.channels.first()?;
-    c.second_image_light.filter(|&light| c.judged >= GROSS_TRAIL_MIN_JUDGED && light > TRAIL_SECOND_IMAGE)
+    c.second_image_light.filter(|&light| c.judged >= GROSS_TRAIL_MIN_JUDGED && light > bar)
 }
 
 /// The gross bar the frame's own Measure fails under `cfg`: streaks first, then a second image beside every star, then
-/// rings; `None` when it fails none, when a bar is off (`max_streak_share` switches the first two), and when the frame
+/// rings; `None` when it fails none, when a bar is off (the second image's is by default), and when the frame
 /// has too few judged seeds ([`GROSS_TRAIL_MIN_JUDGED`], both) or ring-tested stars ([`GROSS_DEFOCUS_MIN_TESTED`]) for
 /// it. The facts are the frame's one list's, equal on every channel: the first channel's are read. No bar compares a
 /// frame with its group.
@@ -537,10 +550,10 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
             return Some(GrossFault::Trailed { share, judged: c.judged, cover: c.streak_cover });
         }
     }
-    // Analysis' own limit, not a setting: the trail bar's switch turns it off, since such a frame is a trailed one there
-    // too. The floor is the trail bar's as well, on the seeds whose fit was tried, not on the voters the figure is read from.
-    if let (Some(_), Some(light)) = (cfg.max_streak_share, second_image_over_limit(m)) {
-        return Some(GrossFault::SecondImage { light });
+    if let Some(bar) = cfg.max_second_image_light {
+        if let Some(light) = second_image_over(m, bar) {
+            return Some(GrossFault::SecondImage { light, bar });
+        }
     }
     if let (Some(max), Some(rings), Some(tested)) = (cfg.max_ring_share, c.rings, c.ring_tested) {
         if tested >= GROSS_DEFOCUS_MIN_TESTED && f64::from(rings) > max * f64::from(tested) {
@@ -559,7 +572,7 @@ pub fn gross_fault(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<GrossF
 pub enum DropKind {
     /// The gross trail bar ([`SelectionConfig::max_streak_share`]).
     Trailed,
-    /// A second image or a tail beside every star ([`GrossFault::SecondImage`]); off with the trail bar.
+    /// A second image or a tail beside every star ([`SelectionConfig::max_second_image_light`]).
     SecondImage,
     /// The gross defocus bar ([`SelectionConfig::max_ring_share`]).
     Defocused,
@@ -597,9 +610,8 @@ pub struct FrameDrop {
     /// eccentricity, the elongation in px, the weighted star count; `None` for [`DropKind::NotMeasured`] (the figure is
     /// absent).
     pub value: Option<f64>,
-    /// The bar the figure crossed: [`SelectionConfig::max_streak_share`], [`TRAIL_SECOND_IMAGE`],
-    /// [`SelectionConfig::max_ring_share`], the cap or
-    /// the floor; the cap's own value for [`DropKind::NotMeasured`] (a set cap met an absent figure).
+    /// The bar the figure crossed: [`SelectionConfig::max_streak_share`], [`SelectionConfig::max_second_image_light`],
+    /// [`SelectionConfig::max_ring_share`], the cap or the floor; the cap's own value for [`DropKind::NotMeasured`] (a set cap met an absent figure).
     pub bar: Option<f64>,
     /// The exact reason text ([`Self::reason`]): it names facts the two figures above do not (the judged seeds and the
     /// cover of a trail, the rings and tested stars of a defocus, the rounded count of a star floor).
@@ -623,8 +635,8 @@ fn gross_drop(m: &FrameMeasurement, cfg: &SelectionConfig) -> Option<FrameDrop> 
         fault @ GrossFault::Trailed { share, .. } => {
             FrameDrop::of(DropKind::Trailed, Some(share), cfg.max_streak_share, fault.reason())
         }
-        fault @ GrossFault::SecondImage { light } => {
-            FrameDrop::of(DropKind::SecondImage, Some(light), Some(TRAIL_SECOND_IMAGE), fault.reason())
+        fault @ GrossFault::SecondImage { light, bar } => {
+            FrameDrop::of(DropKind::SecondImage, Some(light), Some(bar), fault.reason())
         }
         fault @ GrossFault::Defocused { rings, tested } => {
             FrameDrop::of(DropKind::Defocused, Some(f64::from(rings) / f64::from(tested)), cfg.max_ring_share, fault.reason())
@@ -826,7 +838,7 @@ pub fn pick_eligible(measurements: &[&FrameMeasurement], admissible: &[bool], ps
 
 /// Which frames an automatic reference pick may choose among: the one rule of Athenaeum's run and of the CLI's `register`.
 /// A frame over the second-image limit ([`second_image_over_limit`]) stays admissible only when every admissible frame
-/// is over it, under every weight mode and whether the gross bar is off or a keep waived it: the others do not register on
+/// is over it, under every weight mode and whether or not the selection drops such frames: the others do not register on
 /// such a frame, and its second images raise its weight, so the ranking would choose it. Then the measured preference
 /// ([`pick_eligible`]) over what is left. A preference, never an exclusion: a group with an admissible frame keeps one. A
 /// reference named by hand is no pick and is not read here; nor are the LN members, the anchor and the best sub, which
@@ -1571,11 +1583,11 @@ mod tests {
         assert_eq!(second_image_over_limit(&o), Some(0.162));
     }
 
-    /// Athenaeum #161: a frame whose guiding jumped is dropped over Analysis' own limit, never at it, under every weight
-    /// mode, with its own reason and figures; it sets no maximum, though its raw weight is the group's largest (the second
-    /// images count as stars), so it is no candidate for the reference either. The trail bar's `None` and a keep waive it.
+    /// Athenaeum #161: a frame whose guiding jumped stays in by default. With the bar set it is dropped over it, never at it,
+    /// under every weight mode, with its own reason and figures, and sets no maximum, though its raw weight is the group's
+    /// largest (the second images count as stars). The trail bar's `None` changes nothing; a keep waives it.
     #[test]
-    fn a_second_image_over_the_limit_of_analysis_drops_the_frame() {
+    fn a_second_image_drops_the_frame_only_over_a_bar_that_is_set() {
         let ok = |w: f64| with_facts(meas(&[w], 3.0, 0.1, 400, 5.0), 347, 0.02, 0.0, 0, 30);
         let ms = [
             ok(1.0),
@@ -1584,7 +1596,12 @@ mod tests {
             with_second_image(ok(0.9), Some(0.002)),
         ];
         let inputs: Vec<_> = ms.iter().map(input).collect();
-        let cfg = SelectionConfig::default();
+        let default = SelectionConfig::default();
+        assert_eq!(default.max_second_image_light, None);
+        assert_eq!(ms.iter().map(|m| measurement_drop(m, &default)).collect::<Vec<_>>(), vec![None; 4], "off by default");
+        let w = compute_group_weights(&inputs, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 4], &default);
+        assert_eq!(select_frames_deferring_weight_gate(&inputs, &w, &[false; 4], &default), vec![None; 4]);
+        let cfg = SelectionConfig { max_second_image_light: Some(TRAIL_SECOND_IMAGE), ..default };
         for mode in [WeightMode::PsfSignalWeight, WeightMode::PsfSnr, WeightMode::Noise, WeightMode::None] {
             let w = compute_group_weights(&inputs, mode, &FormulaWeights::default(), &[false; 4], &cfg);
             assert_eq!((w[0].normalized_mean, w[1].normalized_mean), (1.0, 0.0), "{mode:?}");
@@ -1595,6 +1612,11 @@ mod tests {
         }
         let drop = measurement_drop(&ms[1], &cfg).unwrap();
         assert_eq!((drop.kind, drop.value, drop.bar), (DropKind::SecondImage, Some(0.162), Some(TRAIL_SECOND_IMAGE)));
+        // the bar is the user's: a lower one drops the frame at 0.06, a higher one keeps the frame at 0.162
+        let at = |bar: f64| SelectionConfig { max_second_image_light: Some(bar), ..default };
+        let drop = measurement_drop(&ms[2], &at(0.05)).unwrap();
+        assert_eq!((drop.value, drop.bar), (Some(TRAIL_SECOND_IMAGE), Some(0.05)));
+        assert_eq!(measurement_drop(&ms[1], &at(0.2)), None);
         // just over the limit the two figures still read apart
         let near = measurement_drop(&with_second_image(ok(1.0), Some(0.0604)), &cfg).unwrap();
         assert!(near.text.ends_with("holds 0.0604 of the light, above 0.0600"), "{}", near.text);
@@ -1602,14 +1624,14 @@ mod tests {
         let mut both = with_second_image(with_facts(ok(1.0), 347, 0.694, 0.92, 18, 30), Some(0.4));
         assert!(matches!(gross_fault(&both, &cfg), Some(GrossFault::Trailed { .. })));
         both.channels[0].streak_share = Some(0.1);
-        assert_eq!(gross_fault(&both, &cfg), Some(GrossFault::SecondImage { light: 0.4 }));
+        assert_eq!(gross_fault(&both, &cfg), Some(GrossFault::SecondImage { light: 0.4, bar: TRAIL_SECOND_IMAGE }));
         // too few stars to tell a second image from chance neighbours: the trail bar's floor
         let mut sparse = ms[1].clone();
         sparse.channels[0].judged = GROSS_TRAIL_MIN_JUDGED - 1;
         assert_eq!(gross_fault(&sparse, &cfg), None);
-        // off with the trail bar; waived by a keep
-        let off = SelectionConfig { max_streak_share: None, ..cfg };
-        assert_eq!(gross_fault(&ms[1], &off), None);
+        // the trail bar's switch is not this one's; waived by a keep
+        let no_streaks = SelectionConfig { max_streak_share: None, ..cfg };
+        assert!(matches!(gross_fault(&ms[1], &no_streaks), Some(GrossFault::SecondImage { .. })));
         let keep = [input(&ms[0]), WeightInput { kept: true, ..input(&ms[1]) }];
         let w = compute_group_weights(&keep, WeightMode::PsfSignalWeight, &FormulaWeights::default(), &[false; 2], &cfg);
         assert_eq!(select_frames_deferring_weight_gate(&keep, &w, &[false; 2], &cfg), vec![None; 2]);
@@ -1910,6 +1932,7 @@ mod tests {
             SelectionConfig { max_fwhm_px: Some(4.0), max_eccentricity: Some(0.5), max_elongation_px: Some(1.0), min_stars: Some(50), ..Default::default() },
             SelectionConfig { min_stars: Some(1501), ..Default::default() },
             SelectionConfig { max_streak_share: None, max_ring_share: None, max_elongation_px: Some(1.0), ..Default::default() },
+            SelectionConfig { max_second_image_light: Some(TRAIL_SECOND_IMAGE), ..Default::default() },
         ];
         for cfg in &cfgs {
             for psf in [false, true] {
@@ -2060,11 +2083,15 @@ mod tests {
         assert_eq!(w4, plain);
     }
 
-    /// Athenaeum #29 part 2: a stored selection without the elongation cap reads `None`; a stored value round-trips.
+    /// Athenaeum #29 part 2 and #161: a stored selection without the elongation cap or the second-image bar reads `None`; a
+    /// stored value round-trips.
     #[test]
     fn a_stored_selection_without_the_elongation_cap_reads_none() {
         let old = r#"{"minWeightFraction":0.1,"maxFwhmPx":null}"#;
-        assert_eq!(serde_json::from_str::<SelectionConfig>(old).unwrap().max_elongation_px, None);
+        let old: SelectionConfig = serde_json::from_str(old).unwrap();
+        assert_eq!((old.max_elongation_px, old.max_second_image_light), (None, None));
+        let cfg: SelectionConfig = serde_json::from_str(r#"{"maxSecondImageLight":0.06}"#).unwrap();
+        assert_eq!(cfg.max_second_image_light, Some(0.06));
         let cfg: SelectionConfig = serde_json::from_str(r#"{"maxElongationPx":1.5}"#).unwrap();
         assert_eq!(cfg.max_elongation_px, Some(1.5));
         assert_eq!(serde_json::from_str::<SelectionConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(), cfg);

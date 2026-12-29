@@ -1383,19 +1383,21 @@ mod tests {
         (d, w, h)
     }
 
-    /// Athenaeum #161: Measure carries the light of a second image beside every star, and the gross bar reads it. Drawn
-    /// fields of 150 round stars, each with a second image 20 px away that holds the given share of the light: 3 and 6 %
-    /// drop no frame, 10 and 30 % drop it with the bar's own reason.
+    /// Athenaeum #161: Measure carries the light of a second image beside every star, and the gross bar, when it is set to
+    /// Analysis' limit, reads it. Drawn fields of 150 round stars, each with a second image 20 px away that holds the given
+    /// share of the light: 3 and 6 % drop no frame, 10 and 30 % drop it.
     #[test]
     fn a_second_image_beside_every_star_is_carried_and_dropped_over_the_bar() {
         use crate::stacking::weights::{gross_fault, GrossFault, SelectionConfig};
+        let on = SelectionConfig { max_second_image_light: Some(0.06), ..Default::default() };
         for (share, dropped) in [(0.0, false), (0.03, false), (0.06, false), (0.10, true), (0.30, true)] {
             let (data, w, h) = second_image_field(share, |_| true);
             let opts = MeasureOptions::for_test(9000);
             let mono = as_frame(&measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement, w, h);
             let light = mono.channels[0].second_image_light;
-            match gross_fault(&mono, &SelectionConfig::default()) {
-                Some(GrossFault::SecondImage { light: l }) => {
+            assert_eq!(gross_fault(&mono, &SelectionConfig::default()), None, "{share}: off by default");
+            match gross_fault(&mono, &on) {
+                Some(GrossFault::SecondImage { light: l, .. }) => {
                     assert!(dropped, "{share}: dropped at {l}");
                     assert_eq!(Some(l), light);
                     assert!((l - share).abs() < 0.25 * share, "{share} reads {l}");
@@ -1410,6 +1412,7 @@ mod tests {
     #[test]
     fn doubled_stars_here_and_there_and_a_satellite_drop_no_frame() {
         use crate::stacking::weights::{gross_fault, SelectionConfig};
+        let on = SelectionConfig { max_second_image_light: Some(0.06), ..Default::default() };
         let opts = MeasureOptions::for_test(9000);
         let some = second_image_field(0.30, |k| k % 5 == 0);
         let mut satellite = second_image_field(0.0, |_| false);
@@ -1427,7 +1430,7 @@ mod tests {
         for (what, (data, w, h)) in [("a double here and there", some), ("a satellite", satellite)] {
             let m = as_frame(&measure_planes(&[&data], w, h, &opts, sm::PixelNoise::White, None)[0].measurement, w, h);
             assert!(m.is_measured(), "premise: {what}");
-            assert_eq!(gross_fault(&m, &SelectionConfig::default()), None, "{what}: {:?}", m.channels[0].second_image_light);
+            assert_eq!(gross_fault(&m, &on), None, "{what}: {:?}", m.channels[0].second_image_light);
         }
     }
 

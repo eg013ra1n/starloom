@@ -7,29 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Breaking
+**What you gain.** Groups that fell apart because the automatic reference was a frame whose guiding had jumped now stack: of 14
+frames of M 51 one was left, and now 12 are. You can also have such frames left out.
 
-- `GrossFault` and `DropKind` have a new variant, `SecondImage`: a `match` over either needs it.
-- `ChannelMeasurement` has a new field, `second_image_light` (`None` where the figure was not measured): a struct literal
-  needs it.
+**What breaks.** For the command: nothing to change; run `measure` again on a working folder of 0.5.0, and the steps after it.
+For the library:
+
+| Changed | Now |
+| ---- | ---- |
+| `SelectionConfig` | a new field, `max_second_image_light` (`None` by default): a struct literal without `..Default::default()` needs it |
+| `GrossFault`, `DropKind` | a new variant, `SecondImage`: a `match` over either needs it |
+| `ChannelMeasurement` | a new field, `second_image_light` (`None` where the figure was not measured) |
 
 ### Added
 
-- **A frame whose guiding jumped is left out of the stack** (Athenaeum issue #161). Each of its stars has a tail or stands
-  twice; when that second image holds more than 6 % of the light (`star_measure::verdict::TRAIL_SECOND_IMAGE`, the limit of
-  rustafits' own verdict), `measure` drops the frame with the reason `trailed: a second image or a tail beside every star
-  holds 0.16 of the light, above 0.06`. A frame of fewer than 100 judged seeds (detections whose fit was tried) is not
-  judged by it. Its second images counted as stars and raised its weight, so it was often picked as the reference, and the
-  sound frames then failed to register: of 14 frames of M 51 one was left, and 12 are stacked now.
-  `selection.maxStreakShare` set to `null` turns the check off with the streak check.
-- **Such a frame is not the automatic reference while another frame can be**, with the check off too and in every weight
-  mode. When every frame jumped, the best of them is. A reference named with `--reference FILE` is taken as it is. In the
-  library: `weights::reference_eligible` and `weights::second_image_over_limit`.
+- **`register --reference auto` avoids a frame whose guiding jumped** (Athenaeum issue #161). Each of its stars stands twice or
+  has a tail, and the second image holds more than 6 % of the light (`star_measure::verdict::TRAIL_SECOND_IMAGE`, the limit at
+  which rustafits calls a frame trailed). The second images counted as stars and raised the frame's weight, so it was often
+  picked as the reference, and the sound frames then did not register. Now it is picked only when every frame that could be
+  the reference jumped, in every weight mode. A reference named with `--reference FILE` is taken as it is. In the library:
+  `weights::reference_eligible` and `weights::second_image_over_limit`.
+- **`selection.maxSecondImageLight` leaves such frames out of the stack.** Off by default (`null`), 0.01 to 0.5: `measure`
+  drops a frame whose second image holds more than this share of the light, with the reason `trailed: a second image or a
+  tail beside every star holds 0.16 of the light, above 0.06`.
+- Neither judges a frame of fewer than 100 judged seeds (detections whose fit was tried).
 
 ### Changed
 
-- `MEASURE_STAGE_VERSION` 13: a measured channel carries the light of the second image. No other figure moves. Run
-  `measure` again on a working folder of 0.5.0.
+- `MEASURE_STAGE_VERSION` 13: a measured channel carries the light of the second image. No other figure moves.
 
 ## [0.5.0] — 2026-12-29
 

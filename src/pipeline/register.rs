@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(pick_auto(&frames, true, &|_| true).unwrap(), 1);
     }
 
-    /// Athenaeum issue #161: a frame whose guiding jumped, kept or with the bar off (included either way), is not the
+    /// Athenaeum issue #161: a frame whose guiding jumped, in the stack by default or kept, is not the
     /// automatic reference though it weighs the most; when every frame jumped, the best of them is.
     #[test]
     fn a_frame_whose_guiding_jumped_is_no_automatic_reference() {

@@ -191,9 +191,37 @@ Every FITS or XISF file the command writes says what made it. It carries `SLM_VE
 - **A star that votes** is one the fit measured well: not clipped by the sensor and bright enough over the noise. The figures of a frame are read from the voters.
 - **A frame with fewer than ten voters is not measured.** `measure.json` holds `null` and the CSV empty cells for its FWHM and eccentricity. It is not left out for that alone: under the PSF weights it is weighed by the stars it kept, and the 5 % floor (`selection.minWeightFraction`) judges it like any frame. A frame with no fitted star weighs 0 and leaves with the reason "weight 0: no PSF signal". A cap you set on the FWHM, the eccentricity or the elongation drops it as "not measured".
 - **A grossly trailed or defocused frame is dropped**, whatever the weights: `selection.maxStreakShare` (0.40) with `selection.streakCover` (0.30), and `selection.maxRingShare` (0.5). Set `maxStreakShare` or `maxRingShare` to `null` to turn that check off.
-- **A frame whose guiding jumped is dropped too**: every star has a tail or stands twice, and more than 6 % of the light is in that second image. A frame with fewer than 100 judged seeds (detections whose fit was tried, not the stars the figure is read from) is not checked. The reason reads `trailed: a second image or a tail beside every star holds 0.16 of the light, above 0.06`. Such a frame looks sharp and full of stars, so it could become the reference, and then the others did not register on it. There is no setting for the 6 %; `maxStreakShare` set to `null` turns this check off as well, and `--reference auto` still takes another frame while there is one. A working folder measured by 0.5.0 does not hold the figure: run `measure` again.
+- **A frame whose guiding jumped is stacked**, but is not picked as the reference while another frame can be: see [below](#frames-whose-guiding-jumped).
 - **The caps** `selection.maxFwhmPx`, `maxEccentricity`, `maxElongationPx` (0.1 to 20 px) and `minStars` are off by default.
 - **The star limit** `measurement.maxStars` counts voters: 9000 by default, 10 to 1 000 000. **The detection threshold** `measurement.detectionThreshold` is in sigma: 6 by default, 2 to 20. `--set` refuses a star limit outside its range; one in a config file is clamped, with a warning.
+
+### Frames whose guiding jumped
+
+When the mount jumps in the middle of an exposure and stays there, every star of the frame stands twice, or has a tail, always on the same side. Such a frame still looks sharp and full of stars, so FWHM and eccentricity do not give it away. `measure` reads how much of a star's light is in that second image, and writes it to `measure/measure.json` as `secondImageLight`.
+
+**The reference.** `--reference auto` takes a frame with more than 6 % of the light in the second image only when every frame that could be the reference is like that. The second images are counted as stars and raise the frame's weight, so before 0.6.0 such a frame was often the reference, and the sound frames did not register on it: of 14 frames of M 51 only one was left in the stack, and now 12 are. A frame you name with `--reference FILE` is taken as it is.
+
+**The stack.** These frames are stacked like any other. When there are a few of them in a group, the rejection takes the second images out and they hardly show. When about half of the group is like that, the stars of the master can get jagged edges. Then leave them out:
+
+```
+starloom run lights --dark darks --flat flats --set selection.maxSecondImageLight=0.06 -w work
+```
+
+`selection.maxSecondImageLight` is the largest share of the light a second image may hold, 0.01 to 0.5; `null`, the default, leaves no frame out. Step by step, give it to `measure` and to every step after it. `measure/measure.csv` then gives the reason:
+
+```
+trailed: a second image or a tail beside every star holds 0.16 of the light, above 0.06
+```
+
+You lose the exposure of those frames: with one to four of them in a group, the master was 2 to 9 % noisier without them.
+
+What the check does not see:
+
+- A frame with fewer than 100 judged seeds (detections whose fit was tried) is not checked. In so sparse a field, chance neighbours can pass for a second image.
+- A second image of 6 % or less does not keep a frame from being the reference.
+- A folder measured by 0.5.0 does not hold the figure. Run `measure` again.
+
+The 6 % is the limit at which rustafits calls a frame trailed (`star_measure::verdict::TRAIL_SECOND_IMAGE`). It is a decision made on real frames, not a number from a publication.
 
 ## Where it differs from Athenaeum
 
