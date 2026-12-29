@@ -5,7 +5,7 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] — 2026-12-29
 
 **What you gain.** Groups that fell apart because the automatic reference was a frame whose guiding had jumped now stack: of 14
 frames of M 51 one was left, and now 12 are. You can also have such frames left out.
