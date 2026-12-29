@@ -2,6 +2,54 @@
 //! The synthetic star field and the log captures (the captures are `cfg(test)` only: they need `tracing-subscriber`,
 //! a dev-dependency).
 
+/// Twenty-five stars `(x, y, amplitude in ADU)` in a 192x144 frame, inside x 24..168 and y 24..102, at least 21 px from
+/// each other: enough voters for a frame to be measured, enough stars to register. Athenaeum's `BASE_STARS`.
+pub const SMALL_STAR_FIELD: &[(f64, f64, f64)] = &[
+    (30.0, 24.0, 9000.0),
+    (66.0, 30.0, 7000.0),
+    (102.0, 27.0, 8500.0),
+    (138.0, 33.0, 6500.0),
+    (36.0, 60.0, 7500.0),
+    (78.0, 66.0, 9000.0),
+    (120.0, 63.0, 6000.0),
+    (150.0, 72.0, 8000.0),
+    (54.0, 102.0, 7000.0),
+    (114.0, 99.0, 8500.0),
+    (44.0, 40.0, 7600.0),
+    (61.0, 53.0, 6200.0),
+    (24.0, 79.0, 8800.0),
+    (166.0, 29.0, 6800.0),
+    (70.0, 86.0, 8200.0),
+    (148.0, 99.0, 6400.0),
+    (97.0, 82.0, 7400.0),
+    (131.0, 86.0, 8900.0),
+    (52.0, 74.0, 5800.0),
+    (29.0, 102.0, 8600.0),
+    (99.0, 59.0, 6600.0),
+    (168.0, 58.0, 7800.0),
+    (166.0, 86.0, 8900.0),
+    (88.0, 102.0, 6100.0),
+    (82.0, 44.0, 7200.0),
+];
+
+/// Six frames of [`SMALL_STAR_FIELD`], as stars and noise (ADU), on which an automatic reference is searched and then
+/// picked by its framing (Athenaeum issue #163), and the index of the frame it ends on. One fixture for the run and for
+/// the `starloom` command: both must end on that frame.
+///
+/// By `WeightMode::Noise` they rank as they stand. The guiding of frame 0 jumped: every star stands twice, 10 px apart,
+/// so the others do not register on it, and its 50 images are too few for the second-image limit to judge it. Frame 1
+/// gathers the others and points 17 px off them. Of the rest, frame 3 lies at the median of all five.
+pub fn search_and_framing_fields() -> (Vec<(Vec<(f64, f64, f64)>, f32)>, usize) {
+    let mut jumped: Vec<(f64, f64, f64)> = SMALL_STAR_FIELD.iter().map(|&(x, y, a)| (x, y, a * 0.5)).collect();
+    jumped.extend(SMALL_STAR_FIELD.iter().map(|&(x, y, a)| (x + 8.0, y + 6.0, a * 0.5)));
+    let mut fields = vec![(jumped, 2.0f32)];
+    let at = [(8.0, 15.0, 3.5f32), (-5.0, -1.0, 5.0), (0.0, 0.0, 5.5), (4.0, 1.0, 6.0), (-2.0, -5.0, 6.5)];
+    fields.extend(at.iter().map(|&(dx, dy, noise)| {
+        (SMALL_STAR_FIELD.iter().map(|&(x, y, a)| (x + dx, y + dy, a)).collect::<Vec<_>>(), noise)
+    }));
+    (fields, 3)
+}
+
 /// Row-major float plane with Gaussian stars `(x, y, amplitude)` of common
 /// `sigma` on a flat `background`. Pixel centres at integer coordinates.
 pub fn gaussian_field(

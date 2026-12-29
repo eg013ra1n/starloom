@@ -5,6 +5,34 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] — 2026-12-29
+
+**What you gain.** A group no longer falls apart because its automatic reference is a frame the others do not register on. Of
+39 real groups with bad guiding in them, 37 can now be stacked, 33 before.
+
+**What breaks.** Nothing. To give a group of a working folder of 0.6.0 the new choice, run `register` again, and the steps after
+it.
+
+### Added
+
+- **`register --reference auto` leaves a reference the group does not register on** (Athenaeum issue #163). It stays when more
+  than half of the others register on it, with the same output and no extra work. If not, other frames are tried, ten at most:
+  first those that registered on none of the ones tried, by turns the one with the least second image and the one with the
+  best weight. When more frames register on one of them, the reference is the best framed of those frames, once as many
+  register on that one too. A warning names the frame left, the one taken and how many registered on each. A reference named
+  with `--reference FILE` is taken as it is.
+- **Frames under the weight floor of `measure` can be the reference.** One frame whose doubled stars raised its weight can put
+  every sound frame of a group under the floor. They are tried after the others; when only frames with a second image are left
+  above the floor, they are tried first.
+- In the library: `stacking::reference` (`reference_ranking`, `reference_mask`, `settle_reference`, `ReferenceOrder`,
+  `SettledReference`, `MAX_REFERENCE_TRIES`; `two_pass_pick_among`, Athenaeum's pick of the framing, moved here) and
+  `weights::rank_by_weight`.
+
+### Changed
+
+- `register --write-registered` writes the registered copies after every frame is registered, not one by one along the way. The
+  files are the same.
+
 ## [0.6.0] — 2026-12-29
 
 **What you gain.** Groups that fell apart because the automatic reference was a frame whose guiding had jumped now stack: of 14

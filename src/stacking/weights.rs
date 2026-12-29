@@ -534,8 +534,13 @@ pub fn second_image_over_limit(m: &FrameMeasurement) -> Option<f64> {
 
 /// The second image's share of the light when it is over `bar`, with [`second_image_over_limit`]'s floor of judged seeds.
 fn second_image_over(m: &FrameMeasurement, bar: f64) -> Option<f64> {
+    second_image_light(m).filter(|&light| light > bar)
+}
+
+/// The second image's share of the light, with [`second_image_over_limit`]'s floor of judged seeds.
+pub(crate) fn second_image_light(m: &FrameMeasurement) -> Option<f64> {
     let c = m.channels.first()?;
-    c.second_image_light.filter(|&light| c.judged >= GROSS_TRAIL_MIN_JUDGED && light > bar)
+    c.second_image_light.filter(|_| c.judged >= GROSS_TRAIL_MIN_JUDGED)
 }
 
 /// The gross bar the frame's own Measure fails under `cfg`: streaks first, then a second image beside every star, then
@@ -991,20 +996,27 @@ pub fn star_count_ranks(counts: impl IntoIterator<Item = f64>) -> Vec<usize> {
 }
 
 /// The included frame with the highest normalized mean weight, ties broken by star count (the caller restricts this
-/// to one group).
+/// to one group): the first of [`rank_by_weight`].
 pub fn best_by_weight(
     weights: &[FrameWeight],
     included: &[bool],
     star_counts: &[usize],
 ) -> Option<usize> {
-    (0..weights.len())
-        .filter(|&i| included.get(i).copied().unwrap_or(false))
-        .max_by(|&a, &b| {
-            weights[a]
-                .normalized_mean
-                .total_cmp(&weights[b].normalized_mean)
-                .then(star_counts.get(a).cmp(&star_counts.get(b)))
-        })
+    rank_by_weight(weights, included, star_counts).first().copied()
+}
+
+/// The included frames by normalized mean weight, the highest first; ties by star count, the higher first, then by
+/// index, the later first (the frame a `max_by` keeps).
+pub fn rank_by_weight(weights: &[FrameWeight], included: &[bool], star_counts: &[usize]) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..weights.len()).filter(|&i| included.get(i).copied().unwrap_or(false)).collect();
+    ranked.sort_by(|&a, &b| {
+        weights[b]
+            .normalized_mean
+            .total_cmp(&weights[a].normalized_mean)
+            .then(star_counts.get(b).cmp(&star_counts.get(a)))
+            .then(b.cmp(&a))
+    });
+    ranked
 }
 
 /// The sky-penalized normalization ranking: the set's reference frame (manual pin or auto [`best_by_weight`]) is the

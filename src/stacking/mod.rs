@@ -18,6 +18,7 @@ pub mod integrate;
 pub mod ln;
 pub mod measure;
 pub mod psf_signal;
+pub mod reference;
 pub mod register;
 pub mod rej;
 pub mod run_helpers;
