@@ -5,6 +5,20 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A frame whose guiding jumped is left out of the stack** (Athenaeum issue #161). Each of its stars has a tail or stands
+  twice; when that second image holds more than 6 % of the light (`star_measure::verdict::TRAIL_SECOND_IMAGE`, the limit of
+  rustafits' own verdict) on a frame of at least 100 judged stars, `measure` drops the frame with the reason `trailed: a second image or a tail beside every star
+  holds 0.16 of the light, above 0.06`. Its second images counted as stars and raised its weight, so it was often picked as
+  the reference, and the sound frames then failed to register: of 14 frames of M 51 one was left, and 12 are stacked now.
+  `selection.maxStreakShare` set to `null` turns the check off with the streak check. No stage version moves: the figures a
+  frame had are the same. Run `measure` again on a working folder of 0.5.0 to have the check.
+- In the library: `ChannelMeasurement::second_image_light`, `GrossFault::SecondImage` and `DropKind::SecondImage`. A `match`
+  over either enum needs the new variant.
+
 ## [0.5.0] — 2026-12-29
 
 **What you gain.** Stacks of 3 to 7 frames keep the samples that belong to the picture and lose satellites and cosmic rays
