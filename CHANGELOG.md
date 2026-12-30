@@ -26,6 +26,8 @@ it. For the library:
   same numbers, and a group may mix both kinds. Nothing changes for float lights.
 - `measure` refuses, before it reads a pixel, a light of whole numbers whose `BSCALE` is not 1, and a frame `calibrate`
   debayered that was saved again as whole numbers (itself or its mosaic); the message says what to give instead.
+- A header number with a `D` exponent (`2.5D-1`) stays a number when its card is copied into a frame or a master the command
+  writes; it became a quoted string.
 
 ### Added
 

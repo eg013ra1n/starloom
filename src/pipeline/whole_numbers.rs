@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
+use astroimage::header::read_header_key_map;
 use astroimage::stored::SampleKind;
 
 use crate::calibration_library::flat_cards::SLM_CSCL;
@@ -83,13 +84,8 @@ pub(crate) fn write_float_copy(source: &Path, dest: &Path, cfg_hash: &str) -> Re
     }
 
     let own = header_cards(source)?;
-    let number = |keyword: &str| {
-        own.iter().find(|c| c.keyword == keyword).and_then(|c| match c.value {
-            Some(CardValue::Real(v)) => Some(v),
-            Some(CardValue::Integer(v)) => Some(v as f64),
-            _ => None,
-        })
-    };
+    let map = read_header_key_map(source).with_context(|| format!("cannot read the header of {}", source.display()))?;
+    let number = |keyword: &str| map.number(keyword).filter(|v| v.is_finite());
     // The unit goes with the numbers it described.
     let mut cards: Vec<Card> = own
         .iter()

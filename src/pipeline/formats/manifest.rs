@@ -188,7 +188,9 @@ pub fn begin_writing(work_dir: &Path) -> Result<PathBuf> {
 /// A product is built beside its destination ([`part_path`](super::part_path)), so the rename never crosses a volume
 /// (an `-o` folder on another drive or a network share works); a `built` file in another folder is refused. The
 /// stage's earlier entry is removed first, and the manifest saved without it, so a failure while the products are
-/// moving leaves no entry. After the moves every path in `entry.products` must exist; only then is the entry written.
+/// moving leaves no entry. The folders the moves replace are removed before the first move, the last one first, and the
+/// moves go in order: the folder that names the others' files comes last in `moves`, so an interruption leaves it absent,
+/// never old beside new files. After the moves every path in `entry.products` must exist; only then is the entry written.
 /// A file or folder already at a destination is replaced.
 pub fn commit_stage(work_dir: &Path, moves: &[(PathBuf, PathBuf)], entry: Entry) -> Result<()> {
     if let Some((built, dest)) = moves.iter().find(|(built, dest)| built.parent() != dest.parent()) {
@@ -204,10 +206,10 @@ pub fn commit_stage(work_dir: &Path, moves: &[(PathBuf, PathBuf)], entry: Entry)
         manifest.entries.retain(|e| e.stage != entry.stage);
         manifest.save()?;
     }
+    for (_, dest) in moves.iter().rev().filter(|(_, dest)| dest.is_dir()) {
+        std::fs::remove_dir_all(dest).with_context(|| format!("cannot replace {}", dest.display()))?;
+    }
     for (built, dest) in moves {
-        if dest.is_dir() {
-            std::fs::remove_dir_all(dest).with_context(|| format!("cannot replace {}", dest.display()))?;
-        }
         std::fs::rename(built, dest)
             .with_context(|| format!("cannot move {} to {}", built.display(), dest.display()))?;
     }
@@ -407,6 +409,30 @@ mod tests {
         frame(&tmp, "half.part", b"x");
         begin_writing(work).unwrap();
         assert!(!tmp.join("half.part").exists() && tmp.is_dir());
+    }
+
+    /// A commit of two folders that stops at either move leaves the last one, which names the other's files, absent and
+    /// never old. The stop: the folder to move was not built.
+    #[test]
+    fn a_commit_stopped_at_either_of_two_folders_leaves_no_old_report() {
+        for built in [&[][..], &["float"][..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path();
+            let (copies, report) = (work.join("float"), work.join("measure"));
+            for d in [&copies, &report] {
+                std::fs::create_dir_all(d).unwrap();
+                frame(d, "a.fits", b"old");
+            }
+            for name in built {
+                let part = part_path(&work.join(name));
+                std::fs::create_dir_all(&part).unwrap();
+                frame(&part, "a.fits", b"new");
+            }
+            let moves = [(part_path(&copies), copies.clone()), (part_path(&report), report.clone())];
+            commit_stage(work, &moves, Entry::new(Stage::Measure, &cfg(), Vec::new(), Vec::new())).unwrap_err();
+            assert_eq!(std::fs::read(copies.join("a.fits")).ok(), (!built.is_empty()).then(|| b"new".to_vec()));
+            assert!(!report.exists(), "{built:?}");
+        }
     }
 
     /// I6: a product is staged in its destination's folder, so an output folder outside the working folder (on any

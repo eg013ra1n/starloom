@@ -546,10 +546,18 @@ fn run(
         });
     }
     let copies = members.iter().any(|m| m.source.is_some());
-    if let Some(m) = members.iter().find(|m| copies && m.source.is_none() && m.file.starts_with(&float_final)) {
+    // The folder as the file system resolves it: another spelling or a link names the same files.
+    let float_real = float_final.canonicalize().ok();
+    let in_float = |file: &Path| {
+        let within = |p: &Path| p.canonicalize().is_ok_and(|p| float_real.as_ref().is_some_and(|dir| p.starts_with(dir)));
+        within(file) || file.parent().is_some_and(within)
+    };
+    if let Some(given) = members.iter().map(|m| m.source.as_ref().unwrap_or(&m.file)).find(|f| copies && in_float(f)) {
         refuse!(
-            "{}: this is a float copy an earlier measure made, and this one writes that folder again; give measure the light it was made from",
-            m.file.display()
+            "{}: this run writes {} again, with the float copy of every light of whole numbers, and the file would be lost; \
+             give measure the light it was made from, or move it to another folder",
+            given.display(),
+            float_final.display()
         );
     }
     // One user-facing warning: the sentence to the progress sink and the log, once ([`warn_user`]).
@@ -594,11 +602,13 @@ fn run(
     let mut products = vec![final_dir.join(MEASURE_REPORT_FILE), final_dir.join(MEASURE_CSV_FILE)];
     produced.sort();
     products.extend(produced.into_iter().map(|rel| final_dir.join(rel)));
-    let mut moves = vec![(part_dir.clone(), final_dir)];
+    // The report last: it names the copies ([`commit_stage`]).
+    let mut moves = Vec::new();
     if copies {
         products.extend(members.iter().filter(|m| m.source.is_some()).map(|m| m.file.clone()));
         moves.push((float_part.clone(), float_final));
     }
+    moves.push((part_dir.clone(), final_dir));
     let entry = Entry::new(Stage::Measure, cfg, files, products);
     if let Err(e) = commit_stage(ctx.work_dir, &moves, entry) {
         clean();

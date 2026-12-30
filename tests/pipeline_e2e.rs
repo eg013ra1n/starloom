@@ -4520,6 +4520,53 @@ fn a_float_copy_keeps_its_light_s_cards_and_states_the_scale() {
 }
 
 #[test]
+fn a_number_with_a_d_exponent_stays_a_number_in_the_float_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let extra = [("EGAIN", "2.5D-1".to_string()), ("CRVAL1", "1.05D+01".to_string()), ("OBJECT", "'12D45   '".to_string())];
+    let frames = whole_frames(&tmp.path().join("whole"), &extra);
+    let measured = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    assert!(measured.frames.iter().all(|f| f.measurement.as_ref().unwrap().gain_e_per_unit == Some(0.25 * 65535.0)));
+    let k = keys(&float_dir(&work).join("Light_0000.fits"));
+    assert_eq!((k["EGAIN"].parse(), k["CRVAL1"].parse()), (Ok(0.25), Ok(10.5)));
+    assert_eq!((k["SLM_GAIN"].parse(), k["OBJECT"].as_str()), (Ok(0.25 * 65535.0), "12D45"));
+}
+
+#[test]
+fn a_light_inside_the_folder_of_the_float_copies_is_refused_however_it_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = whole_frames(&tmp.path().join("whole"), &[]);
+    let refused = |work: &Path, given: &[PathBuf], kept: &Path| {
+        let before = std::fs::read(kept).unwrap();
+        let err = measure(&env.ctx(work), &cfg(), given, None, false).unwrap_err();
+        assert!(starloom::pipeline::is_refusal(&err) && format!("{err:#}").contains("float copy"), "{err:#}");
+        assert!(std::fs::read(kept).unwrap() == before, "the input is left as it was");
+    };
+    // the user's own whole-number light, in a folder of that name
+    let own = tmp.path().join("own");
+    let inside = whole_frames(&float_dir(&own), &[]);
+    refused(&own, &inside, &inside[0]);
+
+    // a float copy, through another name of its folder and of itself
+    #[cfg(unix)]
+    {
+        measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+        let copy = float_dir(&work).join("Light_0000.fits");
+        let folder = tmp.path().join("alias");
+        std::os::unix::fs::symlink(float_dir(&work), &folder).unwrap();
+        refused(&work, &[folder.join("Light_0000.fits"), frames[1].clone()], &copy);
+        let file = tmp.path().join("linked.fits");
+        std::os::unix::fs::symlink(&copy, &file).unwrap();
+        refused(&work, &[file, frames[1].clone()], &copy);
+    }
+    #[cfg(not(unix))]
+    let _ = (&work, &frames);
+}
+
+#[test]
 fn a_calibrated_light_saved_again_in_whole_numbers_keeps_the_scale_it_states() {
     let tmp = tempfile::tempdir().unwrap();
     let env = Env::new();
