@@ -117,9 +117,19 @@ impl PlaneReader {
 /// ([`covered_pixels`]), so one of these rows meets it.
 const BORDER_LOOK_ROWS: usize = 64;
 
-/// The empty border of a light that another program aligned: the exact zeros it wrote where its image has no pixel, by the
-/// rule Measure reads such a light with ([`covered_pixels`]). They are no data. Resampled as if they were, they are mixed
-/// into the sky beside them, and the master gets a dark line along the outline of the frame.
+/// A run of zeros is a side of a border, not a clipped sky, when chance gives one like it at fewer places than this: the
+/// bound behind the 64 pixels [`covered_pixels`] asks of an edge.
+const BORDER_CHANCE: f64 = 1e-6;
+
+/// The empty border of a light that another program aligned: the exact zeros it wrote where its image has no pixel. They
+/// are no data. Resampled as if they were, they are mixed into the sky beside them, and the master gets a dark line along
+/// the outline of the frame.
+///
+/// The candidates are those of [`covered_pixels`], the rule Measure reads such a light with: the zeros that a straight line
+/// joins to an edge. Where the image itself holds zeros (a sky without a pedestal, clipped at 0), such a line runs on into
+/// it for a few pixels. A border is solid, so a line counts only as deep as its neighbours along the edge do too: as
+/// many of them side by side as chance does not give, `p^n` under [`BORDER_CHANCE`] for the share `p` of the image's own
+/// pixels that are 0. An image without a zero of its own has `n = 1`: its border is the candidates.
 ///
 /// Kept as the runs of empty columns of each row: a frame has two of them at most, but for a bent outline.
 pub struct EmptyBorder {
@@ -135,7 +145,18 @@ impl EmptyBorder {
         if w == 0 || h == 0 || !Self::may_have_one(reader, w, h)? {
             return Ok(None);
         }
-        let covered = covered_pixels(reader.channels(), w, h, |p| reader.read_plane(p).map(Cow::Owned))?;
+        let mut zero = vec![true; w * h];
+        let covered = covered_pixels(reader.channels(), w, h, |p| {
+            let plane = reader.read_plane(p)?;
+            zero.iter_mut().zip(&plane).for_each(|(z, v)| *z &= *v == 0.0);
+            Ok::<_, IntegrationError>(Cow::Owned(plane))
+        })?;
+        let covered = covered.map(|c| {
+            let image = c.iter().filter(|&&c| c).count();
+            let own_zeros = c.iter().zip(&zero).filter(|(&c, &z)| c && z).count();
+            solid_border(c, w, h, own_zeros as f64 / image as f64)
+        });
+        let covered = covered.filter(|c| c.contains(&false));
         let empty_runs = |row: &[bool]| {
             let (mut runs, mut x) = (Vec::new(), 0);
             while x < w {
@@ -174,19 +195,39 @@ impl EmptyBorder {
         }
     }
 
-    /// Takes the border's pixels out of `mask`, whole rows of a mask of the image from row `y0` on.
-    pub fn clear(&self, y0: usize, mask: &mut [bool]) {
-        for (row, runs) in mask.chunks_exact_mut(self.width).zip(&self.rows[y0..]) {
-            for &(from, to) in runs {
-                row[from as usize..to as usize].fill(false);
-            }
-        }
-    }
-
     /// Whether pixel (`x`, `y`) of the image is in the border.
     pub fn holds(&self, x: usize, y: usize) -> bool {
         self.rows[y].iter().any(|&(from, to)| (from as usize..to as usize).contains(&x))
     }
+}
+
+/// `covered` (`false` = a candidate for the border) with only the solid part of the candidates left out, for an image of
+/// which the share `p` is 0 ([`EmptyBorder`]).
+fn solid_border(covered: Vec<bool>, w: usize, h: usize, p: f64) -> Vec<bool> {
+    if p <= 0.0 {
+        return covered;
+    }
+    let side_by_side = (BORDER_CHANCE.ln() / p.ln()).ceil().max(1.0) as usize;
+    let mut solid = vec![true; covered.len()];
+    // each edge: its first pixel, the step along it, the step inwards, its length and the canvas' depth behind it
+    let (row, last) = (w as isize, w * h - 1);
+    let edges = [(0, 1, row, w, h), (last, -1, -row, w, h), (0, row, 1, h, w), (last, -row, -1, h, w)];
+    for (first, along, inwards, length, depth) in edges {
+        let at = |k: usize, d: usize| (first as isize + k as isize * along + d as isize * inwards) as usize;
+        let lines: Vec<usize> = (0..length).map(|k| (0..depth).take_while(|&d| !covered[at(k, d)]).count()).collect();
+        // the depth a stretch of the edge has from end to end, and for each line the deepest stretch it is in
+        let mut deep = vec![0; length];
+        for (from, stretch) in lines.windows(side_by_side.min(length)).enumerate() {
+            let all = stretch.iter().copied().min().unwrap_or(0);
+            if all > 0 {
+                deep[from..from + stretch.len()].iter_mut().for_each(|d| *d = all.max(*d));
+            }
+        }
+        for (k, &deep) in deep.iter().enumerate() {
+            (0..deep).for_each(|d| solid[at(k, d)] = false);
+        }
+    }
+    solid
 }
 
 #[cfg(test)]
@@ -392,13 +433,10 @@ mod tests {
         let border = EmptyBorder::of(&write("moved.fits", &[image.clone()])).unwrap().expect("a border");
         for (y0, rows) in [(0, h), (37, 60), (h - 12, 12)] {
             let mut band = image[y0 * w..(y0 + rows) * w].to_vec();
-            let mut mask = vec![true; band.len()];
             border.blank(y0, &mut band);
-            border.clear(y0, &mut mask);
             for (i, v) in band.iter().enumerate() {
                 let k = y0 * w + i;
                 assert_eq!(v.is_nan(), empty(k), "pixel {k}");
-                assert_eq!(!mask[i], empty(k), "mask at pixel {k}");
                 assert_eq!(border.holds(k % w, k / w), empty(k), "holds at pixel {k}");
                 assert!(v.is_nan() || *v == image[k]);
             }
@@ -406,5 +444,42 @@ mod tests {
         assert!(EmptyBorder::of(&write("full.fits", &[full.clone()])).unwrap().is_none(), "zeros of the image are no border");
         assert!(EmptyBorder::of(&write("red.fits", &[image.clone(), full.clone(), full])).unwrap().is_none(), "one colour is 0");
         assert!(EmptyBorder::of(&write("rgb.fits", &[image.clone(), image.clone(), image])).unwrap().is_some());
+    }
+
+    /// Athenaeum issue #175: a sky without a pedestal, 70 % of it clipped at 0. Beside a dead column, or a border one
+    /// column wide, the column alone is no data, and the zeros of the sky stay. A slanted border there is found whole.
+    #[test]
+    fn a_clipped_sky_beside_an_edge_of_zeros_is_no_border() {
+        use crate::geometry::ransac::SplitMix64;
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (400usize, 2000usize);
+        let mut rng = SplitMix64(175);
+        let sky: Vec<f32> = (0..w * h).map(|_| if rng.next_f64() < 0.7 { 0.0 } else { 0.001 }).collect();
+        let marked = |name: &str, empty: &dyn Fn(usize) -> bool| -> Vec<bool> {
+            let path = dir.path().join(name);
+            let mut image: Vec<f32> = sky.iter().enumerate().map(|(k, &v)| if empty(k) { 0.0 } else { v }).collect();
+            write_fits_f32(&path, w, h, 1, &image, &[]).unwrap();
+            if let Some(border) = EmptyBorder::of(&PlaneReader::open(&path).unwrap()).unwrap() {
+                border.blank(0, &mut image);
+            }
+            image.iter().map(|v| v.is_nan()).collect()
+        };
+        assert!(!marked("sky.fits", &|_| false).contains(&true), "a clipped sky has no border");
+        let column = |k: usize| k % w == 0;
+        for (k, m) in marked("column.fits", &column).into_iter().enumerate() {
+            assert_eq!(m, column(k), "pixel {} of row {}", k % w, k / w);
+        }
+        // a frame turned by 1.1 degrees: 2 to 42 columns
+        let slanted = |k: usize| k % w < 2 + (k / w) / 50;
+        let found = marked("slanted.fits", &slanted);
+        let (mut missed, mut sky_taken) = (0, 0);
+        for (k, &m) in found.iter().enumerate() {
+            missed += usize::from(slanted(k) && !m);
+            sky_taken += usize::from(!slanted(k) && m);
+        }
+        // the tip at the corner is shorter than chance allows: 39 rows of a slant of 1 in 50
+        assert!(missed <= 39 * 39 / 50, "{missed} pixels of the border stay");
+        // each of the 40 steps runs on for the 0.7 / 0.3 pixels chance gives; every single line of the 2 000 would
+        assert!(sky_taken < 2 * 40 * 7 / 3, "{sky_taken} pixels of the sky go");
     }
 }
