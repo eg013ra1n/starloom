@@ -722,7 +722,7 @@ mod tests {
             let ((a, am, af), (m, mm, mf)) = (at_scale(anchor), at_scale(member));
             member_light(&candidates(&plane(&a, &am, af)), &plane(&m, &mm, mf)).expect("a light")
         };
-        for (anchor, member) in [(1.0, 0.4), (0.4, 1.0), (0.4, 0.4)] {
+        for (anchor, member) in [(1.0, 0.4), (0.4, 1.0), (0.4, 0.4), (1.0, 1.0 / 1.051), (1.0 / 1.051, 1.0)] {
             let (own, other) = (light(anchor, anchor), light(anchor, member));
             assert!(rel(other.tflux, own.tflux) < 1e-9, "{anchor} {member}: {} {}", other.tflux, own.tflux);
             assert!(rel(other.tmean_flux, own.tmean_flux) < 1e-9, "{anchor} {member}");

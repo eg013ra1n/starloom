@@ -37,9 +37,10 @@ pub const WCS_SEED_RADIUS_MIN_PX: f64 = 8.0;
 pub const WCS_SEED_RATIO_EPS: f64 = 0.05;
 
 /// Whether a frame whose implied scale ratio to the reference is `ratio` is worth attempting a plate-solve seed for.
-/// See [`WCS_SEED_RATIO_EPS`]; a non-finite ratio is never worth it.
+/// See [`WCS_SEED_RATIO_EPS`]; a non-finite ratio is never worth it. The answer is the same whichever of the two frames is
+/// the reference: `ratio` and `1 / ratio` are one step of scale.
 pub fn ratio_wants_seed(ratio: f64) -> bool {
-    ratio.is_finite() && (ratio - 1.0).abs() > WCS_SEED_RATIO_EPS
+    ratio.is_finite() && ratio.max(ratio.recip()) > 1.0 + WCS_SEED_RATIO_EPS
 }
 
 /// The radius, in reference pixels, at which `align` confirms a seed
@@ -73,13 +74,15 @@ mod tests {
             1.016,
             1.02,
             0.98,
+            1.049,
+            1.0 / 1.049,
         ] {
             assert!(
                 !ratio_wants_seed(same),
                 "R-T6-4: {same} is one rig measured twice, not a scale step"
             );
         }
-        for stepped in [1.06, 1.27, 0.79, 2.0, 0.5] {
+        for stepped in [1.06, 1.27, 0.79, 2.0, 0.5, 1.051, 1.0 / 1.051] {
             assert!(
                 ratio_wants_seed(stepped),
                 "R-T6-4: {stepped} is a real sampling step"

@@ -28,8 +28,12 @@ reference gives the same master as before, bit for bit.
   subtracted. Both frames are now read over the area they share, when that is under 97 % of what the two cover. A faint step
   can remain where bright nebula crosses the edge of the small field: the scale is a ratio of noise, not of the stars' light.
 - **The black border of a frame another program aligned** is no data to `register`, `normalize` and `stack`, with no option
-  set. Its zeros were resampled into the sky beside them. A 0 inside the picture stays a measured value.
+  set. Its zeros were resampled into the sky beside them. A 0 inside the picture stays a measured value, also in a sky that is
+  clipped at 0 up to the edge.
   `--set integration.rangeLow=0` is no longer needed for such frames; it works as before.
+
+- **The solve as the first guess of a registration** is tried from the same step of pixel scale in both directions: a frame at
+  1 / 1.051 of the reference's scale is now treated as one at 1.051.
 
 ### Added
 
