@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 
 use super::banded::BandPlanes;
 use astroimage::stored::SampleKind;
-use super::plane_reader::PlaneReader;
+use super::plane_reader::{EmptyBorder, PlaneReader};
 use super::source::FrameSource;
 use super::IntegrationError;
 use crate::geometry::PixelMap;
@@ -56,10 +56,11 @@ pub struct MaterializedFrame {
 /// One opened frame's read strategy: [`FrameKind::Materialized`] is a plain
 /// positional read at the source's own reference geometry (no resample —
 /// the file already IS the reference geometry); [`FrameKind::Warped`] warps
-/// through the map exactly as every pre-Task-6a `RegisteredSource` did.
+/// through the map exactly as every pre-Task-6a `RegisteredSource` did, its
+/// empty border ([`EmptyBorder`]) taken out as no data first.
 enum FrameKind {
     Materialized,
-    Warped(PixelMap),
+    Warped(PixelMap, Option<EmptyBorder>),
 }
 
 /// A set of calibrated frames served as one band source in the reference geometry, each either read verbatim from
@@ -181,7 +182,8 @@ impl RegisteredSource {
         for f in frames {
             let r = PlaneReader::open(&f.path)?;
             check_channels(&mut channels, r.channels(), &f.path)?;
-            opened.push((r, FrameKind::Warped(f.map.clone())));
+            let border = EmptyBorder::of(&r)?;
+            opened.push((r, FrameKind::Warped(f.map.clone(), border)));
         }
         Self::from_opened(
             opened, channels, ref_width, ref_height, plane, interp, clamping,
@@ -237,7 +239,8 @@ impl RegisteredSource {
                     }
                     let r = PlaneReader::open(&f.fallback.path)?;
                     check_channels(&mut channels, r.channels(), &f.fallback.path)?;
-                    opened.push((r, FrameKind::Warped(f.fallback.map.clone())));
+                    let border = EmptyBorder::of(&r)?;
+                    opened.push((r, FrameKind::Warped(f.fallback.map.clone(), border)));
                 }
             }
         }
@@ -319,7 +322,7 @@ impl RegisteredSource {
         self.frames
             .iter()
             .filter_map(|(_, k)| match k {
-                FrameKind::Warped(m) => Some(m.release_grids()),
+                FrameKind::Warped(m, _) => Some(m.release_grids()),
                 FrameKind::Materialized => None,
             })
             .sum()
@@ -376,7 +379,7 @@ impl RegisteredSource {
         src_buf: &mut Vec<f32>,
     ) -> Result<u64, IntegrationError> {
         let (reader, kind) = &self.frames[i];
-        let map = match kind {
+        let (map, border) = match kind {
             // Task 6a: the materialized registered artifact is already at
             // THIS source's own reference geometry (validated at open time)
             // — a positional read of `[y0, y0+rows)` at `self.width`
@@ -386,7 +389,7 @@ impl RegisteredSource {
                 let bpp = reader.kind().bytes_per_sample();
                 return Ok((rows * self.width * bpp) as u64);
             }
-            FrameKind::Warped(map) => map,
+            FrameKind::Warped(map, border) => (map, border),
         };
         let (sw, sh) = (reader.width(), reader.height());
         let window = source_window(
@@ -417,6 +420,9 @@ impl RegisteredSource {
             &mut src_buf[..src_rows * sw],
             raw_scratch,
         )?;
+        if let Some(border) = border {
+            border.blank(sy0, &mut src_buf[..src_rows * sw]);
+        }
         let plane = Plane {
             data: &src_buf[..src_rows * sw],
             width: sw,
@@ -1244,5 +1250,68 @@ mod tests {
              (subject sigma {SIGMA_SUB} convolved with the B-spline kernel's own variance, \
              × the ×2 registration scale)"
         );
+    }
+
+    /// Athenaeum issue #175: the zeros another program wrote round a light it had aligned are no black sky. Every
+    /// resampled pixel is the light's own sky or nothing, whatever the kernel and the band; before, the kernel mixed the
+    /// zeros into the pixels beside them. A zero inside the light is a measured value and stays one.
+    #[test]
+    fn an_empty_border_is_not_resampled_into_the_sky_beside_it() {
+        const SKY: f32 = 0.1;
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (160usize, 120usize);
+        let mut data: Vec<f32> = (0..w * h).map(|k| if k % w < 15 || k / w >= h - 11 { 0.0 } else { SKY }).collect();
+        for y in 50..60 {
+            data[y * w + 70..y * w + 90].fill(0.0);
+        }
+        let path = dir.path().join("moved.fits");
+        write_fits_f32(&path, w, h, 1, &data, &[]).unwrap();
+        // a finer camera on a coarser grid, turned by a few degrees
+        let (s, c) = (0.4 * 5f64.to_radians().sin(), 0.4 * 5f64.to_radians().cos());
+        let map = PixelMap::linear(Linear { kind: LinearKind::Similarity, m: [[c, -s, 12.3], [s, c, 6.7], [0.0, 0.0, 1.0]] }).unwrap();
+        let (gw, gh) = (90usize, 70usize);
+        let read = |interp: Interpolation, band: usize| {
+            let frames = [RegisteredFrame { path: path.clone(), map: map.clone() }];
+            let src = RegisteredSource::open(&frames, gw, gh, 0, interp, 0.3).unwrap();
+            let mut planes = BandPlanes::new(&src);
+            let mut out = Vec::new();
+            for y0 in (0..gh).step_by(band) {
+                let rows = band.min(gh - y0);
+                src.read_band_with_progress(y0, rows, &mut planes, 1, &|_| {}, &AtomicBool::new(false)).unwrap();
+                let mut buf = vec![0f32; rows * gw];
+                planes.decode_frame_into(0, &mut buf);
+                out.extend(buf);
+            }
+            out
+        };
+        for interp in [
+            Interpolation::Nearest,
+            Interpolation::Bilinear,
+            Interpolation::BicubicSpline,
+            Interpolation::BicubicBSpline,
+            Interpolation::MitchellNetravali,
+            Interpolation::Lanczos3,
+            Interpolation::Lanczos4,
+        ] {
+            let whole = read(interp, gh);
+            // where the light has data around the resampled place, away from its hole
+            let (mut seen, mut dark, mut in_hole) = (0, 0, false);
+            for (k, v) in whole.iter().enumerate().filter(|(_, v)| v.is_finite()) {
+                let (x, y) = map.inverse((k % gw) as f64, (k / gw) as f64);
+                if (64.0..95.0).contains(&x) && (44.0..65.0).contains(&y) {
+                    in_hole |= *v == 0.0;
+                    continue;
+                }
+                seen += 1;
+                dark += usize::from((v - SKY).abs() > 1e-5);
+            }
+            assert!(seen > 1500, "{interp:?}: {seen} pixels");
+            assert_eq!(dark, 0, "{interp:?}: pixels that are not the light's sky");
+            assert!(in_hole, "{interp:?}: a zero inside the light is data");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for band in [1, 7, 32] {
+                assert_eq!(bits(&read(interp, band)), bits(&whole), "{interp:?}: bands of {band} rows");
+            }
+        }
     }
 }

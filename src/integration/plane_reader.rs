@@ -4,8 +4,10 @@
 //! one frame at a time. The layout, the positional reads and the decode are
 //! `astroimage::stored`'s, as the banded reader's are.
 
+use std::borrow::Cow;
 use std::path::Path;
 
+use astroimage::star_measure::domain::covered_pixels;
 use astroimage::stored::{Reader, SampleKind};
 
 use super::IntegrationError;
@@ -108,6 +110,82 @@ impl PlaneReader {
         let mut out = vec![0f32; self.width() * self.height()];
         self.read_rows(plane, 0, self.height(), &mut out)?;
         Ok(out)
+    }
+}
+
+/// How far apart the rows are that are looked at for the start of an empty border: a side of one is 64 pixels or longer
+/// ([`covered_pixels`]), so one of these rows meets it.
+const BORDER_LOOK_ROWS: usize = 64;
+
+/// The empty border of a light that another program aligned: the exact zeros it wrote where its image has no pixel, by the
+/// rule Measure reads such a light with ([`covered_pixels`]). They are no data. Resampled as if they were, they are mixed
+/// into the sky beside them, and the master gets a dark line along the outline of the frame.
+///
+/// Kept as the runs of empty columns of each row: a frame has two of them at most, but for a bent outline.
+pub struct EmptyBorder {
+    width: usize,
+    rows: Vec<Vec<(u32, u32)>>,
+}
+
+impl EmptyBorder {
+    /// The empty border of `reader`'s image; `None` when the image fills its canvas, which is told from a look at the
+    /// edges (one row in 64).
+    pub fn of(reader: &PlaneReader) -> Result<Option<EmptyBorder>, IntegrationError> {
+        let (w, h) = (reader.width(), reader.height());
+        if w == 0 || h == 0 || !Self::may_have_one(reader, w, h)? {
+            return Ok(None);
+        }
+        let covered = covered_pixels(reader.channels(), w, h, |p| reader.read_plane(p).map(Cow::Owned))?;
+        let empty_runs = |row: &[bool]| {
+            let (mut runs, mut x) = (Vec::new(), 0);
+            while x < w {
+                let empty = row[x..].iter().take_while(|&&c| !c).count();
+                if empty > 0 {
+                    runs.push((x as u32, (x + empty) as u32));
+                }
+                x += empty;
+                x += row[x..].iter().take_while(|&&c| c).count();
+            }
+            runs
+        };
+        Ok(covered.map(|c| EmptyBorder { width: w, rows: c.chunks_exact(w).map(empty_runs).collect() }))
+    }
+
+    /// Whether an edge of plane 0 holds a zero where a side of a border would: anywhere on the first and the last row, or at
+    /// either end of a row in 64.
+    fn may_have_one(reader: &PlaneReader, w: usize, h: usize) -> Result<bool, IntegrationError> {
+        let (mut row, mut scratch) = (vec![0f32; w], Vec::new());
+        for y in (0..h).step_by(BORDER_LOOK_ROWS).chain([h - 1]) {
+            reader.read_rows_with_scratch(0, y, 1, &mut row, &mut scratch)?;
+            let edge_row = y == 0 || y == h - 1;
+            if row[0] == 0.0 || row[w - 1] == 0.0 || (edge_row && row.contains(&0.0)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Marks the border's pixels as no data (NaN) in `rows`, whole rows of any plane of the image from row `y0` on.
+    pub fn blank(&self, y0: usize, rows: &mut [f32]) {
+        for (row, runs) in rows.chunks_exact_mut(self.width).zip(&self.rows[y0..]) {
+            for &(from, to) in runs {
+                row[from as usize..to as usize].fill(f32::NAN);
+            }
+        }
+    }
+
+    /// Takes the border's pixels out of `mask`, whole rows of a mask of the image from row `y0` on.
+    pub fn clear(&self, y0: usize, mask: &mut [bool]) {
+        for (row, runs) in mask.chunks_exact_mut(self.width).zip(&self.rows[y0..]) {
+            for &(from, to) in runs {
+                row[from as usize..to as usize].fill(false);
+            }
+        }
+    }
+
+    /// Whether pixel (`x`, `y`) of the image is in the border.
+    pub fn holds(&self, x: usize, y: usize) -> bool {
+        self.rows[y].iter().any(|&(from, to)| (from as usize..to as usize).contains(&x))
     }
 }
 
@@ -290,5 +368,43 @@ mod tests {
         r.read_rows_with_scratch(0, 3, 4, &mut b, &mut scratch).unwrap();
         assert_eq!(&b[..], &data[27..63]);
         assert!(scratch.len() >= 4 * 9 * 4, "scratch grows to the largest read");
+    }
+
+    /// The empty border is the zeros joined to an edge in every plane: a zero inside the image, a clipped sky on the edge
+    /// and a colour that is 0 at the edge are data (`covered_pixels`' own rule; here, that the reader finds the same).
+    #[test]
+    fn the_empty_border_is_found_from_the_file_and_marks_its_pixels_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (200usize, 150usize);
+        let write = |name: &str, planes: &[Vec<f32>]| {
+            let path = dir.path().join(name);
+            write_fits_f32(&path, w, h, planes.len(), &planes.concat(), &[]).unwrap();
+            PlaneReader::open(&path).unwrap()
+        };
+        // a slanted left side (12 to 27 columns), 9 rows at the bottom, a hole of zeros inside, single zeros on two edges
+        let empty = |k: usize| k % w < 12 + (k / w) / 10 || k / w >= h - 9;
+        let hole = |k: usize| (80..100).contains(&(k % w)) && (60..70).contains(&(k / w));
+        let zero_at = [100, 199 + 40 * w];
+        let mut image: Vec<f32> = (0..w * h).map(|k| if empty(k) || hole(k) { 0.0 } else { 0.1 }).collect();
+        zero_at.iter().for_each(|&k| image[k] = 0.0);
+        let full: Vec<f32> = (0..w * h).map(|k| if hole(k) || zero_at.contains(&k) { 0.0 } else { 0.1 }).collect();
+
+        let border = EmptyBorder::of(&write("moved.fits", &[image.clone()])).unwrap().expect("a border");
+        for (y0, rows) in [(0, h), (37, 60), (h - 12, 12)] {
+            let mut band = image[y0 * w..(y0 + rows) * w].to_vec();
+            let mut mask = vec![true; band.len()];
+            border.blank(y0, &mut band);
+            border.clear(y0, &mut mask);
+            for (i, v) in band.iter().enumerate() {
+                let k = y0 * w + i;
+                assert_eq!(v.is_nan(), empty(k), "pixel {k}");
+                assert_eq!(!mask[i], empty(k), "mask at pixel {k}");
+                assert_eq!(border.holds(k % w, k / w), empty(k), "holds at pixel {k}");
+                assert!(v.is_nan() || *v == image[k]);
+            }
+        }
+        assert!(EmptyBorder::of(&write("full.fits", &[full.clone()])).unwrap().is_none(), "zeros of the image are no border");
+        assert!(EmptyBorder::of(&write("red.fits", &[image.clone(), full.clone(), full])).unwrap().is_none(), "one colour is 0");
+        assert!(EmptyBorder::of(&write("rgb.fits", &[image.clone(), image.clone(), image])).unwrap().is_some());
     }
 }

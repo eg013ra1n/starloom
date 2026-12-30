@@ -1161,7 +1161,7 @@ pub fn measure_frame_full(
 
 /// Plane `p` of a raw file: a mono file's plane, a mosaic's (its green sites are read from the same samples) or a colour
 /// file's plane `p`.
-fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
+pub(crate) fn raw_plane(frame: &sm::raw::RawFrame, p: usize) -> Option<&[f32]> {
     match &frame.planes {
         sm::raw::RawPlanes::Mono(v) => Some(v),
         sm::raw::RawPlanes::Cfa { mosaic, .. } => Some(mosaic),

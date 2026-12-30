@@ -30,7 +30,7 @@ use astroimage::header::{header_key_map, header_text, read_frame_facts, FrameFac
 
 use crate::fits_writer::{write_fits_f32_streaming_with, Card, CardValue, Durability, FitsWriteError};
 use crate::geometry::header_pixel_scale_arcsec;
-use crate::integration::plane_reader::PlaneReader;
+use crate::integration::plane_reader::{EmptyBorder, PlaneReader};
 use crate::pipeline::calibrate::{card_from_kv, encode_ident, file_name_of};
 use crate::pipeline::cards::card_with_optional_comment;
 use crate::pipeline::formats::{
@@ -281,7 +281,7 @@ fn registered_cards(source: &Path, to: &RegisteredOut<'_>) -> Result<Vec<Card>> 
 }
 
 /// Resamples every plane of `source` through `map` (frame to reference) into the reference's `ref_w` x `ref_h` grid, NaN
-/// outside the frame's coverage, and writes the 32-bit float FITS plane by plane (`write_registered_frame` of
+/// outside the frame's coverage and over the empty border another program left ([`EmptyBorder`]), and writes the 32-bit float FITS plane by plane (`write_registered_frame` of
 /// Athenaeum's run). Runs on the current rayon pool.
 #[allow(clippy::too_many_arguments)]
 fn write_registered(
@@ -296,6 +296,7 @@ fn write_registered(
     // This frame's displacement grid goes back when the function returns, however it returns.
     let _release = map.release_grids_on_drop();
     let reader = PlaneReader::open(source).map_err(|e| anyhow!("{e}"))?;
+    let border = EmptyBorder::of(&reader).map_err(|e| anyhow!("{e}"))?;
     let (w, h, channels) = (reader.width(), reader.height(), reader.channels());
     let plane_len = ref_w * ref_h;
     if let Some(parent) = out.parent() {
@@ -304,7 +305,10 @@ fn write_registered(
     let interp = cfg.registration.interpolation;
     let clamping = cfg.registration.clamping_threshold;
     write_fits_f32_streaming_with(out, ref_w, ref_h, channels, cards, Durability::Durable, |plane| {
-        let data = reader.read_plane(plane).map_err(|e| FitsWriteError::Io(std::io::Error::other(e.to_string())))?;
+        let mut data = reader.read_plane(plane).map_err(|e| FitsWriteError::Io(std::io::Error::other(e.to_string())))?;
+        if let Some(border) = &border {
+            border.blank(0, &mut data);
+        }
         let src = Plane::full(&data, w, h);
         let mut dst = vec![f32::NAN; plane_len];
         warp_rows(&src, map, ref_w, 0, ref_h, interp, clamping, &mut dst);
@@ -731,6 +735,38 @@ fn remove_part(dir: &Path) {
 mod tests {
     use super::*;
     use crate::stacking::measure::{ChannelMeasurement, FrameMeasurement};
+
+    /// The registered copy is what the on-the-fly warp reads, bit for bit, with the empty border of a light aligned in
+    /// another program left out of both (Athenaeum issue #175).
+    #[test]
+    fn a_registered_copy_leaves_the_empty_border_out() {
+        use crate::geometry::{Linear, LinearKind, PixelMap};
+        use crate::integration::registered_source::{RegisteredFrame, RegisteredSource};
+        use crate::integration::banded::BandPlanes;
+        use crate::integration::source::FrameSource;
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (160usize, 120usize);
+        let data: Vec<f32> = (0..w * h).map(|k| if k % w < 20 { 0.0 } else { 0.1 }).collect();
+        let source = dir.path().join("moved.fits");
+        crate::fits_writer::write_fits_f32(&source, w, h, 1, &data, &[]).unwrap();
+        let shift = Linear { kind: LinearKind::Affine, m: [[1.0, 0.0, 3.4], [0.0, 1.0, -2.3], [0.0, 0.0, 1.0]] };
+        let map = PixelMap::linear(shift).unwrap();
+        let cfg = AlgorithmConfig::default();
+        let copy = dir.path().join("r_moved.fits");
+        write_registered(&source, &map, w, h, &cfg, &[], &copy).unwrap();
+        let written = PlaneReader::open(&copy).unwrap().read_plane(0).unwrap();
+        assert!(written.iter().all(|v| v.is_nan() || (v - 0.1).abs() < 1e-5), "the light's sky or nothing");
+        assert!(written.iter().filter(|v| v.is_finite()).count() > 15_000);
+
+        let frames = [RegisteredFrame { path: source, map }];
+        let (interp, clamping) = (cfg.registration.interpolation, cfg.registration.clamping_threshold);
+        let src = RegisteredSource::open(&frames, w, h, 0, interp, clamping).unwrap();
+        let mut planes = BandPlanes::new(&src);
+        src.read_band_with_progress(0, h, &mut planes, 1, &|_| {}, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let mut warped = vec![0f32; w * h];
+        planes.decode_frame_into(0, &mut warped);
+        assert!(written.iter().zip(&warped).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     /// The frame tried first.
     fn pick_auto(frames: &[MeasureFrame], psf_family: bool, usable: &dyn Fn(usize) -> bool) -> Result<usize> {

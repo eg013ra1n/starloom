@@ -24,6 +24,7 @@ use crate::integration::io_policy::IoPolicy;
 use crate::integration::plane_reader::PlaneReader;
 use crate::integration::stats::{OutputNormalization, RejectionNormalization};
 use crate::integration::IntegrationError;
+use crate::stacking::common_area::common_areas;
 use crate::stacking::integrate::{integrate_planes, validate_group_input, CoverageOptions, GroupInput, GroupProgress};
 
 /// A group's LN reference: one `width × height` plane per channel, plus
@@ -159,6 +160,7 @@ pub fn build_reference(
     // M3 Task 2: the LN reference never writes rejection bitmaps — `rej:
     // None` — signature change only, this function's own behavior is
     // unaffected.
+    let areas = common_areas(input, &frames_used, output_mode, rejection_mode, pool, cancel)?;
     let (outputs, _output_pairs) = integrate_planes(
         input,
         &frames_used,
@@ -175,6 +177,7 @@ pub fn build_reference(
         // M4c Task 3: and it never runs the large-scale second pass either
         // — `forced: None`, signature change only.
         None,
+        &areas,
         recipe,
         write_maps,
         CoverageOptions {

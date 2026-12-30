@@ -317,8 +317,8 @@ fn reweigh(
         let frame_ids: Vec<i64> = members.iter().map(|&i| i as i64).collect();
         let anchor = common_set::pick_anchor(&fwhm, &unsaturated, &frame_ids);
 
-        // The match radius is built from frame-pixel FWHMs and applied in group pixels: a map whose scale is not 1 is
-        // not corrected for, only logged.
+        // The match radius is built from frame-pixel FWHMs and applied in group pixels: it is not corrected for a map
+        // whose scale is not 1, only logged. The light is (`member_light`).
         for k in 0..n {
             let scale = map_scale(maps[k], meas(k).width, meas(k).height);
             if scale.is_finite() && (scale - 1.0).abs() > 0.05 {

@@ -77,8 +77,10 @@ pub use scale::{
 /// pair, in place of the cut at a fraction of the plane's maximum and of 4's map; 11 = the reference and the warped
 /// target are measured and fitted on their covered pixels only, the canvas' fill is no sky and no noise; 12 = `B` is the
 /// surface of the one difference `reference − A·frame`, no longer of two backgrounds, and that surface follows a slope to
-/// the border (Athenaeum issue #146); bump it again whenever an existing config's output moves.
-pub const LN_MODEL_VERSION: u32 = 12;
+/// the border (Athenaeum issue #146); 13 = the reference is integrated from frames normalized over the area they share
+/// with the group's reference where their fields differ (`INTEGRATE_VERSION` 7, Athenaeum issue #175); bump it again
+/// whenever an existing config's output moves.
+pub const LN_MODEL_VERSION: u32 = 13;
 
 /// How far from a reference star (px) a frame's star, mapped by its registration, may lie and still be that star: the
 /// pairing's radius, and the one a clipped star of a reference frame claims its reference star with.
@@ -2737,12 +2739,12 @@ mod tests {
         assert!((scale::MIN_MATCHES..=40).contains(&selected), "{selected} selected");
     }
 
-    /// The model version is 11, and the normalization hash folds it.
+    /// The model version, and that the normalization hash folds it.
     #[test]
-    fn ln_model_version_is_12() {
-        assert_eq!(LN_MODEL_VERSION, 12);
+    fn ln_model_version_is_13() {
+        assert_eq!(LN_MODEL_VERSION, 13);
         let subtree = crate::stacking::config::normalization_subtree(&crate::stacking::config::AlgorithmConfig::default());
-        assert_eq!(subtree["lnModelVersion"], serde_json::json!(12));
+        assert_eq!(subtree["lnModelVersion"], serde_json::json!(13));
     }
 
     /// Athenaeum issue #80 through `normalize_frame`, in legacy AND masked mode: with every reference star marked clipped no

@@ -28,6 +28,7 @@ use crate::integration::stats::{
 };
 use crate::integration::IntegrationError;
 use crate::resample::Interpolation;
+use crate::stacking::common_area::{common_areas, CommonAreas};
 use crate::stacking::common_set;
 use crate::stacking::ln::grid::LnScratch;
 use crate::stacking::ln::{LnFrameGrids, LnGrid};
@@ -58,8 +59,8 @@ pub struct IntegrationConfig {
     pub min_weight: f64,
     /// Range rejection on the raw pixel value: reject `raw <= range_low`; `None` (the default) rejects nothing for
     /// being low. A calibrated sample below zero is noise around a dark sky, and a pixel a registered frame does not
-    /// cover is NaN, so no floor is needed. `Some(0.0)` is for frames already aligned in another program, whose black
-    /// borders are written as 0.
+    /// cover is NaN, so no floor is needed; nor for the empty border of a frame aligned in another program, which is
+    /// found and left out by itself. `Some(0.0)` leaves out every sample at or below 0.
     pub range_low: Option<f64>,
     /// Reject `raw >= range_high`; `None` until the user turns it on.
     pub range_high: Option<f64>,
@@ -598,12 +599,14 @@ pub const SNR_GAIN_VERSION: u32 = 5;
 
 /// The version of the master light's combine, rejection and weighting ([`integrate_group`]). A signal version: it
 /// enters no hash, and no cache keys this stage. Bump it when a change moves the output numbers; the `stage_goldens`
-/// test fails until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose. 6 = Auto rejects by
-/// expected noise, not by the percentile clip, under 8 frames. 5 = the master's
+/// test fails until it does, and Athenaeum's tripwire pins it so the bump is accepted on purpose. 7 = a frame whose field
+/// is not the reference's is normalized over the area both show, and the weight of a frame of another pixel scale counts
+/// its light in the anchor's pixels (Athenaeum issue #175); one camera's frames that cover the reference keep their
+/// bits. 6 = Auto rejects by expected noise, not by the percentile clip, under 8 frames. 5 = the master's
 /// statistics (noise, sky, star figures) read the covered pixels only; no pixel of the master moves. 4 = Auto rejects
 /// by ESD, not the linear fit, from 20 frames. 3 = no range floor by default: a sample at or below zero enters the
 /// combine.
-pub const INTEGRATE_VERSION: u32 = 6;
+pub const INTEGRATE_VERSION: u32 = 7;
 
 /// The least number of stars the master's PSF SNR and the SNR gain are read on; their `reason` names "under 20 paired".
 const SNR_GAIN_MIN_STARS: usize = 20;
@@ -878,6 +881,7 @@ fn common_signals(
             ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
             alone_px: f64::INFINITY,
             anchor_fwhm_px: other_fwhm,
+            anchor_map_scale: 1.0,
         })
         .collect();
     common_set::match_member(
@@ -1436,6 +1440,9 @@ pub(crate) fn integrate_planes<'g>(
     ln: Option<&'g [Option<LnFrameGrids>]>,
     rej: Option<&RejBitmapSet>,
     forced: Option<&RejForcedSource>,
+    // The figures of the frames that show another field than the reference, from
+    // [`common_areas`]; the caller reads them once, whatever the number of passes.
+    areas: &CommonAreas,
     recipe: IntegrationRecipe,
     write_maps: bool,
     coverage: CoverageOptions,
@@ -1555,7 +1562,10 @@ pub(crate) fn integrate_planes<'g>(
         let mut local_factories: Vec<Option<Box<LocalNormRowFactory<'_>>>> = Vec::with_capacity(n);
         for (k, &i) in frame_indices.iter().enumerate() {
             let f = &frames[i];
-            let frame_ls = f.measurement.channels[p].location_scale();
+            let (ref_ls, frame_ls) = match areas.get(i).and_then(Option::as_ref) {
+                Some(planes) => planes[p],
+                None => (ref_ls, f.measurement.channels[p].location_scale()),
+            };
             let rp = rejection_pair(ref_ls, frame_ls, rejection_mode);
             let op = output_pair(ref_ls, frame_ls, output_mode);
             rejection_pairs.push(rp);
@@ -1958,6 +1968,7 @@ pub fn integrate_group(
         },
     };
 
+    let areas = common_areas(input, &included, input.normalization.output, input.normalization.rejection, pool, cancel)?;
     let (mut outputs, mut output_pairs) = integrate_planes(
         input,
         &included,
@@ -1974,6 +1985,7 @@ pub fn integrate_group(
         input.ln,
         input.rej,
         None,
+        &areas,
         recipe,
         input.integration.write_rejection_maps,
         CoverageOptions {
@@ -2084,6 +2096,7 @@ pub fn integrate_group(
                         input.ln,
                         second_set.as_ref(),
                         Some(&forced),
+                        &areas,
                         recipe,
                         input.integration.write_rejection_maps,
                         CoverageOptions {
@@ -2732,6 +2745,129 @@ mod tests {
     const TRAIL_ROW: usize = 60;
 
     /// The measurement of a frame without stars, given a FWHM of 3 pixels.
+    /// The master of [`FIELD`] px that a group of frames leaves, by the global normalization alone: no rejection, no range
+    /// floor, no local grid.
+    fn stack_globally(frames: &[StackFrame]) -> GroupOutput {
+        let normalization = NormalizationConfig::default();
+        let integration = IntegrationConfig { rejection: RejectionChoice::None, range_low: None, ..IntegrationConfig::default() };
+        let input = GroupInput {
+            psf_family: false,
+            frames,
+            reference: 0,
+            width: FIELD.0,
+            height: FIELD.1,
+            channels: 1,
+            interpolation: Interpolation::BicubicBSpline,
+            clamping: 0.3,
+            integration: &integration,
+            normalization: &normalization,
+            ln: None,
+            rej: None,
+            second_pass_bitmaps: false,
+            coverage_map: false,
+            stats_on_covered: true,
+            common_stars: None,
+        };
+        let (on_plane, on_band) = (nop_plane(), nop_band());
+        let engine = EngineProgress { on_band: &on_band, on_combine: &on_band };
+        let progress = GroupProgress { on_plane: &on_plane, engine };
+        integrate_group(&input, &MeasureOptions::for_test(9_000), &pool(), &AtomicBool::new(false), &progress, io(20_000_000)).unwrap()
+    }
+
+    const FIELD: (usize, usize) = (480, 360);
+    /// The noise of a pixel of the scene below, and its level away from the nebula.
+    const FIELD_NOISE: f32 = 0.002;
+    const FIELD_SKY: f64 = 0.02;
+
+    /// Frame `i` of a sky with a nebula in the middle of [`FIELD`], shot by a camera of `size` px whose pixels lie on the
+    /// field by `map`, with `gain` times the light on a sky higher by `sky`; the noise is the light's. `edge` columns on the
+    /// left are the empty border of an aligned light.
+    fn nebula_shot(dir: &std::path::Path, i: usize, size: (usize, usize), map: PixelMap, (gain, sky): (f64, f64), edge: usize) -> StackFrame {
+        let mut data = vec![0f32; size.0 * size.1];
+        add_noise(&mut data, FIELD_NOISE, 17_500 + i as u64);
+        for (k, v) in data.iter_mut().enumerate() {
+            if k % size.0 < edge {
+                *v = 0.0;
+                continue;
+            }
+            let (x, y) = map.forward((k % size.0) as f64, (k / size.0) as f64);
+            let r2 = (x - FIELD.0 as f64 / 2.0).powi(2) + (y - FIELD.1 as f64 / 2.0).powi(2);
+            let light = FIELD_SKY + 0.02 * (-r2 / (2.0 * 60f64.powi(2))).exp() + f64::from(*v);
+            *v = (gain * light + sky) as f32;
+        }
+        let path = dir.join(format!("shot{i}.fits"));
+        write_fits_f32(&path, size.0, size.1, 1, &data, &[]).unwrap();
+        let measurement = measured_with_fwhm(&path);
+        StackFrame { path, map, measurement, weight: weight(1.0, 1), exposure_s: 60.0, date_obs: None, frame_id: i as i64, registered_path: None }
+    }
+
+    /// Athenaeum issue #175: a camera of a small field that the nebula fills. Over its whole field its sky is the nebula, so
+    /// the pair made from the two whole fields took the nebula out of the frame and left a dark rectangle in the master.
+    /// Over the area both cameras show, the pair is the frame's own light and sky, and the master has no step.
+    #[test]
+    fn a_frame_of_a_smaller_field_leaves_no_step_in_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames: Vec<StackFrame> =
+            (0..4).map(|i| nebula_shot(dir.path(), i, FIELD, shift_map(i as f64, -(i as f64)), (1.0, 0.0), 0)).collect();
+        let without = stack_globally(&frames);
+        // 320 x 300 px of half the size: 160 x 150 px of the field, round the nebula
+        let half = Linear { kind: LinearKind::Similarity, m: [[0.5, 0.0, 160.0], [0.0, 0.5, 105.0], [0.0, 0.0, 1.0]] };
+        let (gain, sky) = (1.6, 0.03);
+        for i in 4..6 {
+            frames.push(nebula_shot(dir.path(), i, (320, 300), PixelMap::linear(half).unwrap(), (gain, sky), 0));
+        }
+        let with = stack_globally(&frames);
+        for (k, pair) in with.output_pairs[0].iter().enumerate() {
+            let f = &frames[k];
+            let whole = output_pair(
+                frames[0].measurement.channels[0].location_scale(),
+                f.measurement.channels[0].location_scale(),
+                OutputNormalization::default(),
+            );
+            if k < 4 {
+                assert_eq!(*pair, whole, "frame {k} shows the reference's field: the figures of its measurement, to the bit");
+                continue;
+            }
+            // what the pair makes of a level of the scene
+            let brought = |p: &NormalizationPair, level: f64| f64::from(p.scale) * (gain * level + sky) + f64::from(p.offset);
+            for level in [FIELD_SKY + 0.005, FIELD_SKY + 0.02] {
+                assert!((brought(pair, level) - level).abs() < 0.3 * f64::from(FIELD_NOISE), "frame {k}: {level} comes out at {}", brought(pair, level));
+            }
+            assert!((brought(&whole, FIELD_SKY + 0.02) - FIELD_SKY - 0.02).abs() > 2.0 * f64::from(FIELD_NOISE), "premise: the whole fields give another pair");
+        }
+        // along the outline: 10 x 10 px blocks inside the small field and beside it, the frames with it less those without
+        let block = |x0: usize, y0: usize| {
+            let d = |k: usize| f64::from(with.data[k] - without.data[k]);
+            (0..100).map(|j| d((y0 + j / 10) * FIELD.0 + x0 + j % 10)).sum::<f64>() / 100.0
+        };
+        for t in (0..150).step_by(10) {
+            for (x, y) in [(163, 105 + t.min(135)), (305, 105 + t.min(135)), (165 + t.min(140), 108), (165 + t.min(140), 241)] {
+                assert!(block(x, y).abs() < 0.3 * f64::from(FIELD_NOISE), "a step of {:.2e} at ({x}, {y})", block(x, y));
+            }
+        }
+    }
+
+    /// Athenaeum issue #175: a light aligned by another program, with its empty border, no range floor set. The master has
+    /// no dark line where the border ends, and the light is normalized over what it shows.
+    #[test]
+    fn an_empty_border_never_reaches_the_master() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frames: Vec<StackFrame> =
+            (0..4).map(|i| nebula_shot(dir.path(), i, FIELD, identity_map(), (1.0, 0.0), 0)).collect();
+        let without = stack_globally(&frames);
+        for i in 4..7 {
+            let edge = 90 + i;
+            frames.push(nebula_shot(dir.path(), i, FIELD, shift_map(0.4, 0.3), (1.0, 0.01), edge));
+        }
+        let with = stack_globally(&frames);
+        // the mean of each column round the border's end; one master holds the other's frames
+        for x in 80..115 {
+            let d: f64 = (4..FIELD.1 - 4).map(|y| f64::from(with.data[y * FIELD.0 + x] - without.data[y * FIELD.0 + x])).sum();
+            let step = d / (FIELD.1 - 8) as f64;
+            assert!(step.abs() < 0.3 * f64::from(FIELD_NOISE), "column {x}: {step:.2e}");
+        }
+    }
+
     fn measured_with_fwhm(path: &std::path::Path) -> FrameMeasurement {
         let mut m = measure_frame(path, &MeasureOptions::for_test(9_000), None, &AtomicBool::new(false)).unwrap();
         m.channels[0].fwhm_px = Some(3.0);
@@ -3522,6 +3658,7 @@ mod tests {
             Some(&grids),
             None,
             None,
+            &Vec::new(),
             IntegrationRecipe::average(Rejection::None),
             false,
             CoverageOptions::default(),
@@ -5553,6 +5690,7 @@ mod tests {
             None,
             None,
             None,
+            &Vec::new(),
             recipe,
             false,
             CoverageOptions::default(),

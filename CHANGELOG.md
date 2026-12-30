@@ -5,6 +5,36 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**What you gain.** Frames of a camera with a smaller field, or with finer pixels, no longer leave a dark rectangle in the
+master, and frames another program aligned no longer leave a black line. A group of one camera whose frames cover the
+reference gives the same master as before, bit for bit.
+
+**What breaks.** For the command: nothing to change; `register` and the steps after it run again once. For the library:
+
+| Changed | Now |
+| ---- | ---- |
+| `stacking::common_set::Candidate` | a new field, `anchor_map_scale` (the anchor's `map.linear.scale()`): a struct literal needs it |
+| `stacking::common_set::CommonFlux::tflux` | counted in the anchor's pixels, no longer in the frame's own |
+
+### Fixed
+
+- **The weight of a frame with another pixel scale** (Athenaeum issue #175). A star's light was summed over the frame's own
+  pixels, so a camera with pixels 2.5 times finer weighed 6.4 times too much. The light is now counted in the pixels of
+  the group's anchor frame.
+- **The normalization of a frame with another field.** The sky and the spread of such a frame were read over its whole field
+  and compared with the whole field of the reference. Where a nebula filled the small field it was taken for sky and
+  subtracted. Both frames are now read over the area they share, when that is under 97 % of what the two cover. A faint step
+  can remain where bright nebula crosses the edge of the small field: the scale is a ratio of noise, not of the stars' light.
+- **The black border of a frame another program aligned** is no data to `register`, `normalize` and `stack`, with no option
+  set. Its zeros were resampled into the sky beside them. A 0 inside the picture stays a measured value.
+  `--set integration.rangeLow=0` is no longer needed for such frames; it works as before.
+
+### Added
+
+- In the library: `integration::plane_reader::EmptyBorder`.
+
 ## [0.7.1] — 2026-12-30
 
 No stack changes by this release, and there is nothing to run again.
