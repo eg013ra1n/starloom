@@ -7,7 +7,7 @@ It is two things in one crate:
 - **a command**, `starloom`, that goes from a folder of raw frames to a master;
 - **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-Coming from 0.6.0? There is nothing to change; where a group lost frames, run `register` again, and the steps after it. Coming from 0.5? The command is used as before: run `measure` again on a folder you have, and the steps after it. A program that uses the library finds what changed in the table of [0.6.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
+Coming from 0.6? The command is used as before; on a folder with lights saved as whole numbers run `measure` again, and the steps after it, and where 0.6.0 lost frames of a group, `register` and the steps after it. Coming from 0.5? The command is used as before: run `measure` again on a folder you have, and the steps after it. A program that uses the library finds what changed in the tables of [0.6.0 and 0.7.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
 
 ## Install
 
@@ -48,7 +48,7 @@ It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help
 
 ```toml
 [dependencies]
-starloom = "0.6"
+starloom = "0.7"
 ```
 
 This takes the default layers, `stack` and `ts`. See [The library](#the-library).
@@ -267,7 +267,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 The default is `stack` and `ts`. To take less, or more:
 
 ```toml
-starloom = { version = "0.6", default-features = false, features = ["engine"] }
+starloom = { version = "0.7", default-features = false, features = ["engine"] }
 ```
 
 Finding the map between two frames from their star lists:
