@@ -1,6 +1,6 @@
 [package]
 name = "starloom"
-version = "0.7.0"
+version = "0.7.1"
 description = "Astrophotography stacking, as a library and a command: calibration, star measurement, registration, local normalization, rejection, integration and drizzle of FITS and XISF frames"
 edition = "2021"
 rust-version = "1.96"
@@ -28,7 +28,7 @@ features = ["cli"]
 # `engine`: the image pipeline. `serde`: the `star_measure` / `stats` types a stacking config stores.
 rustafits = { version = "3.0.0", default-features = false, features = ["serde"], optional = true }
 # `stack`: the registration quad matcher.
-solvemyastro = { version = "0.5.0", optional = true }
+solvemyastro = { version = ">=0.5.0, <0.7", optional = true }
 # no-serde-warnings: ts-rs cannot parse type-irrelevant serde attrs and warns on every build.
 ts-rs = { version = "12", features = ["chrono-impl", "no-serde-warnings"], optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -41,8 +41,6 @@ byteorder = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
-# The code does not use it any more; it goes with the next change of the dependencies.
-postcard = { version = "1", features = ["use-std"], optional = true }
 # `pipeline`: the plan file and `--config` file (TOML) and the input globs. Versions are Athenaeum's lock's.
 toml = { version = "1", optional = true }
 glob = { version = "0.3", optional = true }
@@ -59,7 +57,7 @@ default = ["stack", "ts"]
 # Layer 2: needs the rustafits image pipeline (integration, light calibration, cosmetic correction).
 engine = ["dep:rustafits"]
 # Layer 3: registration, measurement, rejection, drizzle, weighting. Needs the quad matcher.
-stack = ["engine", "dep:solvemyastro", "dep:postcard"]
+stack = ["engine", "dep:solvemyastro"]
 # Layer 4: the working-folder pipeline the `starloom` command drives (inputs, config levels, versioned folder formats, stages).
 # It runs on the caller's rayon pool and writes no stdout or stderr (logs are `tracing`).
 pipeline = ["stack", "dep:toml", "dep:glob"]

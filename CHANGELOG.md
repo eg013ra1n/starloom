@@ -5,6 +5,16 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] — 2026-12-30
+
+No stack changes by this release, and there is nothing to run again.
+
+### Changed
+
+- It builds with solvemyastro 0.6 as well as 0.5. Starloom takes only the matching of star patterns from it, which is the
+  same code in both.
+- `postcard`, which no code used any more, is no longer a dependency.
+
 ## [0.7.0] — 2026-12-30
 
 **What you gain.** Lights that another program calibrated and saved as whole numbers (16 bits, as ASTAP and Siril can) now
