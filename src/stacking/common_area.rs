@@ -8,6 +8,11 @@
 //! along its whole outline (Athenaeum issue #175). So such a frame and the reference are both read again, over the pixels
 //! whose patch of sky the other one shows too, by the statistic Measure uses.
 //!
+//! A pixel is part of that area when it holds data and so does the pixel of the other frame that lies on the same patch of
+//! sky, each judged at its own centre. Both sides are then one patch of sky to half a pixel; a coarser cut would leave
+//! each frame another strip of a sloping sky, and the pair an offset. No data is what lies outside a frame, its empty border and a
+//! sample that is not a number.
+//!
 //! Only a frame whose outline, or the reference's, crosses the master is read again: one that shares less than
 //! [`MIN_REFERENCE_COVERAGE`] of the area the two cover there. Every other frame keeps the figures of its measurement.
 //!
@@ -22,7 +27,6 @@
 //!   science-grade astronomical image mosaicking", International Journal of Computational Science and Engineering 4, 73
 //!   (2009): the backgrounds of overlapping images are matched on the area where they overlap.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -46,9 +50,9 @@ pub(crate) type CommonAreas = Vec<Option<Vec<(LocationScale, LocationScale)>>>;
 /// The probes along each side of the master that tell how much of it two frames share, as many as
 /// [`reference_coverage`](super::weights::reference_coverage) takes.
 const PROBES: usize = 32;
-/// The side of the squares, px, a frame is cut into to tell which of its pixels the other frame shows: the edge of the shared
-/// area is known to half of it, which a median and a scale over the area do not feel.
-const CELL_PX: usize = 16;
+/// The distance, px, of the points at which the map from one frame to the other is evaluated; it is linear between them, to
+/// far under a hundredth of a pixel, as the displacement grids of [`PixelMap`] are at twice the distance.
+const MAP_STEP_PX: usize = 16;
 
 /// One frame's file, opened, and where it lies on the master.
 struct Field<'a> {
@@ -56,78 +60,138 @@ struct Field<'a> {
     map: &'a PixelMap,
     reader: PlaneReader,
     border: Option<EmptyBorder>,
+    /// At which of the [`PROBES`] x [`PROBES`] probes of the master it has data.
+    shows: Vec<bool>,
 }
 
 impl<'a> Field<'a> {
-    fn open(frame: &'a StackFrame) -> Result<Field<'a>, IntegrationError> {
-        let reader = PlaneReader::open(&frame.path)?;
+    /// The frame at `path`, which `map` lays on a master of `width` x `height`.
+    fn open(path: &'a Path, map: &'a PixelMap, (width, height): (usize, usize)) -> Result<Field<'a>, IntegrationError> {
+        let reader = PlaneReader::open(path)?;
         let border = EmptyBorder::of(&reader)?;
-        Ok(Field { path: &frame.path, map: &frame.map, reader, border })
+        let mut field = Field { path, map, reader, border, shows: Vec::new() };
+        let at = |k: usize, side: usize| (k as f64 + 0.5) * side as f64 / PROBES as f64 - 0.5;
+        let probes: Vec<Option<usize>> = (0..PROBES * PROBES)
+            .into_par_iter()
+            .map(|k| {
+                let (x, y) = map.inverse_exact(at(k % PROBES, width), at(k / PROBES, height));
+                let pixel = field.pixel_at(x, y)?;
+                let w = field.reader.width();
+                (!field.border.as_ref().is_some_and(|b| b.holds(pixel % w, pixel / w))).then_some(pixel)
+            })
+            .collect();
+        field.shows = field.with_data(&probes)?;
+        Ok(field)
     }
 
-    /// Whether the frame has a pixel with data at (`x`, `y`) of the master.
-    fn shows(&self, x: f64, y: f64) -> bool {
-        let (sx, sy) = self.map.inverse_exact(x, y);
-        let (sx, sy) = ((sx + 0.5).floor(), (sy + 0.5).floor());
-        // a position that is not a number fails the first test
-        sx >= 0.0
-            && sy >= 0.0
-            && sx < self.reader.width() as f64
-            && sy < self.reader.height() as f64
-            && !self.border.as_ref().is_some_and(|b| b.holds(sx as usize, sy as usize))
-    }
-
-    /// Which of this frame's pixels show a patch of sky that `other` shows too, its own empty border left out.
-    fn shared_with(&self, other: &Field<'_>) -> Vec<bool> {
+    /// The pixel that holds the point (`x`, `y`) of this frame.
+    fn pixel_at(&self, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = ((x + 0.5).floor(), (y + 0.5).floor());
         let (w, h) = (self.reader.width(), self.reader.height());
-        let mut shared = vec![false; w * h];
-        shared.par_chunks_mut(w * CELL_PX).enumerate().for_each(|(band, rows)| {
-            let y0 = band * CELL_PX;
-            let y = y0 as f64 + ((rows.len() / w) as f64 - 1.0) / 2.0;
-            for x0 in (0..w).step_by(CELL_PX) {
-                let x1 = (x0 + CELL_PX).min(w);
-                let (gx, gy) = self.map.forward_exact((x0 + x1 - 1) as f64 / 2.0, y);
-                if other.shows(gx, gy) {
-                    rows.chunks_exact_mut(w).for_each(|row| row[x0..x1].fill(true));
-                }
+        // a position that is not a number fails the first test
+        (x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64).then(|| y as usize * w + x as usize)
+    }
+
+    /// Which of `pixels` hold a number in every plane. A look at [`PROBES`] rows tells a frame without a gap, as nearly all
+    /// are, from one whose rows have to be read one by one.
+    fn with_data(&self, pixels: &[Option<usize>]) -> Result<Vec<bool>, IntegrationError> {
+        let (w, h) = (self.reader.width(), self.reader.height());
+        let mut data: Vec<bool> = pixels.iter().map(Option::is_some).collect();
+        let (mut row, mut scratch) = (vec![0f32; w], Vec::new());
+        for p in 0..self.reader.channels() {
+            let mut gaps = false;
+            for k in 0..PROBES {
+                self.reader.read_rows_with_scratch(p, (2 * k + 1) * h / (2 * PROBES), 1, &mut row, &mut scratch)?;
+                gaps |= row.iter().any(|v| !v.is_finite());
             }
-            if let Some(border) = &self.border {
-                border.clear(y0, rows);
+            if !gaps {
+                continue;
+            }
+            let mut by_row: Vec<(usize, usize)> = pixels.iter().enumerate().filter_map(|(k, &pixel)| Some((pixel?, k))).collect();
+            by_row.sort_unstable();
+            let mut held = None;
+            for (pixel, k) in by_row {
+                if held != Some(pixel / w) {
+                    self.reader.read_rows_with_scratch(p, pixel / w, 1, &mut row, &mut scratch)?;
+                    held = Some(pixel / w);
+                }
+                data[k] &= row[pixel % w].is_finite();
+            }
+        }
+        Ok(data)
+    }
+
+    /// Plane `p` in Measure's unit, its empty border no data (NaN), and the domain Measure reads it in.
+    fn plane(&self, p: usize) -> Result<(Vec<f32>, sm::Domain), IntegrationError> {
+        let (domain, raw, _) = file_domain(self.path, &self.reader, None)?;
+        let mut data = match raw.as_ref().and_then(|r| raw_plane(r, p)) {
+            Some(plane) => plane.to_vec(),
+            None => self.reader.read_plane(p)?,
+        };
+        if let Some(border) = &self.border {
+            border.blank(0, &mut data);
+        }
+        Ok((data, domain))
+    }
+
+    /// Which pixels of this frame's plane `own` hold data where the plane `others` of `other` does too.
+    fn shared_with(&self, own: &[f32], other: &Field<'_>, others: &[f32]) -> Vec<bool> {
+        let (w, h) = (self.reader.width(), self.reader.height());
+        let columns = w.div_ceil(MAP_STEP_PX) + 1;
+        let across: Vec<(f64, f64)> = (0..columns * (h.div_ceil(MAP_STEP_PX) + 1))
+            .into_par_iter()
+            .map(|k| {
+                let (x, y) = self.map.forward_exact((k % columns * MAP_STEP_PX) as f64, (k / columns * MAP_STEP_PX) as f64);
+                other.map.inverse_exact(x, y)
+            })
+            .collect();
+        let between = |a: (f64, f64), b: (f64, f64), t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let part = |at: usize| (at % MAP_STEP_PX) as f64 / MAP_STEP_PX as f64;
+        let mut shared = vec![false; w * h];
+        shared.par_chunks_mut(w).zip(own.par_chunks(w)).enumerate().for_each(|(y, (row, own))| {
+            let above = &across[y / MAP_STEP_PX * columns..][..columns];
+            let below = &across[(y / MAP_STEP_PX + 1) * columns..][..columns];
+            let ends: Vec<(f64, f64)> = above.iter().zip(below).map(|(&a, &b)| between(a, b, part(y))).collect();
+            for (x, (shared, own)) in row.iter_mut().zip(own).enumerate() {
+                let i = x / MAP_STEP_PX;
+                let (ox, oy) = between(ends[i], ends[i + 1], part(x));
+                *shared = own.is_finite() && other.pixel_at(ox, oy).is_some_and(|k| others[k].is_finite());
             }
         });
         shared
     }
 
-    /// The location and scale of plane `p` over the pixels `shared` marks, by the statistic and in the unit of Measure;
+    /// The location and scale of `data`, a plane of this frame, over the pixels `shared` marks, by the statistic of Measure;
     /// `None` where the area is too small for one, or flat.
-    fn figures(&self, p: usize, shared: &[bool], est: ScaleEstimator) -> Result<Option<LocationScale>, IntegrationError> {
+    fn figures(&self, data: &[f32], domain: &sm::Domain, shared: &[bool], est: ScaleEstimator) -> Option<LocationScale> {
         if shared.iter().filter(|&&s| s).count() < MIN_STATS_RECT_PX * MIN_STATS_RECT_PX {
-            return Ok(None);
+            return None;
         }
-        let (domain, raw, _) = file_domain(self.path, &self.reader, None)?;
-        let data: Cow<'_, [f32]> = match raw.as_ref().and_then(|r| raw_plane(r, p)) {
-            Some(plane) => Cow::Borrowed(plane),
-            None => Cow::Owned(self.reader.read_plane(p)?),
-        };
-        let sky = sm::sky_level(&data, self.reader.width(), self.reader.height(), Some(shared), &domain, est);
+        let sky = sm::sky_level(data, self.reader.width(), self.reader.height(), Some(shared), domain, est);
         let ls = LocationScale { location: sky.location as f32, scale: sky.scale as f32 };
-        Ok((ls.location.is_finite() && ls.scale.is_finite() && ls.scale > 0.0).then_some(ls))
+        (ls.location.is_finite() && ls.scale.is_finite() && ls.scale > 0.0).then_some(ls)
     }
 }
 
-/// The share of the area that `a` and `b` cover on the master (`width` x `height`) which both cover; `None` when neither
-/// is on it.
-fn shared_part(a: &Field<'_>, b: &Field<'_>, width: usize, height: usize) -> Option<f64> {
-    let at = |k: usize, side: usize| (k as f64 + 0.5) * side as f64 / PROBES as f64 - 0.5;
-    let (both, either) = (0..PROBES * PROBES)
-        .into_par_iter()
-        .map(|k| {
-            let (x, y) = (at(k % PROBES, width), at(k / PROBES, height));
-            let (a, b) = (a.shows(x, y), b.shows(x, y));
-            (usize::from(a && b), usize::from(a || b))
-        })
-        .reduce(|| (0, 0), |s, t| (s.0 + t.0, s.1 + t.1));
+/// The share of the area that `a` and `b` cover on the master which both cover; `None` when neither is on it.
+fn shared_part(a: &Field<'_>, b: &Field<'_>) -> Option<f64> {
+    let count = |f: fn(bool, bool) -> bool| a.shows.iter().zip(&b.shows).filter(|(&a, &b)| f(a, b)).count();
+    let (both, either) = (count(|a, b| a && b), count(|a, b| a || b));
     (either > 0).then(|| both as f64 / either as f64)
+}
+
+/// The figures of plane `p` of `reference` and of `field` over the area both show, in that order; `None` when it is too small,
+/// or one of them is flat there.
+fn over_shared(
+    reference: &Field<'_>,
+    field: &Field<'_>,
+    p: usize,
+    est: ScaleEstimator,
+) -> Result<Option<(LocationScale, LocationScale)>, IntegrationError> {
+    let ((r, r_domain), (f, f_domain)) = (reference.plane(p)?, field.plane(p)?);
+    let of_reference = reference.figures(&r, &r_domain, &reference.shared_with(&r, field, &f), est);
+    let of_field = field.figures(&f, &f_domain, &field.shared_with(&f, reference, &r), est);
+    Ok(of_reference.zip(of_field))
 }
 
 /// The figures of `frame` and of the reference over the area both show; `None` when it is to keep those of its
@@ -137,19 +201,16 @@ fn of_frame(
     reference: &Field<'_>,
     frame: &StackFrame,
 ) -> Result<Option<Vec<(LocationScale, LocationScale)>>, IntegrationError> {
-    let field = Field::open(frame)?;
-    let Some(share) = shared_part(reference, &field, input.width, input.height) else {
+    let field = Field::open(&frame.path, &frame.map, (input.width, input.height))?;
+    let Some(share) = shared_part(reference, &field) else {
         return Ok(None);
     };
     if share >= MIN_REFERENCE_COVERAGE {
         return Ok(None);
     }
-    let est = input.normalization.scale_estimator;
-    let (of_reference, of_field) = (reference.shared_with(&field), field.shared_with(reference));
     let mut planes = Vec::with_capacity(input.channels);
     for p in 0..input.channels {
-        let (r, f) = (reference.figures(p, &of_reference, est)?, field.figures(p, &of_field, est)?);
-        let (Some(r), Some(f)) = (r, f) else {
+        let Some((r, f)) = over_shared(reference, &field, p, input.normalization.scale_estimator)? else {
             warn!(
                 path = %frame.path.display(),
                 frame_id = frame.frame_id,
@@ -198,10 +259,11 @@ pub(crate) fn common_areas(
             "normalization: the frame could not be read; the whole field's figures stand"
         );
     };
-    let reference = match Field::open(&input.frames[input.reference]) {
+    let base = &input.frames[input.reference];
+    let reference = match pool.install(|| Field::open(&base.path, &base.map, (input.width, input.height))) {
         Ok(field) => field,
         Err(e) => {
-            unread(&input.frames[input.reference], e);
+            unread(base, e);
             return Ok(areas);
         }
     };
@@ -219,4 +281,75 @@ pub(crate) fn common_areas(
         info!(count = partial, of = frame_indices.len(), "normalization: frames read over the area they share with the reference");
     }
     Ok(areas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fits_writer::write_fits_f32;
+    use crate::geometry::{Linear, LinearKind};
+    use crate::test_support::add_noise;
+
+    const SIDE: usize = 512;
+    const NOISE: f32 = 0.0005;
+
+    fn shifted(dx: f64) -> PixelMap {
+        PixelMap::linear(Linear { kind: LinearKind::Similarity, m: [[1.0, 0.0, dx], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] }).unwrap()
+    }
+
+    /// A frame of `width` x [`SIDE`] px whose pixel in column `x` holds `value(x)` and noise.
+    fn shot(dir: &Path, name: &str, width: usize, value: impl Fn(usize) -> f32) -> std::path::PathBuf {
+        let mut data = vec![0f32; width * SIDE];
+        add_noise(&mut data, NOISE, name.bytes().map(u64::from).sum());
+        data.iter_mut().enumerate().for_each(|(k, v)| *v += value(k % width));
+        let path = dir.join(name);
+        write_fits_f32(&path, width, SIDE, 1, &data, &[]).unwrap();
+        path
+    }
+
+    fn whole_minus(reference: &Field<'_>, field: &Field<'_>) -> f32 {
+        let (r, f) = over_shared(reference, field, 0, ScaleEstimator::Bwmv).unwrap().expect("figures");
+        r.location - f.location
+    }
+
+    /// The drift of a night, 20 px, over a sky that slopes. The two frames show the same sky, so the pair has no offset; each
+    /// side is cut to it at the pixel. Cut in squares of 16 px, the two strips lay 4 px apart, and the pair had 4 px of slope.
+    #[test]
+    fn a_drift_over_a_sloping_sky_gives_no_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let slope = 1e-4f32;
+        let paths = [shot(dir.path(), "first.fits", SIDE, |x| 0.02 + slope * x as f32), shot(dir.path(), "drifted.fits", SIDE, |x| 0.02 + slope * (x + 20) as f32)];
+        let maps = [shifted(0.0), shifted(20.0)];
+        let [first, drifted] = [0, 1].map(|i| Field::open(&paths[i], &maps[i], (SIDE, SIDE)).unwrap());
+        assert!(shared_part(&first, &drifted).unwrap() < MIN_REFERENCE_COVERAGE, "premise: the drift is read again");
+        let (a, b) = (first.plane(0).unwrap().0, drifted.plane(0).unwrap().0);
+        for (k, s) in first.shared_with(&a, &drifted, &b).into_iter().enumerate() {
+            assert_eq!(s, k % SIDE >= 20, "column {} of the first frame", k % SIDE);
+        }
+        for (k, s) in drifted.shared_with(&b, &first, &a).into_iter().enumerate() {
+            assert_eq!(s, k % SIDE < SIDE - 20, "column {} of the drifted frame", k % SIDE);
+        }
+        let offset = whole_minus(&first, &drifted);
+        assert!(offset.abs() < 0.5 * slope, "{:.2} px of slope", offset / slope);
+    }
+
+    /// A sample that is not a number is no data on either side: a nebula the reference has no pixel for is not read in the
+    /// frame, and a frame that holds NaN where another writes zeros does not pass for one that covers the field.
+    #[test]
+    fn a_pixel_without_a_number_is_outside_the_shared_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let sky = |x: usize| if (50..150).contains(&x) { 0.05 } else { 0.02 };
+        let gap = shot(dir.path(), "gap.fits", SIDE, |x| if x < 150 { f32::NAN } else { sky(x) });
+        let full = shot(dir.path(), "full.fits", SIDE, sky);
+        let small = shot(dir.path(), "small.fits", 160, |x| sky(x + 50));
+        let (still, aside) = (shifted(0.0), shifted(50.0));
+        let open = |path, map| Field::open(path, map, (SIDE, SIDE)).unwrap();
+        let (gap, full, small) = (open(&gap, &still), open(&full, &still), open(&small, &aside));
+        for (reference, field) in [(&gap, &small), (&small, &gap), (&gap, &full), (&full, &gap)] {
+            let offset = whole_minus(reference, field);
+            assert!(offset.abs() < 0.3 * NOISE, "{offset:.2e}");
+        }
+        let share = shared_part(&full, &gap).unwrap();
+        assert!((share - (SIDE - 150) as f64 / SIDE as f64).abs() < 0.03, "{share}");
+    }
 }
