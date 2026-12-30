@@ -210,7 +210,7 @@ pub(crate) fn header_cards(path: &Path) -> Result<Vec<Card>> {
 
 /// Structure of the file, which the writer makes itself, and keywords that describe the pixels of the source and not
 /// of its resampled copy.
-fn is_structural(key: &str) -> bool {
+pub(crate) fn is_structural(key: &str) -> bool {
     matches!(
         key,
         "SIMPLE" | "BITPIX" | "EXTEND" | "BZERO" | "BSCALE" | "BLANK" | "PCOUNT" | "GCOUNT" | "XTENSION" | "END" | "COMMENT" | "HISTORY"
@@ -236,11 +236,17 @@ pub(crate) fn is_wcs(key: &str) -> bool {
 }
 
 /// The cards a registered frame does not keep from its source: the mosaic's CFA description (the frame is resampled, so
-/// it has none); every `ATH_*` card and `CALSTAT` (Athenaeum's, and a registered file is starloom's own, P2-R6, SL-8);
-/// the checksums, which describe the source's bytes and would fail on the copy; and the source's own stamps (`SLM_VER`,
-/// `SLM_CFG`, `SLM_PLV`, which name the stage that wrote it, and `SLM_REF` of an earlier registration).
+/// it has none), `CALSTAT` (Athenaeum's, and a registered file is starloom's own, P2-R6) and the stamps of the file
+/// itself ([`is_foreign_stamp`]).
 fn is_dropped_from_source(key: &str) -> bool {
-    matches!(key, "BAYERPAT" | "XBAYROFF" | "YBAYROFF" | "CALSTAT" | "CHECKSUM" | "DATASUM")
+    matches!(key, "BAYERPAT" | "XBAYROFF" | "YBAYROFF" | "CALSTAT") || is_foreign_stamp(key)
+}
+
+/// The cards no copy of a frame keeps: every `ATH_*` card (Athenaeum's, SL-8); the checksums, which describe the source's
+/// bytes and would fail on the copy; and the source's own stamps (`SLM_VER`, `SLM_CFG`, `SLM_PLV`, which name the stage
+/// that wrote it, and `SLM_REF` of an earlier registration).
+pub(crate) fn is_foreign_stamp(key: &str) -> bool {
+    matches!(key, "CHECKSUM" | "DATASUM")
         || key.starts_with("ATH_")
         || matches!(key, SLM_VER | SLM_CFG | SLM_PLV | SLM_REF)
 }
@@ -405,7 +411,9 @@ pub fn register(
     let sub = subset_measure(measure, frames)?;
     let reference = match reference {
         ReferenceChoice::File(path) => {
-            ReferenceChoice::File(std::path::absolute(path).with_context(|| format!("cannot make {} absolute", path.display()))?)
+            let abs = std::path::absolute(path).with_context(|| format!("cannot make {} absolute", path.display()))?;
+            // A light of whole numbers `measure` made a float copy of is that copy from here on.
+            ReferenceChoice::File(measure.frame_of(&abs).map_or(abs, |f| f.file.clone()))
         }
         ReferenceChoice::Auto => ReferenceChoice::Auto,
     };
@@ -732,6 +740,7 @@ mod tests {
     fn row(id: usize, stars: f64) -> MeasureFrame {
         MeasureFrame {
             file: PathBuf::from(format!("f{id}.fits")),
+            source: None,
             measurement: Some(FrameMeasurement {
                 width: 64,
                 height: 48,

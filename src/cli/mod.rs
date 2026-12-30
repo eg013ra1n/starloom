@@ -63,7 +63,7 @@ use crate::pipeline::formats::{
 };
 use crate::pipeline::{
     is_refusal, Refusal, append_history, begin_writing, build_master, calibrate, calibrated_dir, config_hash, effective_config,
-    expand_calibration_frames, expand_inputs, frames_or_upstream, ln_dir, measure, measure_dir, normalize, read_plan, register,
+    expand_calibration_frames, expand_inputs, float_dir, frames_or_upstream, ln_dir, measure, measure_dir, normalize, read_plan, register,
     register_dir, run, stack, stack_dir, CalGroup, CalSource, Ctx, FlatPrecalSource, HistoryRow, InputKind, Manifest, MasterKind,
     ReferenceChoice, RegisterReport, Stage,
 };
@@ -751,6 +751,14 @@ fn cmd_measure(env: &Env, a: &MeasureArgs) -> Result<Outcome, Fail> {
     let frames = frames_for(env, Stage::Measure, &a.frames, None)?;
     env.begin_stage();
     let report = measure(&env.ctx(), &env.cfg, &frames, a.gain, a.stars).fail()?;
+    let copied = report.frames.iter().filter(|f| f.source.is_some()).count();
+    if copied > 0 {
+        note_line(&format!(
+            "{copied} of {} frames hold whole numbers; 32-bit float copies of them from 0 to 1 are in {}, and every later command reads those",
+            report.frames.len(),
+            float_dir(&env.work).display()
+        ));
+    }
     Ok(Outcome {
         frames: report.frames.len(),
         excluded: report.frames.iter().filter(|f| !f.included).count(),

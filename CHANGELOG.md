@@ -5,6 +5,32 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**What you gain.** Lights that another program calibrated and saved as whole numbers (16 bits, as ASTAP and Siril can) now
+stack like float ones: `normalize` works on them, and the master's SNR gain is measured.
+
+**What breaks.** For the command: nothing to change. Run `measure` again on a folder with such lights, and the steps after
+it. For the library:
+
+| Changed | Now |
+| ---- | ---- |
+| `pipeline::MeasureFrame` | a new field, `source` (`None` for a frame measured as it was given): a struct literal needs it |
+
+### Fixed
+
+- **`measure` brings lights of whole numbers to 0 to 1** (Athenaeum issue #159). The steps after it read values from 0 to 1,
+  so `normalize` refused such a group, the stack fell back to the global normalization and the SNR gain was 0. Each such light
+  is now written once as 32-bit float into `<work>/float/`, by the scale rule `calibrate` reads a raw light by, and the later
+  steps read that copy; they still take the names of your own files. The stack is bit for bit that of a float light of the
+  same numbers, and a group may mix both kinds. Nothing changes for float lights.
+- `measure` refuses, before it reads a pixel, a light of whole numbers whose `BSCALE` is not 1, and a frame `calibrate`
+  debayered that was saved again as whole numbers (itself or its mosaic); the message says what to give instead.
+
+### Added
+
+- In the library: `pipeline::whole_numbers`, `pipeline::float_dir`, `pipeline::FLOAT_DIR` and `MeasureReport::frame_of`.
+
 ## [0.6.1] — 2026-12-29
 
 **What you gain.** A group no longer falls apart because its automatic reference is a frame the others do not register on. Of

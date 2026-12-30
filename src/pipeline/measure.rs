@@ -15,6 +15,9 @@
 //! runs it again over the stored values and never measures again. The fold lives in `finish` only: reading
 //! `measure.json` returns the values before it, and a report `finish` has folded says so ([`MeasureReport::folded`]).
 //!
+//! A light another program saved as whole numbers is brought to 0 to 1 first, in a float copy under `<work>/float/`
+//! ([`whole_numbers`](crate::pipeline::whole_numbers)); the copy is what is measured and what the later stages read.
+//!
 //! Measure reads plain FITS only, as Athenaeum's run does: an XISF or compressed frame is refused with the reason,
 //! and `calibrate` writes plain FITS unless `--format xisf` was given. Everything that decodes a pixel or fits a star
 //! runs on the context's pool.
@@ -42,7 +45,8 @@ use crate::pipeline::cards::SLM_CDBM;
 use crate::pipeline::drizzle::mosaic_of;
 use crate::pipeline::master::{cfa_of, frame_facts};
 use crate::pipeline::versions::recorded_versions;
-use crate::pipeline::{frame_stem, order_lights, warn_user, Ctx, FrameMap, Stage};
+use crate::pipeline::whole_numbers::{float_dir, needs_a_copy, write_float_copy};
+use crate::pipeline::{config_hash, frame_stem, order_lights, warn_user, Ctx, FrameMap, Stage};
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::fits_artifact::write_fits;
 use crate::stacking::measure::{
@@ -245,8 +249,12 @@ pub(crate) fn measure_outside_the_stack(ctx: &Ctx<'_>, cfg: &AlgorithmConfig, fi
 
 /// One input frame on its way through the stage.
 struct Member {
-    /// The frame, absolute.
+    /// The frame as the later stages read it, absolute: the one given, or its float copy where the stage leaves it.
     file: PathBuf,
+    /// The file this stage reads: `file`, or the float copy before it is renamed into place.
+    read: PathBuf,
+    /// The light of whole numbers the float copy is made from.
+    source: Option<PathBuf>,
     /// The frame's file stem, which names its products.
     stem: String,
     /// Why the frame is out before any pixel is read (unreadable); `None` when it will be measured.
@@ -431,6 +439,10 @@ fn persist(dir: &Path, stem: &str, whole: bool, fits: &[Vec<StarFit>], stars_csv
 /// `SLM_GAIN`, else `EGAIN` times `SLM_CSCL`, from its header, and a run with frames that have neither says so once.
 /// `stars_csv` adds a CSV of every accepted star per plane.
 ///
+/// A frame of whole numbers is written to `<work>/float/<stem>.fits` as 32-bit float from 0 to 1 and measured there: the
+/// report's row names the copy, and the light it was made from as its `source`. One whose header does not tell its scale
+/// refuses the whole run before any pixel is read.
+///
 /// A frame's exposure and date come from the raw light's facts the `calibrate` entry recorded for it, else from the
 /// frame's own header; the weight keyword is read from the calibrated frame's header. `fwhm_arcsec` in `measure.csv`
 /// needs the pixel size and focal length of those facts and is empty without them.
@@ -508,15 +520,37 @@ fn run(
     let opts = cfg.measure_options();
 
     // What each frame is: its size and planes, and its gain.
+    let float_final = float_dir(work);
+    let float_part = part_path(&float_final);
     let mut members: Vec<Member> = Vec::with_capacity(files.len());
     for file in &files {
+        let mut whole = false;
         let (unreadable, size) = match PlaneReader::open(file) {
-            Ok(r) if r.channels() > 0 => (None, (r.width(), r.height())),
+            Ok(r) if r.channels() > 0 => {
+                whole = needs_a_copy(file, &r)?;
+                (None, (r.width(), r.height()))
+            }
             Ok(_) => (Some("calibrated frame has no planes".to_string()), (0, 0)),
             Err(e) => (Some(format!("calibrated frame unreadable: {e}")), (0, 0)),
         };
-        let frame_gain = if unreadable.is_none() { gain.or_else(|| header_gain(file)) } else { None };
-        members.push(Member { file: file.clone(), stem: frame_stem(file).to_string(), unreadable, size, gain: frame_gain });
+        let stem = frame_stem(file).to_string();
+        members.push(if whole {
+            let name = format!("{stem}.fits");
+            let copy = float_final.join(&name);
+            sources.insert(copy.clone(), sources[file].clone());
+            // its gain is read off the copy, once that is written
+            Member { file: copy, read: float_part.join(name), source: Some(file.clone()), stem, unreadable, size, gain: None }
+        } else {
+            let gain = if unreadable.is_none() { gain.or_else(|| header_gain(file)) } else { None };
+            Member { file: file.clone(), read: file.clone(), source: None, stem, unreadable, size, gain }
+        });
+    }
+    let copies = members.iter().any(|m| m.source.is_some());
+    if let Some(m) = members.iter().find(|m| copies && m.source.is_none() && m.file.starts_with(&float_final)) {
+        refuse!(
+            "{}: this is a float copy an earlier measure made, and this one writes that folder again; give measure the light it was made from",
+            m.file.display()
+        );
     }
     // One user-facing warning: the sentence to the progress sink and the log, once ([`warn_user`]).
     let warn = |message: &str| warn_user(ctx, message);
@@ -529,39 +563,45 @@ fn run(
     let final_dir = measure_dir(work);
     let part_dir = part_path(&final_dir);
     remove_dir_if_present(&part_dir)?;
+    remove_dir_if_present(&float_part)?;
+    let clean = || {
+        for dir in [&part_dir, &float_part] {
+            if let Err(e) = remove_dir_if_present(dir) {
+                tracing::warn!(path = %dir.display(), error = %format!("{e:#}"), "cannot remove a half-written stage folder");
+            }
+        }
+    };
     std::fs::create_dir_all(&part_dir).with_context(|| format!("cannot create {}", part_dir.display()))?;
-    let built = build(ctx, cfg, &opts, &members, &measurable, &sources, &part_dir, stars_csv, &warn);
-    let (report, csv, mut produced) = match built {
+    let built = (|| -> Result<(MeasureReport, Vec<PathBuf>)> {
+        write_float_copies(ctx, cfg, &mut members, gain)?;
+        for m in members.iter().filter(|m| m.source.is_some()) {
+            sources.insert(m.read.clone(), sources[&m.file].clone());
+        }
+        let (report, csv, produced) = build(ctx, cfg, &opts, &members, &measurable, &sources, &part_dir, stars_csv, &warn)?;
+        report.write(&part_dir.join(MEASURE_REPORT_FILE))?;
+        std::fs::write(part_dir.join(MEASURE_CSV_FILE), csv).with_context(|| format!("cannot write {}", MEASURE_CSV_FILE))?;
+        ctx.check_cancelled()?;
+        Ok((report, produced))
+    })();
+    let (report, mut produced) = match built {
         Ok(v) => v,
         Err(e) => {
-            if let Err(clean) = std::fs::remove_dir_all(&part_dir) {
-                tracing::warn!(path = %part_dir.display(), error = %clean, "cannot remove a half-written stage folder");
-            }
+            clean();
             return Err(e);
         }
     };
-    let finished = (|| -> Result<()> {
-        report.write(&part_dir.join(MEASURE_REPORT_FILE))?;
-        std::fs::write(part_dir.join(MEASURE_CSV_FILE), csv).with_context(|| format!("cannot write {}", MEASURE_CSV_FILE))?;
-        ctx.check_cancelled()
-    })();
-    if let Err(e) = finished {
-        if let Err(clean) = std::fs::remove_dir_all(&part_dir) {
-            tracing::warn!(path = %part_dir.display(), error = %clean, "cannot remove a half-written stage folder");
-        }
-        return Err(e);
-    }
 
     let mut products = vec![final_dir.join(MEASURE_REPORT_FILE), final_dir.join(MEASURE_CSV_FILE)];
     produced.sort();
     products.extend(produced.into_iter().map(|rel| final_dir.join(rel)));
+    let mut moves = vec![(part_dir.clone(), final_dir)];
+    if copies {
+        products.extend(members.iter().filter(|m| m.source.is_some()).map(|m| m.file.clone()));
+        moves.push((float_part.clone(), float_final));
+    }
     let entry = Entry::new(Stage::Measure, cfg, files, products);
-    if let Err(e) = commit_stage(ctx.work_dir, &[(part_dir.clone(), final_dir)], entry) {
-        if let Err(clean) = std::fs::remove_dir_all(&part_dir) {
-            if clean.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %part_dir.display(), error = %clean, "cannot remove a half-written stage folder");
-            }
-        }
+    if let Err(e) = commit_stage(ctx.work_dir, &moves, entry) {
+        clean();
         return Err(e);
     }
     tracing::info!(
@@ -570,6 +610,39 @@ fn run(
         "measure stage written"
     );
     Ok(report)
+}
+
+/// Writes the float copy of every member that needs one, as many at once as the memory budget holds, and reads the
+/// member's gain: `gain` (`--gain`, e- per ADU of the light of whole numbers) in the copy's unit, else the copy's header.
+/// A copy that cannot be made fails the stage.
+fn write_float_copies(ctx: &Ctx<'_>, cfg: &AlgorithmConfig, members: &mut [Member], gain: Option<f64>) -> Result<()> {
+    let jobs: Vec<(usize, PathBuf)> =
+        members.iter().enumerate().filter_map(|(i, m)| m.source.clone().map(|source| (i, source))).collect();
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let cfg_hash = config_hash(cfg);
+    let concurrency = frames_at_once(ctx, jobs.iter().map(|&(i, _)| members[i].size));
+    let written = fan_out(ctx, jobs.len(), concurrency, |k| {
+        let (i, source) = &jobs[k];
+        write_float_copy(source, &members[*i].read, &cfg_hash)
+    });
+    ctx.check_cancelled()?;
+    for ((i, source), full) in jobs.iter().zip(written) {
+        let full = full
+            .ok_or_else(|| anyhow!("cancelled"))?
+            .with_context(|| format!("{}: cannot be brought from whole numbers to 0 to 1", source.display()))?;
+        members[*i].gain = gain.map(|g| g * full).or_else(|| header_gain(&members[*i].read));
+    }
+    Ok(())
+}
+
+/// How many frames of these sizes are worked on at once: the context's memory budget over the working set of the largest
+/// ([`MEASURE_PLANES_RESIDENT`]), at most one per thread.
+fn frames_at_once(ctx: &Ctx<'_>, sizes: impl Iterator<Item = (usize, usize)>) -> usize {
+    let (max_w, max_h) = sizes.fold((0u64, 0u64), |(w, h), size| (w.max(size.0 as u64), h.max(size.1 as u64)));
+    let working_set = MEASURE_PLANES_RESIDENT * max_w * max_h * 4;
+    usize::try_from(ctx.memory_budget_bytes / working_set.max(1)).unwrap_or(usize::MAX).clamp(1, ctx.pool.current_num_threads().max(1))
 }
 
 /// Removes a folder a killed run left, when there is one.
@@ -599,7 +672,9 @@ fn build(
     report.frames = members
         .iter()
         .map(|m| MeasureFrame {
-            file: m.file.clone(),
+            // what this stage reads, until the frames are weighed (the keyword weight reads the header)
+            file: m.read.clone(),
+            source: m.source.clone(),
             measurement: None,
             weight: None,
             included: false,
@@ -610,11 +685,7 @@ fn build(
         .collect();
     let mut produced: Vec<PathBuf> = Vec::new();
 
-    let (max_w, max_h) = measurable.iter().fold((0u64, 0u64), |(w, h), &i| (w.max(members[i].size.0 as u64), h.max(members[i].size.1 as u64)));
-    let working_set = MEASURE_PLANES_RESIDENT * max_w * max_h * 4;
-    let concurrency = usize::try_from(ctx.memory_budget_bytes / working_set.max(1))
-        .unwrap_or(usize::MAX)
-        .clamp(1, ctx.pool.current_num_threads().max(1));
+    let concurrency = frames_at_once(ctx, measurable.iter().map(|&i| members[i].size));
     let total = measurable.len();
     let done = AtomicUsize::new(0);
     let tick = |units: usize| {
@@ -631,7 +702,7 @@ fn build(
     {
         let results = fan_out(ctx, measurable.len(), concurrency, |k| {
             let m = &members[measurable[k]];
-            let out = osc_mosaic(&m.file)
+            let out = osc_mosaic(&m.read)
                 .map_err(|e| {
                     if e.missing {
                         missing_mosaics.fetch_add(1, Ordering::Relaxed);
@@ -640,7 +711,7 @@ fn build(
                 })
                 .and_then(|mosaic| {
                     let input = mosaic.as_ref().map(|(path, pattern)| MosaicInput { path, pattern: *pattern });
-                    measure_frame_full(&m.file, input, opts, Some(&ctx.pool), ctx.cancel, m.gain).map_err(|e| format!("{FAILED}: {e}"))
+                    measure_frame_full(&m.read, input, opts, Some(&ctx.pool), ctx.cancel, m.gain).map_err(|e| format!("{FAILED}: {e}"))
                 })
                 .map(|(measurement, fits)| {
                     // The frame's ONE list is written for every plane as before (Task 11c settles the files).
@@ -667,7 +738,7 @@ fn build(
         let reasons: Vec<String> = report
             .frames
             .iter()
-            .map(|f| format!("{}: {}", f.file.display(), f.reason.as_deref().unwrap_or("not measured")))
+            .map(|f| format!("{}: {}", f.source.as_ref().unwrap_or(&f.file).display(), f.reason.as_deref().unwrap_or("not measured")))
             .collect();
         // Every frame out for want of its kept mosaic (a folder calibrated before they were kept) is an input the user
         // must change: a refusal, as for any product a stage needs that is not there.
@@ -677,7 +748,7 @@ fn build(
         bail!("no frame could be measured: {}", reasons.join("; "));
     }
 
-    // By the gain each frame was measured with: a frame of whole numbers states it by EGAIN alone, unknown to [`header_gain`].
+    // By the gain each frame was measured with.
     let measured: Vec<&FrameMeasurement> = report.frames.iter().filter_map(|f| f.measurement.as_ref()).collect();
     let unstated = measured.iter().filter(|m| m.gain_e_per_unit.is_none()).count();
     if unstated > 0 {
@@ -689,8 +760,10 @@ fn build(
     }
 
     // Weights and selection over what was measured; the stored measurements stay as the module made them.
-    let finished = finish(&report, cfg, sources);
-    for (stored, done) in report.frames.iter_mut().zip(&finished.frames) {
+    let mut finished = finish(&report, cfg, sources);
+    for ((stored, done), m) in report.frames.iter_mut().zip(&mut finished.frames).zip(members) {
+        stored.file = m.file.clone();
+        done.file = m.file.clone();
         stored.weight = done.weight.clone();
         stored.included = done.included;
         stored.reason = done.reason.clone();
@@ -1018,6 +1091,7 @@ mod tests {
         for (i, (c, gross)) in planes.into_iter().enumerate() {
             report.frames.push(MeasureFrame {
                 file: PathBuf::from(format!("f{i}.fits")),
+                source: None,
                 measurement: Some(fold_plane(c, gross)),
                 weight: None,
                 included: false,
@@ -1083,6 +1157,7 @@ mod tests {
             m.channels[0].psf_snr = 40.0 * k;
             report.frames.push(MeasureFrame {
                 file: std::env::temp_dir().join(format!("{}.fits", ["a", "b", "c", "d"][i])),
+                source: None,
                 measurement: Some(m),
                 weight: None,
                 included: false,
@@ -1150,6 +1225,7 @@ mod tests {
             m.channels[0].psf_snr = 3.0;
             report.frames.push(MeasureFrame {
                 file: std::env::temp_dir().join(format!("n{i}.fits")),
+                source: None,
                 measurement: Some(m),
                 weight: None,
                 included: false,
@@ -1201,6 +1277,7 @@ mod tests {
             m.channels[0].psf_signal_weight = w;
             MeasureFrame {
                 file: std::env::temp_dir().join(format!("r{i}.fits")),
+                source: None,
                 measurement: Some(m),
                 weight: None,
                 included: false,

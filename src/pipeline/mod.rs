@@ -19,7 +19,8 @@
 //!   gain of lights that state none is measured from the lights themselves, night by night.
 //! - [`measure`](mod@measure): the third stage. [`measure()`](measure::measure) measures every calibrated frame (one pass: one star
 //!   list per frame), writes `measure.json`, `measure.csv` and the `.athf` star fits, and [`finish`]
-//!   turns stored measurements into weights and a selection under any config.
+//!   turns stored measurements into weights and a selection under any config. A light another program saved as whole
+//!   numbers is brought to 0 to 1 here, once, in a float copy the later stages read ([`whole_numbers`]).
 //! - [`register`](mod@register): the fourth stage. [`register()`](register::register) aligns every included frame onto one
 //!   reference (a file, or the best-weighted frame), writes `transforms.json`, then reweighs ([`current_weights`]) and
 //!   writes `weights.json`; with a flag it also writes each frame resampled into the reference's grid.
@@ -113,6 +114,7 @@ pub mod run;
 pub mod stack;
 pub mod versions;
 pub mod weights;
+pub mod whole_numbers;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,6 +141,7 @@ pub use stack::{master_path, stack, stack_dir, StackReport, MASTER_STEM, MASTER_
 pub use weights::{current_weights, subset_measure};
 pub use measure::{athf_path, finish, measure, measure_dir, MEASURE_CSV_FILE, MEASURE_DIR};
 pub use versions::{all_versions, recorded_versions, VERSION_CARDS};
+pub use whole_numbers::{float_dir, FLOAT_DIR};
 
 /// The version of the pipeline as a whole: what the cards `SLM_PLV` records, and what a golden row of the whole
 /// chain is keyed on. A change to the pipeline's own glue that moves the plane data of a product without moving a stage

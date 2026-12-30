@@ -34,16 +34,16 @@ use crate::stacking::run_helpers::map_scale;
 use crate::stacking::weights::{compute_group_weights, defers_weight_gate, weight_gate, FrameWeight, NotMeasuredScale, WeightInput};
 
 /// The frames of `measure` that are among `frames`, in `measure`'s order (the pipeline's frame order): the report a
-/// command works on when it was given a subset. A frame with no row in `measure` is an error naming it and `starloom
-/// measure`.
+/// command works on when it was given a subset. A light of whole numbers is found by its own path or by its float
+/// copy's. A frame with no row in `measure` is an error naming it and `starloom measure`.
 pub fn subset_measure(measure: &MeasureReport, frames: &[PathBuf]) -> Result<MeasureReport> {
     let mut wanted = FrameSet::new();
     for frame in frames {
         let abs = std::path::absolute(frame).map_err(|e| anyhow::anyhow!("cannot make {} absolute: {e}", frame.display()))?;
-        if !measure.frames.iter().any(|f| same_frame(&f.file, &abs)) {
+        let Some(row) = measure.frame_of(&abs) else {
             refuse!("{}: no measurement of this frame in measure.json; run `starloom measure` on it", abs.display());
-        }
-        wanted.insert(&abs);
+        };
+        wanted.insert(&row.file);
     }
     let mut out = measure.clone();
     out.frames.retain(|f| wanted.contains(&f.file));
@@ -535,6 +535,7 @@ mod tests {
     fn row(name: &str, w: FrameWeight) -> MeasureFrame {
         MeasureFrame {
             file: PathBuf::from(name),
+            source: None,
             measurement: None,
             weight: Some(w),
             included: true,

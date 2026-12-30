@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{read_versioned, write_json_atomic};
+use crate::pipeline::same_frame;
 use crate::stacking::config::AlgorithmConfig;
 use crate::stacking::measure::FrameMeasurement;
 use crate::stacking::weights::FrameWeight;
@@ -93,8 +94,12 @@ pub struct FoldedPlane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeasureFrame {
-    /// The calibrated frame, absolute.
+    /// The calibrated frame, absolute: the file every later step reads.
     pub file: PathBuf,
+    /// The light of whole numbers `file` is the float copy of (`<work>/float/`), absolute; `None` for a frame measured as
+    /// it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
     /// The module's measurement, before the fold; `None` for a frame that was never measured (it was unreadable or its
     /// measurement failed: `reason` says which).
     pub measurement: Option<FrameMeasurement>,
@@ -175,6 +180,12 @@ impl MeasureReport {
     /// The folder holding this report's `fits/` folder: where it was read from, else `<work>/measure/`.
     pub fn fits_root(&self, work_dir: &Path) -> PathBuf {
         self.source_dir.clone().unwrap_or_else(|| crate::pipeline::measure_dir(work_dir))
+    }
+
+    /// The row of `frame` (absolute): the one it was measured as, or the one whose float copy was made from it.
+    pub fn frame_of(&self, frame: &Path) -> Option<&MeasureFrame> {
+        let made_from = |f: &&MeasureFrame| f.source.as_deref().is_some_and(|s| same_frame(s, frame));
+        self.frames.iter().find(|f| same_frame(&f.file, frame)).or_else(|| self.frames.iter().find(made_from))
     }
 
     /// Reads a report; another version or another kind of file is refused.
