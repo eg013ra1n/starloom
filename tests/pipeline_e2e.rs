@@ -4404,3 +4404,204 @@ fn a_colour_light_s_gain_is_that_of_its_green_sites_on_the_frame_and_on_its_mosa
         assert_eq!(gain_card(&frame.with_file_name(format!("c_Light_{i}.fits"))).unwrap().0, record);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lights saved as whole numbers
+// ---------------------------------------------------------------------------------------------------------------
+
+use starloom::pipeline::float_dir;
+
+/// The six shifted frames as another program saves them in 16 bits, in `dir`: the values of [`whole_field`].
+fn whole_frames(dir: &Path, extra: &[(&str, String)]) -> Vec<PathBuf> {
+    std::fs::create_dir_all(dir).unwrap();
+    (0..SHIFTS.len()).map(|k| write_u16(&dir.join(format!("Light_{k:04}.fits")), 768, 512, &whole_field(k), extra)).collect()
+}
+
+/// The same frames as 32-bit float: the same values over 65535.
+fn float_twins(dir: &Path, cards: &[Card]) -> Vec<PathBuf> {
+    std::fs::create_dir_all(dir).unwrap();
+    (0..SHIFTS.len())
+        .map(|k| {
+            let data: Vec<f32> = whole_field(k).iter().map(|&v| (f64::from(v) / 65535.0) as f32).collect();
+            write_f32(&dir.join(format!("Light_{k:04}.fits")), 768, 512, &data, cards)
+        })
+        .collect()
+}
+
+/// Frame `k` of the shifted field, 0 to 1 over 0 to 65535, rounded.
+fn whole_field(k: usize) -> Vec<u16> {
+    let moved: Vec<(f64, f64, f64)> = grid_stars().iter().map(|&(x, y, a)| (x + SHIFTS[k].0, y + SHIFTS[k].1, a)).collect();
+    let mut data = starloom::test_support::moffat_stars_field(768, 512, &moved, 4.24, 4.0, 0.08);
+    starloom::test_support::add_noise(&mut data, 0.002, 40 + k as u64);
+    data.iter().map(|&v| (f64::from(v) * 65535.0).round().clamp(0.0, 65535.0) as u16).collect()
+}
+
+/// The four stages on `frames` in `work`, every later stage given the frames by the paths `measure` was given.
+fn stacked(env: &Env, work: &Path, frames: &[PathBuf]) -> (MeasureReport, NormalizeReport, StackReport) {
+    let c = cfg();
+    let measured = measure(&env.ctx(work), &c, frames, None, false).unwrap();
+    let registered = register(&env.ctx(work), frames, &measured, &ReferenceChoice::File(frames[0].clone()), &c, false).unwrap();
+    let normalized = normalize(&env.ctx(work), frames, &measured, &registered, &c).unwrap();
+    let out = work.join("stack");
+    let report = stack(&env.ctx(work), &c, frames, &measured, &registered, Some(&normalized), &out, OutputFormat::Fits).unwrap();
+    (measured, normalized, report)
+}
+
+#[test]
+fn lights_in_whole_numbers_stack_as_the_same_lights_from_0_to_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let whole = whole_frames(&tmp.path().join("whole"), &[("EGAIN", "0.25".to_string())]);
+    let float = float_twins(&tmp.path().join("float"), &[real_card("EGAIN", 0.25), real_card("SLM_CSCL", 65535.0)]);
+    let mixed: Vec<PathBuf> = whole.iter().zip(&float).enumerate().map(|(k, (w, f))| if k % 2 == 0 { w.clone() } else { f.clone() }).collect();
+
+    let (want_m, want_n, want) = stacked(&env, &tmp.path().join("work_float"), &float);
+    assert_eq!(want_n.status, NormalizeStatus::Ran);
+    assert_eq!(want.stats.ln_frames, 6);
+    assert!(want.stats.snr_gain[0] > 1.0, "{:?}", want.stats.snr_gain);
+    assert!(!float_dir(&tmp.path().join("work_float")).exists(), "a float light is read as it is");
+    for (name, frames, copies) in [("work_whole", &whole, 6), ("work_mixed", &mixed, 3)] {
+        let (m, n, got) = stacked(&env, &tmp.path().join(name), frames);
+        assert_eq!(n.status, NormalizeStatus::Ran, "{name}");
+        assert_eq!(m.frames.iter().filter(|f| f.source.is_some()).count(), copies, "{name}");
+        for (a, b) in m.frames.iter().zip(&want_m.frames) {
+            let (a, b) = (a.measurement.as_ref().unwrap(), b.measurement.as_ref().unwrap());
+            assert_eq!(a.gain_e_per_unit, Some(0.25 * 65535.0), "{name}");
+            assert_eq!(a.channels[0].median, b.channels[0].median, "{name}");
+            assert_eq!(a.channels[0].snr_weight, b.channels[0].snr_weight, "{name}");
+        }
+        for (a, b) in got.weights.frames.iter().zip(&want.weights.frames) {
+            assert_eq!(a.weight, b.weight, "{name}");
+        }
+        assert_eq!(got.stats.snr_gain, want.stats.snr_gain, "{name}");
+        assert_eq!(bits(&plane0(&got.master).2), bits(&plane0(&want.master).2), "{name}");
+    }
+}
+
+#[test]
+fn a_float_copy_keeps_its_light_s_cards_and_states_the_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let extra = [
+        ("EGAIN", "0.25".to_string()),
+        ("DATE-OBS", "'2024-01-15T20:10:00'".to_string()),
+        ("BUNIT", "'ADU     '".to_string()),
+        ("CRVAL1", "10.5".to_string()),
+        ("ATH_CSRC", "'x       '".to_string()),
+        ("DATASUM", "'1       '".to_string()),
+    ];
+    let frames = whole_frames(&tmp.path().join("whole"), &extra);
+    let measured = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    let copy = float_dir(&work).join("Light_0000.fits");
+    assert_eq!((&measured.frames[0].file, measured.frames[0].source.as_ref()), (&copy, Some(&frames[0])));
+    let k = keys(&copy);
+    assert_eq!((k["SLM_CSCL"].parse(), k["SLM_GAIN"].parse()), (Ok(65535.0), Ok(0.25 * 65535.0)));
+    assert_eq!((k["DATE-OBS"].as_str(), k["SLM_CSRN"].as_str()), ("2024-01-15T20:10:00", "Light_0000.fits"));
+    assert!(k.contains_key("CRVAL1") && k.contains_key("SLM_PLV") && !k.contains_key("BUNIT") && !k.contains_key("DATASUM"));
+    no_ath_cards(&copy);
+    assert_eq!(MeasureReport::read(&measure_dir(&work).join("measure.json")).unwrap().frames[0].source.as_ref(), Some(&frames[0]));
+    let manifest = Manifest::load(&work).unwrap();
+    let entry = manifest.entry(Stage::Measure).unwrap();
+    assert!(entry.inputs == frames && entry.products.contains(&copy));
+    assert!(!work.join("float.part").exists() && !work.join("measure.part").exists());
+
+    // `--gain` is e- per number of the file
+    let given = measure(&env.ctx(&work), &cfg(), &frames, Some(0.5), false).unwrap();
+    assert_eq!(given.frames[0].measurement.as_ref().unwrap().gain_e_per_unit, Some(0.5 * 65535.0));
+
+    // the copies are frames like any other, but not beside lights the folder is made again from
+    let copies: Vec<PathBuf> = given.frames.iter().map(|f| f.file.clone()).collect();
+    let err = measure(&env.ctx(&work), &cfg(), &[copies[0].clone(), frames[1].clone()], None, false).unwrap_err();
+    assert!(starloom::pipeline::is_refusal(&err) && format!("{err:#}").contains("float copy"), "{err:#}");
+    assert!(copies.iter().all(|c| c.exists()));
+    assert!(measure(&env.ctx(&work), &cfg(), &copies, None, false).unwrap().frames.iter().all(|f| f.source.is_none()));
+    assert!(copies.iter().all(|c| c.exists()));
+}
+
+#[test]
+fn a_number_with_a_d_exponent_stays_a_number_in_the_float_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let extra = [("EGAIN", "2.5D-1".to_string()), ("CRVAL1", "1.05D+01".to_string()), ("OBJECT", "'12D45   '".to_string())];
+    let frames = whole_frames(&tmp.path().join("whole"), &extra);
+    let measured = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    assert!(measured.frames.iter().all(|f| f.measurement.as_ref().unwrap().gain_e_per_unit == Some(0.25 * 65535.0)));
+    let k = keys(&float_dir(&work).join("Light_0000.fits"));
+    assert_eq!((k["EGAIN"].parse(), k["CRVAL1"].parse()), (Ok(0.25), Ok(10.5)));
+    assert_eq!((k["SLM_GAIN"].parse(), k["OBJECT"].as_str()), (Ok(0.25 * 65535.0), "12D45"));
+}
+
+#[test]
+fn a_light_inside_the_folder_of_the_float_copies_is_refused_however_it_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let frames = whole_frames(&tmp.path().join("whole"), &[]);
+    let refused = |work: &Path, given: &[PathBuf], kept: &Path| {
+        let before = std::fs::read(kept).unwrap();
+        let err = measure(&env.ctx(work), &cfg(), given, None, false).unwrap_err();
+        assert!(starloom::pipeline::is_refusal(&err) && format!("{err:#}").contains("float copy"), "{err:#}");
+        assert!(std::fs::read(kept).unwrap() == before, "the input is left as it was");
+    };
+    // the user's own whole-number light, in a folder of that name
+    let own = tmp.path().join("own");
+    let inside = whole_frames(&float_dir(&own), &[]);
+    refused(&own, &inside, &inside[0]);
+
+    // a float copy, through another name of its folder and of itself
+    #[cfg(unix)]
+    {
+        measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+        let copy = float_dir(&work).join("Light_0000.fits");
+        let folder = tmp.path().join("alias");
+        std::os::unix::fs::symlink(float_dir(&work), &folder).unwrap();
+        refused(&work, &[folder.join("Light_0000.fits"), frames[1].clone()], &copy);
+        let file = tmp.path().join("linked.fits");
+        std::os::unix::fs::symlink(&copy, &file).unwrap();
+        refused(&work, &[file, frames[1].clone()], &copy);
+    }
+    #[cfg(not(unix))]
+    let _ = (&work, &frames);
+}
+
+#[test]
+fn a_calibrated_light_saved_again_in_whole_numbers_keeps_the_scale_it_states() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    // e- per 1.0 of the float file it was: 65535 is not multiplied in again
+    let extra = [("EGAIN", "0.25".to_string()), ("SLM_GAIN", "4096.0".to_string()), ("SLM_CSCL", "65535.0".to_string())];
+    let frames = whole_frames(&tmp.path().join("whole"), &extra);
+    let measured = measure(&env.ctx(&work), &cfg(), &frames, None, false).unwrap();
+    assert!(measured.frames.iter().all(|f| f.measurement.as_ref().unwrap().gain_e_per_unit == Some(4096.0)));
+}
+
+#[test]
+fn whole_numbers_whose_scale_is_not_told_are_refused_before_anything_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    let work = tmp.path().join("work");
+    let refused = |frame: &Path| {
+        let err = measure(&env.ctx(&work), &cfg(), &[frame.to_path_buf()], None, false).unwrap_err();
+        assert!(starloom::pipeline::is_refusal(&err), "{err:#}");
+        assert!(!work.exists(), "nothing is written");
+        format!("{err:#}")
+    };
+    // the header patched in place: write_u16 states BSCALE 1
+    let scaled = write_u16(&tmp.path().join("scaled.fits"), W, H, &vec![800; W * H], &[]);
+    let mut bytes = std::fs::read(&scaled).unwrap();
+    let at = bytes.windows(8).position(|w| w == b"BSCALE  ").unwrap();
+    bytes[at..at + 80].copy_from_slice(format!("{:<80}", "BSCALE  = 0.5").as_bytes());
+    std::fs::write(&scaled, bytes).unwrap();
+    let text = refused(&scaled);
+    assert!(text.contains("BSCALE") && text.contains("32-bit float from 0 to 1"), "{text}");
+
+    // a frame `calibrate` debayered, whose mosaic was saved again
+    let frame = tmp.path().join("c_Light_d.fits");
+    write_fits_f32(&frame, W, H, 3, &vec![0.1; 3 * W * H], &[str_card("SLM_CDBM", "VNG")]).unwrap();
+    write_u16(&tmp.path().join("c_Light.fits"), W, H, &vec![800; W * H], &[("BAYERPAT", "'RGGB    '".to_string())]);
+    let text = refused(&frame);
+    assert!(text.contains("whole numbers") && text.contains("calibrate"), "{text}");
+}

@@ -232,6 +232,7 @@ mod tests {
         report.group_c = vec![GroupC { plane: 0, planes: 5, count: 1, median: Some(1.0 / 3.0), min: Some(0.9), max: None }];
         report.frames = vec![MeasureFrame {
             file: dir.join("a.fit"),
+            source: None,
             measurement: Some(measurement()),
             weight: Some(FrameWeight { channels: vec![0.5], normalized: vec![1.0], mean: 0.5, normalized_mean: 1.0, missing: None }),
             included: true,

@@ -351,11 +351,14 @@ pub fn preflight_with(groups: &[CalGroup], opts: &CalibratedLightOptions) -> Res
 // ---------------------------------------------------------------------------------------------------------------
 
 /// A typed card from a `KEYWORD -> value` pair: an integer, else a real, else a string (a keyword the writer rejects
-/// is dropped), as the copied-through cards keep their type.
+/// is dropped), as the copied-through cards keep their type. A real may have a Fortran `D` exponent (`2.5D-1`); its
+/// decimal point is asked for, because the pair no longer tells a number from a quoted name such as `12D45`.
 pub(crate) fn card_from_kv(keyword: &str, value: &str) -> Option<Card> {
     let cv = if let Ok(i) = value.parse::<i64>() {
         CardValue::Integer(i)
     } else if let Ok(f) = value.parse::<f64>() {
+        CardValue::Real(f)
+    } else if let Some(f) = value.contains('.').then(|| value.replace(['D', 'd'], "E").parse::<f64>().ok()).flatten() {
         CardValue::Real(f)
     } else {
         CardValue::Str(value.to_string())

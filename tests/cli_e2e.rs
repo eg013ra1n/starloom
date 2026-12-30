@@ -266,6 +266,48 @@ fn the_chain_of_commands_writes_a_master_and_a_manifest() {
 }
 
 #[test]
+fn lights_of_whole_numbers_go_through_the_chain_by_their_own_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let (lights, _) = raw_set(tmp.path(), 4);
+    let first = lights.join("Light_0000.fits");
+    let o = in_work(&work, &[std::ffi::OsStr::new("measure"), lights.as_os_str()]);
+    ok(&o);
+    assert!(stderr(&o).contains("4 of 4 frames hold whole numbers"), "{}", stderr(&o));
+    ok(&in_work(&work, &[std::ffi::OsStr::new("register"), "--reference".as_ref(), first.as_os_str(), lights.as_os_str()]));
+    // with no frames given, the ones `measure` recorded
+    ok(&in_work(&work, &["normalize"]));
+    ok(&in_work(&work, &["stack"]));
+    assert!(work.join("float").join("Light_0000.fits").is_file() && work.join("stack").join("master.fits").is_file());
+    let transforms: Value = serde_json::from_slice(&std::fs::read(work.join("register").join("transforms.json")).unwrap()).unwrap();
+    assert_eq!(Path::new(transforms["reference"].as_str().unwrap()), work.join("float").join("Light_0000.fits"));
+    let ln: Value = serde_json::from_slice(&std::fs::read(work.join("ln").join("normalize.json")).unwrap()).unwrap();
+    assert_eq!(ln["status"], "ran");
+}
+
+/// A `measure` that stops while it replaces the float copies leaves no report, so no later step reads a report beside
+/// copies it was not made from. The stop: a file stands where the folder of the copies goes.
+#[cfg(unix)]
+#[test]
+fn a_measure_stopped_at_the_float_copies_leaves_no_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let (lights, _) = raw_set(tmp.path(), 3);
+    let measure = [std::ffi::OsStr::new("measure"), lights.as_os_str()];
+    ok(&in_work(&work, &measure));
+    let float = work.join("float");
+    std::fs::remove_dir_all(&float).unwrap();
+    std::fs::write(&float, b"x").unwrap();
+    let o = in_work(&work, &measure);
+    assert_ne!(code(&o), 0);
+    assert!(stderr(&o).contains("cannot move"), "{}", stderr(&o));
+    assert!(!work.join("measure").exists());
+    let o = in_work(&work, &[std::ffi::OsStr::new("register"), lights.as_os_str()]);
+    assert_ne!(code(&o), 0);
+    assert!(stderr(&o).contains("run `starloom measure`"), "{}", stderr(&o));
+}
+
+#[test]
 fn run_with_a_plan_makes_the_master_and_a_history_row() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, _) = raw_set(tmp.path(), 4);
