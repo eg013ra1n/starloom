@@ -258,7 +258,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 | ---- | ---- | ---- |
 | none | geometry, resampling, the FITS and XISF writers, light-calibration parameter types | nothing heavy |
 | `engine` | integration, light calibration, hot-pixel correction | `rustafits` |
-| `stack` | star measurement, registration, local normalization, rejection, drizzle, weights, the config | `engine`, `solvemyastro`, `postcard` |
+| `stack` | star measurement, registration, local normalization, rejection, drizzle, weights, the config | `engine`, `solvemyastro` |
 | `pipeline` | the working-folder stages behind the command (`master` to `stack`, and `run`) | `stack`, `toml`, `glob` |
 | `cli` | the `starloom` command, with its logs and history | `pipeline`, `clap`, `tracing-subscriber` |
 | `ts` | TypeScript type derives | `ts-rs` |
