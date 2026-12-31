@@ -1,6 +1,6 @@
 [package]
 name = "starloom"
-version = "0.7.1"
+version = "0.8.0"
 description = "Astrophotography stacking, as a library and a command: calibration, star measurement, registration, local normalization, rejection, integration and drizzle of FITS and XISF frames"
 edition = "2021"
 rust-version = "1.96"

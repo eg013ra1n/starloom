@@ -5,13 +5,14 @@ All notable changes to starloom will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] — 2026-12-31
 
 **What you gain.** Frames of a camera with a smaller field, or with finer pixels, no longer leave a dark rectangle in the
 master, and frames another program aligned no longer leave a black line. A group of one camera whose frames cover the
 reference gives the same master as before, bit for bit.
 
-**What breaks.** For the command: nothing to change; `register` and the steps after it run again once. For the library:
+**What breaks.** For the command: nothing to change. On a folder that mixes cameras or telescopes, or holds frames another
+program aligned, run `register` again, and the steps after it. For the library:
 
 | Changed | Now |
 | ---- | ---- |
@@ -29,15 +30,19 @@ reference gives the same master as before, bit for bit.
   can remain where bright nebula crosses the edge of the small field: the scale is a ratio of noise, not of the stars' light.
 - **The black border of a frame another program aligned** is no data to `register`, `normalize` and `stack`, with no option
   set. Its zeros were resampled into the sky beside them. A 0 inside the picture stays a measured value, also in a sky that is
-  clipped at 0 up to the edge.
-  `--set integration.rangeLow=0` is no longer needed for such frames; it works as before.
-
+  clipped at 0 up to the edge. `--set integration.rangeLow=0` is no longer needed for such frames; it works as before.
 - **The solve as the first guess of a registration** is tried from the same step of pixel scale in both directions: a frame at
   1 / 1.051 of the reference's scale is now treated as one at 1.051.
 
 ### Added
 
 - In the library: `integration::plane_reader::EmptyBorder`.
+- In the README: how to stack two cameras or telescopes together.
+
+### Changed
+
+- `ALIGN_VERSION` 5, `LN_MODEL_VERSION` 13 and `INTEGRATE_VERSION` 7: a program that caches registrations, normalizations or
+  masters by these makes them again.
 
 ## [0.7.1] — 2026-12-30
 
