@@ -27,9 +27,11 @@ use crate::geometry::{
 /// on the brightest stars of each list, which registers frames whose whole lists gave no seed and leaves every other
 /// frame's bits; version 3 is registration's star list reading the fits flagged clipped beside the block and applying
 /// no absolute amplitude cut, which changes the stars a map is fitted on and so its bits; version 4 is that list with
-/// no cut on a star's shape, which registers evenly trailed frames and changes the stars a map is fitted on. A bump
-/// re-registers every set once and re-normalizes and re-integrates what reads it.
-pub const ALIGN_VERSION: u32 = 4;
+/// no cut on a star's shape, which registers evenly trailed frames and changes the stars a map is fitted on. It is the
+/// version of the registered copy's pixels too: version 5 leaves the empty border of a light aligned in another program
+/// out of the resampling (Athenaeum issue #175); the maps are version 4's. A bump re-registers every set once and
+/// re-normalizes and re-integrates what reads it.
+pub const ALIGN_VERSION: u32 = 5;
 /// Quad-ratio tolerance of the seed matcher (the plate solver's default).
 pub const QUAD_TOLERANCE: f64 = 0.007;
 /// RANSAC and the QA gates need at least this many inliers.

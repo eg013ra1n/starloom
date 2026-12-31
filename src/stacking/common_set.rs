@@ -18,6 +18,12 @@
 //! one disc and one ring everything that is read is the same for both and scales with the frame's transparency. The fitted
 //! star flux is not used: it follows the star's shape, which changes over some rigs' fields.
 //!
+//! The light is counted in the ANCHOR's pixels. A star's sum is over pixels, so a camera whose pixels cover a sixth of the
+//! anchor's patch of sky gives six times the sum for the same light, and the weight, which reads light against the noise
+//! of one pixel, would be six times too high: on the grid a pixel of either camera is one sample of the sky, with its own
+//! noise. A frame of another pixel scale ([`ratio_wants_seed`], 5 %) is brought to the anchor's by the area its pixel
+//! covers there; the frames of one rig are left as they are (Athenaeum issue #175).
+//!
 //! One list per FRAME: an OSC frame has one star list (its mosaic's green sites), shared by its three channels. Pure
 //! logic, no I/O and no weights: the caller (`pipeline/weights.rs`, and Athenaeum's run) reads one member's `.athf` fits
 //! at a time and hands the module its [`MemberFrame`]. The SNR gain reads the same candidates' positions with its own
@@ -41,6 +47,7 @@
 
 use crate::geometry::{KdTree2, PixelMap};
 use crate::stacking::measure::ADU_SCALE;
+use crate::stacking::register::wcs_seed::ratio_wants_seed;
 use crate::star_measure::photometry::{
     disc_radius_sq, CORRECTION_ISOLATION_PER_FIELD_FWHM, CORRECTION_MIN_SNR, DISC_STEPS,
 };
@@ -98,14 +105,19 @@ pub struct Candidate {
     pub alone_px: f64,
     /// The anchor's field FWHM, px: the match radius and the isolation of every member read it.
     pub anchor_fwhm_px: f64,
+    /// The size of the anchor's pixel in the group's pixels (`Linear::scale` of its map): a member's light is counted in
+    /// the anchor's pixels.
+    pub anchor_map_scale: f64,
 }
 
 /// One member's light against the anchor, native units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CommonFlux {
-    /// The member's ratio to the anchor times the anchor's summed `signal` over its candidates, normalized units.
+    /// The member's ratio to the anchor times the anchor's summed `signal` over its candidates, normalized units, counted
+    /// in the anchor's pixels.
     pub tflux: f64,
-    /// `tflux` over the median FWTM area of the member's own voters: the mean flux per pixel.
+    /// The mean flux per pixel: the member's light in its own pixels over the median FWTM area of its own voters. How
+    /// bright a patch of sky is does not depend on the pixels it is counted in.
     pub tmean_flux: f64,
     /// How many stars the ratio was read on (a count of stars).
     pub paired: usize,
@@ -223,6 +235,7 @@ pub fn candidates(anchor: &MemberFrame<'_>) -> Vec<Candidate> {
             ap: fit.ap.map(|v| v / adu),
             alone_px: nearest_other(&tree, pts[k], isolation),
             anchor_fwhm_px: f,
+            anchor_map_scale: anchor.map.linear.scale(),
         });
     }
     out
@@ -360,10 +373,12 @@ pub fn member_light(cands: &[Candidate], member: &MemberFrame<'_>) -> Option<Com
     if !(ratio.is_finite() && ratio > 0.0) {
         return None;
     }
-    let tflux = ratio * cands.iter().map(|c| c.signal).sum::<f64>();
+    let own = ratio * cands.iter().map(|c| c.signal).sum::<f64>();
+    // `shared` holds a star, so there is a candidate
+    let pixel = member.map.linear.scale() / cands[0].anchor_map_scale;
     Some(CommonFlux {
-        tflux,
-        tmean_flux: tflux / area,
+        tflux: if ratio_wants_seed(pixel) { own * pixel * pixel } else { own },
+        tmean_flux: own / area,
         paired: kept.iter().filter(|&&k| k).count(),
     })
 }
@@ -420,7 +435,7 @@ mod tests {
         let bound = MemberFrame { whole: false, ..plane(&block_fits, &map, f) };
         let bound_xs: Vec<f64> = candidates(&bound).iter().map(|c| c.x).collect();
         assert_eq!(bound_xs, vec![100.0, 300.0, 500.0], "every voter, not a BLOCK fit that does not vote");
-        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: [1.0; DISC_STEPS], alone_px: f64::INFINITY, anchor_fwhm_px: f }];
+        let at_flagged = vec![Candidate { x: 1300.0, y: 100.0, signal: 1.0, ap: [1.0; DISC_STEPS], alone_px: f64::INFINITY, anchor_fwhm_px: f, anchor_map_scale: 1.0 }];
         assert!(match_member(&at_flagged, &bound).iter().all(Option::is_none), "a BLOCK fit that does not vote is not matched");
     }
 
@@ -678,6 +693,46 @@ mod tests {
         member[3].x += 2.4;
         assert!(match_member(&cands, &plane(&member, &map, 3.0))[3].is_none());
         assert!(match_member(&cands, &plane(&member, &map, 6.0))[3].is_some());
+    }
+
+    /// Athenaeum issue #175: a camera whose pixels are 0.4 of the anchor's shows the same stars over 6.25 times the
+    /// pixels, so its sums are 6.25 times the anchor's for the same light. The light is the anchor's all the same; the
+    /// mean flux per pixel, the brightness of the sky it saw, needs no correction. It holds whichever of the two is the
+    /// anchor. Two solves of one rig differ by up to 1.6 %: such a frame keeps its light to the bit.
+    #[test]
+    fn a_light_is_counted_in_the_anchors_pixels() {
+        let world = sky(60, 33);
+        let at_scale = |s: f64| {
+            let map = PixelMap::linear(Linear { kind: LinearKind::Similarity, m: [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]] });
+            let pixels = 1.0 / (s * s);
+            let fits: Vec<StarFit> = fits_of(&world, &Shot::new(1.0, 3.0))
+                .iter()
+                .map(|f| StarFit {
+                    x: f.x / s,
+                    y: f.y / s,
+                    signal: f.signal * pixels,
+                    area: f.area * pixels,
+                    ap: f.ap.map(|v| v * pixels),
+                    ..*f
+                })
+                .collect();
+            (fits, map.expect("a scale map"), 3.0 / s)
+        };
+        let light = |anchor: f64, member: f64| {
+            let ((a, am, af), (m, mm, mf)) = (at_scale(anchor), at_scale(member));
+            member_light(&candidates(&plane(&a, &am, af)), &plane(&m, &mm, mf)).expect("a light")
+        };
+        for (anchor, member) in [(1.0, 0.4), (0.4, 1.0), (0.4, 0.4), (1.0, 1.0 / 1.051), (1.0 / 1.051, 1.0)] {
+            let (own, other) = (light(anchor, anchor), light(anchor, member));
+            assert!(rel(other.tflux, own.tflux) < 1e-9, "{anchor} {member}: {} {}", other.tflux, own.tflux);
+            assert!(rel(other.tmean_flux, own.tmean_flux) < 1e-9, "{anchor} {member}");
+        }
+        // one rig: the map's scale plays no part
+        let (fits, map, fwhm) = at_scale(1.0);
+        let cands = candidates(&plane(&fits, &map, fwhm));
+        let near = PixelMap::linear(Linear { kind: LinearKind::Similarity, m: [[1.0004, 0.0, 0.0], [0.0, 1.0004, 0.0], [0.0, 0.0, 1.0]] });
+        let same = member_light(&cands, &plane(&fits, &near.expect("a scale map"), fwhm)).expect("a light");
+        assert_eq!(same, member_light(&cands, &plane(&fits, &map, fwhm)).expect("a light"));
     }
 
     #[test]

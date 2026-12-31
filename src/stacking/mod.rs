@@ -8,6 +8,7 @@
 //! Persisted file names keep their historical `ath` prefix so that files already on disk keep reading: `.athf` (a
 //! frame's star fits) and `.athln` (local-normalization grids). They are not renamed.
 
+mod common_area;
 pub mod common_set;
 pub mod config;
 pub mod crop;

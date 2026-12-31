@@ -7,7 +7,7 @@ It is two things in one crate:
 - **a command**, `starloom`, that goes from a folder of raw frames to a master;
 - **a Rust library** with the same stages, for your own program. [Athenaeum](https://github.com/eg013ra1n/athenaeum), a desktop application for astrophotographers, is built on it.
 
-Coming from 0.6? The command is used as before; on a folder with lights saved as whole numbers run `measure` again, and the steps after it, and where 0.6.0 lost frames of a group, `register` and the steps after it. Coming from 0.5? The command is used as before: run `measure` again on a folder you have, and the steps after it. A program that uses the library finds what changed in the tables of [0.6.0 and 0.7.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
+Coming from 0.7? The command is used as before. Where a folder mixes cameras or telescopes, or holds frames another program aligned, run `register` again, and the steps after it: the master changes. A folder of one camera whose frames cover the reference gives the same master, bit for bit. Coming from 0.6? The command is used as before; on a folder with lights saved as whole numbers run `measure` again, and the steps after it, and where 0.6.0 lost frames of a group, `register` and the steps after it. Coming from 0.5? The command is used as before: run `measure` again on a folder you have, and the steps after it. A program that uses the library finds what changed in the tables of [0.6.0, 0.7.0 and 0.8.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md). Coming from 0.3.0? See [Upgrading from 0.3.0](https://github.com/eg013ra1n/starloom/blob/main/CHANGELOG.md#upgrading-from-030).
 
 ## Install
 
@@ -48,7 +48,7 @@ It needs Rust 1.96 or newer. `starloom --version` and `starloom <command> --help
 
 ```toml
 [dependencies]
-starloom = "0.7"
+starloom = "0.8"
 ```
 
 This takes the default layers, `stack` and `ts`. See [The library](#the-library).
@@ -145,7 +145,13 @@ Every command takes these:
 
 Many cameras state no gain in their files (no `EGAIN`: QHY, ToupTek, DWARF). `calibrate`, and so `run`, then measures it from your raw lights, one gain for each night and camera setting, and writes it into the calibrated files; `measure` picks it up by itself. It takes about a second a night, and a night runs from noon to noon UTC. It needs three lights in a row of one target, filter and exposure, and comes out better from five or more, spread over a night whose sky changes: read from eight lights of a night, it came within 5 % of the gain from flats on six nights of two cameras. When a night does not tell it (too few lights, a sky that hardly changes, overexposed frames), a warning says which night and why, and the lights are calibrated without it; give the gain to `measure --gain` then. `--gain` always wins over the file. A gain your camera states is never measured or changed.
 
-**Lights calibrated by another program.** Give them to `measure`; `calibrate` is not needed. Float lights are read as they are and must hold values from 0 to 1. Lights saved as whole numbers, as ASTAP or Siril write them in 16 bits, are written once as 32-bit float from 0 to 1 into `float/` of the working folder, by the scale rule `calibrate` reads raw lights by, and every later step reads those copies (a 16-bit light's copy is twice its size). You can go on naming your own files: `register`, `normalize` and `stack` find the copy. A float and a whole-number light of the same numbers weigh the same and can be mixed in one stack. Save calibrated lights as 32-bit float when you can: 16 bits round every pixel and cut what stands above full brightness, and no copy brings that back. `measure` refuses a file whose `BSCALE` is not 1, because its header does not say which number is full brightness, and a frame `calibrate` debayered that was saved again as whole numbers.
+**Lights calibrated by another program.** Give them to `measure`; `calibrate` is not needed. Float lights are read as they are and must hold values from 0 to 1. Lights saved as whole numbers, as ASTAP or Siril write them in 16 bits, are written once as 32-bit float from 0 to 1 into `float/` of the working folder, by the scale rule `calibrate` reads raw lights by, and every later step reads those copies (a 16-bit light's copy is twice its size). You can go on naming your own files: `register`, `normalize` and `stack` find the copy. A float and a whole-number light of the same numbers weigh the same and can be mixed in one stack. Save calibrated lights as 32-bit float when you can: 16 bits round every pixel and cut what stands above full brightness, and no copy brings that back. `measure` refuses a file whose `BSCALE` is not 1, because its header does not say which number is full brightness, and a frame `calibrate` debayered that was saved again as whole numbers. A light the other program also aligned may have a black border of zeros: it is left out by itself, with no option set.
+
+**Two cameras or telescopes in one stack.** Give all their calibrated lights to `measure` and go on as usual. Three things to know:
+
+- **The master has the field and the pixels of the reference.** `--reference FILE` of `register` names a frame of the camera you want it to have; what other frames show beyond its field is not in the master.
+- **The headers must give the pixel size and the focal length** (`XPIXSZ`, `FOCALLEN`) when the pixels of the two differ on the sky by more than a quarter: `register` learns the step from them. Without them such a frame does not register.
+- **Where one field ends inside the other,** the background is evened out over the area the frames share, and a star's light counts the same whatever the size of the pixels. A faint step can remain where bright nebula crosses the edge of the smaller field.
 
 **Quote your globs** (`--dark 'darks/*.fits'`). The command then expands them the same way on every platform. An unquoted one is expanded by the shell, and `calibrate` would take the other files for lights (it refuses a light whose `IMAGETYP` is Dark, Flat or Bias, and says so).
 
@@ -267,7 +273,7 @@ The crate is built in layers, and each layer is a cargo feature, so you build on
 The default is `stack` and `ts`. To take less, or more:
 
 ```toml
-starloom = { version = "0.7", default-features = false, features = ["engine"] }
+starloom = { version = "0.8", default-features = false, features = ["engine"] }
 ```
 
 Finding the map between two frames from their star lists:
@@ -296,9 +302,9 @@ A stage version is a public constant. When a change moves the output of a stage,
 | ---- | ---- | ---- | ---- |
 | `LIGHT_CAL_VERSION` | 2 | base | light calibration; `SLM_LCV` on calibrated lights |
 | `MEASURE_STAGE_VERSION` | 13 | `stack` | the measurement of a frame; `SLM_MSV` on master lights |
-| `ALIGN_VERSION` | 4 | `stack` | registration; `SLM_ALV` |
-| `LN_MODEL_VERSION` | 12 | `stack` | local normalization; `SLM_LNV` |
-| `INTEGRATE_VERSION` | 6 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
+| `ALIGN_VERSION` | 5 | `stack` | registration; `SLM_ALV` |
+| `LN_MODEL_VERSION` | 13 | `stack` | local normalization; `SLM_LNV` |
+| `INTEGRATE_VERSION` | 7 | `stack` | rejection, weighting and the statistics of a master light; `SLM_INV` |
 | `SNR_GAIN_VERSION` | 5 | `stack` | how much the SNR of the master beats that of the best frame |
 | `DRIZZLE_KERNEL_VERSION` | 2 | `stack` | drizzle; `SLM_DZV` |
 | `ENGINE_VERSION` | 2 | `engine` | the per-pixel combine, for calibration masters and master lights |
@@ -383,6 +389,7 @@ The deringing clamps of the cubic and Lanczos kernels, the bicubic B-spline eval
 | ---- | ---- |
 | The background's surface: cubic B-splines on a coarse grid of knots, held by the differences of their coefficients | Eilers, P. H. C., Marx, B. D. (1996). Flexible smoothing with B-splines and penalties. Statistical Science 11, 89. [doi:10.1214/ss/1038425655](https://doi.org/10.1214/ss/1038425655) |
 | The bending energy those differences stand for, which costs a plane nothing | Duchon, J. (1977). Splines minimizing rotation-invariant semi-norms in Sobolev spaces. In: Constructive Theory of Functions of Several Variables, Lecture Notes in Mathematics 571, 85. Springer |
+| Reading two frames over the area where they overlap, when their fields differ | Jacob, J. C., Katz, D. S., Berriman, G. B., Good, J., Laity, A. C., Deelman, E., Kesselman, C., Singh, G., Su, M.-H., Prince, T. A., Williams, R. (2009). Montage: a grid portal and software toolkit for science-grade astronomical image mosaicking. International Journal of Computational Science and Engineering 4, 73. [doi:10.1504/IJCSE.2009.026999](https://doi.org/10.1504/IJCSE.2009.026999) |
 
 Local normalization itself (a per-pixel scale and offset on a coarse grid, the background of the difference between the reference and the scaled frame, and the relative scale from the matched stars' flux ratios) has no paper. It follows the derivation in math reference §4 and also uses the thin-plate spline and the robust Chauvenet location listed here.
 
